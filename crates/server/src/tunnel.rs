@@ -1,10 +1,11 @@
 //! `/v1/tunnel/{hub_id}`: a device's end of a stream to a hub. Every
 //! binary message is one opaque frame, passed on unread.
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Path, State};
@@ -13,13 +14,15 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
+use pill_link_protocol::frame::data_cost;
 use pill_link_protocol::{Frame, HubId, close};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc, watch};
 
 use crate::http::client_ip;
-use crate::limit::ConcurrencyGuard;
+use crate::hub::{PING_BURST, PING_EVERY, tune};
+use crate::limit::{ConcurrencyGuard, PingBudget};
 use crate::metrics::Metrics;
-use crate::relay::{DeviceOut, HubHandle, OpenError, Relay, StreamParts};
+use crate::relay::{DeviceOut, Grant, HubHandle, HubOut, OpenError, Relay, StreamParts, TunnelGuard, budget_cost};
 
 pub(crate) async fn tunnel(
     State(relay): State<Arc<Relay>>,
@@ -43,10 +46,12 @@ pub(crate) async fn tunnel(
     if relay.shutting_down() {
         return (StatusCode::SERVICE_UNAVAILABLE, "shutting down").into_response();
     }
-    if relay.tunnels_open() >= relay.config.max_tunnels {
+    // Checked and counted in one step, so racing upgrades cannot pass the
+    // cap together.
+    let Some(tunnel_guard) = relay.try_tunnel_guard() else {
         Metrics::inc(&relay.metrics.tunnels_refused_total);
         return (StatusCode::SERVICE_UNAVAILABLE, "relay is full").into_response();
-    }
+    };
     let Some(ip_guard) = relay.tunnels_per_ip.acquire(ip) else {
         Metrics::inc(&relay.metrics.rate_limited_total);
         return (StatusCode::TOO_MANY_REQUESTS, "too many open tunnels from this address").into_response();
@@ -54,9 +59,10 @@ pub(crate) async fn tunnel(
     // Room for a frame somewhat over the limit, so it can be refused with a
     // proper close code rather than a broken connection.
     let max = relay.config.max_frame as usize * 2 + 1024;
-    ws.max_message_size(max)
+    tune(ws, relay.config.max_frame as usize)
+        .max_message_size(max)
         .max_frame_size(max)
-        .on_upgrade(move |socket| run(relay, hub_id, socket, ip_guard))
+        .on_upgrade(move |socket| run(relay, hub_id, socket, ip_guard, tunnel_guard))
 }
 
 fn close_message(code: u16, reason: &str) -> Message {
@@ -66,8 +72,9 @@ fn close_message(code: u16, reason: &str) -> Message {
     }))
 }
 
-async fn run(relay: Arc<Relay>, hub_id: HubId, socket: WebSocket, _ip_guard: ConcurrencyGuard) {
+async fn run(relay: Arc<Relay>, hub_id: HubId, socket: WebSocket, _ip_guard: ConcurrencyGuard, _tunnel: TunnelGuard) {
     let _connection = relay.connection_guard();
+    let limit = relay.config.write_timeout;
     let (mut sink, stream) = socket.split();
     let refuse = |code: u16, reason: &'static str| (code, reason);
     let opened = match relay.hub(&hub_id) {
@@ -86,13 +93,12 @@ async fn run(relay: Arc<Relay>, hub_id: HubId, socket: WebSocket, _ip_guard: Con
         Ok(opened) => opened,
         Err((code, reason)) => {
             Metrics::inc(&relay.metrics.tunnels_refused_total);
-            let _ = sink.send(close_message(code, reason)).await;
-            let _ = sink.close().await;
+            let _ = tokio::time::timeout(limit, sink.send(close_message(code, reason))).await;
+            let _ = tokio::time::timeout(limit, sink.close()).await;
             return;
         }
     };
     Metrics::inc(&relay.metrics.tunnels_total);
-    let _tunnel = relay.tunnel_guard();
     let StreamParts {
         id,
         to_device_tx,
@@ -100,6 +106,7 @@ async fn run(relay: Arc<Relay>, hub_id: HubId, socket: WebSocket, _ip_guard: Con
         credit,
         unacked,
         activity,
+        grant,
     } = parts;
 
     let mut writer = tokio::spawn(write_loop(
@@ -110,6 +117,7 @@ async fn run(relay: Arc<Relay>, hub_id: HubId, socket: WebSocket, _ip_guard: Con
         to_device_rx,
         unacked,
         activity.clone(),
+        grant,
     ));
     let tunnel = Tunnel {
         relay: &relay,
@@ -119,8 +127,12 @@ async fn run(relay: Arc<Relay>, hub_id: HubId, socket: WebSocket, _ip_guard: Con
         credit,
         activity,
     };
-    let grace = match tunnel.read_loop(stream).await {
-        ReadEnd::DeviceGone { code } => {
+    let ended = tokio::select! {
+        end = tunnel.read_loop(stream) => Ok(end),
+        written = &mut writer => Err(written.unwrap_or(WriteEnd::Gone)),
+    };
+    match ended {
+        Ok(ReadEnd::DeviceGone { code }) => {
             if hub.remove_stream(id).is_some() {
                 hub.send(Frame::Close {
                     stream: id,
@@ -128,13 +140,24 @@ async fn run(relay: Arc<Relay>, hub_id: HubId, socket: WebSocket, _ip_guard: Con
                     reason: "device closed".into(),
                 });
             }
-            let _ = to_device_tx.send(DeviceOut::Close(close::NORMAL, String::new()));
-            Duration::from_secs(1)
+            let _ = to_device_tx.try_send(DeviceOut::Close(close::NORMAL, String::new()));
+            if tokio::time::timeout(Duration::from_secs(1), &mut writer).await.is_err() {
+                writer.abort();
+            }
         }
-        ReadEnd::Closing => Duration::from_secs(5),
-    };
-    if tokio::time::timeout(grace, &mut writer).await.is_err() {
-        writer.abort();
+        Ok(ReadEnd::Closing) => {
+            if tokio::time::timeout(Duration::from_secs(5), &mut writer).await.is_err() {
+                writer.abort();
+            }
+        }
+        // The writer ended first: it closed the device, lost it, or the
+        // device stopped reading.
+        Err(WriteEnd::Closed) => {}
+        Err(WriteEnd::Gone) => tunnel.close_both(close::GOING_AWAY, "device gone"),
+        Err(WriteEnd::Stalled) => {
+            Metrics::inc(&relay.metrics.write_timeouts_total);
+            tunnel.close_both(close::IDLE_TIMEOUT, "the device is not reading");
+        }
     }
 }
 
@@ -145,11 +168,21 @@ enum ReadEnd {
     Closing,
 }
 
+/// Why a device's writer stopped.
+enum WriteEnd {
+    /// It sent a close (or had nothing left to send).
+    Closed,
+    /// A write failed: the device is gone.
+    Gone,
+    /// A write took longer than the write timeout.
+    Stalled,
+}
+
 struct Tunnel<'a> {
     relay: &'a Arc<Relay>,
     hub: &'a Arc<HubHandle>,
     id: u32,
-    to_device: &'a mpsc::UnboundedSender<DeviceOut>,
+    to_device: &'a mpsc::Sender<DeviceOut>,
     credit: Arc<Semaphore>,
     activity: Arc<AtomicU64>,
 }
@@ -165,7 +198,11 @@ impl Tunnel<'_> {
                 reason: reason.to_owned(),
             });
         }
-        let _ = self.to_device.send(DeviceOut::Close(code, reason.to_owned()));
+        let _ = self.to_device.try_send(DeviceOut::Close(code, reason.to_owned()));
+    }
+
+    fn touch(&self) {
+        self.activity.store(self.relay.now_ms(), Ordering::Relaxed);
     }
 
     fn idle(&self) -> bool {
@@ -181,6 +218,7 @@ impl Tunnel<'_> {
         let mut shutdown = self.relay.shutdown_signal();
         let mut idle_check = tokio::time::interval((config.idle_timeout / 4).max(Duration::from_millis(50)));
         idle_check.tick().await;
+        let mut pings = PingBudget::new(PING_BURST, PING_EVERY);
         loop {
             let message = tokio::select! {
                 message = stream.next() => message,
@@ -211,13 +249,34 @@ impl Tunnel<'_> {
                         .unwrap_or(close::NORMAL);
                     return ReadEnd::DeviceGone { code };
                 }
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                // A device answering the relay's pings is alive: a quiet
+                // feed is not an idle one.
+                Some(Ok(Message::Pong(_))) => {
+                    self.touch();
+                    continue;
+                }
+                // So is one pinging, within reason.
+                Some(Ok(Message::Ping(_))) => {
+                    if !pings.allow(Instant::now()) {
+                        Metrics::inc(&self.relay.metrics.ping_floods_total);
+                        self.close_both(close::LIMIT, "too many pings");
+                        return ReadEnd::Closing;
+                    }
+                    self.touch();
+                    continue;
+                }
                 Some(Err(_)) | None => {
                     return ReadEnd::DeviceGone {
                         code: close::GOING_AWAY,
                     };
                 }
             };
+            if bytes.is_empty() {
+                // Free to send and carrying nothing: not allowed.
+                Metrics::inc(&self.relay.metrics.protocol_errors_total);
+                self.close_both(close::PROTOCOL, "empty frame");
+                return ReadEnd::Closing;
+            }
             if bytes.len() > config.max_frame as usize {
                 Metrics::inc(&self.relay.metrics.oversized_frames_total);
                 self.close_both(close::TOO_BIG, "frame larger than max_frame");
@@ -229,78 +288,134 @@ impl Tunnel<'_> {
         }
     }
 
-    /// Passes one frame to the hub once it has room. False when the stream
-    /// ended while waiting.
-    async fn forward(&self, bytes: Bytes, shutdown: &mut tokio::sync::watch::Receiver<bool>) -> bool {
-        let len = u32::try_from(bytes.len()).expect("bounded by max_frame");
-        let permit = tokio::select! {
-            permit = self.credit.acquire_many(len) => permit,
-            _ = tokio::time::sleep(self.relay.config.idle_timeout) => {
-                // The hub granted no room for a whole idle period.
+    /// Waits for `wanted`, but no longer than an idle timeout and not past
+    /// shutdown. `None` (with the stream closed) when it does not come.
+    async fn wait<T>(
+        &self,
+        wanted: impl Future<Output = Option<T>>,
+        deadline: tokio::time::Instant,
+        why: &str,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Option<T> {
+        tokio::select! {
+            got = wanted => got,
+            _ = tokio::time::sleep_until(deadline) => {
                 Metrics::inc(&self.relay.metrics.idle_closed_total);
-                self.close_both(close::IDLE_TIMEOUT, "the hub is not reading");
-                return false;
+                self.close_both(close::IDLE_TIMEOUT, why);
+                None
             }
             _ = shutdown.changed() => {
                 self.close_both(close::GOING_AWAY, "relay shutting down");
-                return false;
+                None
             }
-        };
-        match permit {
-            Ok(permit) => permit.forget(),
-            // Closed: the hub side ended the stream and told the device.
-            Err(_) => return false,
         }
-        self.activity.store(self.relay.now_ms(), Ordering::Relaxed);
+    }
+
+    /// Passes one frame to the hub once it has room. False when the stream
+    /// ended while waiting.
+    async fn forward(&self, bytes: Bytes, shutdown: &mut watch::Receiver<bool>) -> bool {
+        let deadline = tokio::time::Instant::now() + self.relay.config.idle_timeout;
+        // The hub's credit: a frame costs its payload and its header.
+        let cost = u32::try_from(data_cost(bytes.len())).expect("bounded by max_frame");
+        let credit = self.credit.acquire_many(cost);
+        let Some(permit) = self
+            .wait(
+                async { credit.await.ok() },
+                deadline,
+                "the hub is not reading",
+                shutdown,
+            )
+            .await
+        else {
+            // Closed: the hub side ended the stream and told the device.
+            return false;
+        };
+        permit.forget();
+        // Then its share of what the relay may buffer, and a place in the
+        // hub's queue. Waiting here holds the device back over TCP.
+        let charge = self.relay.budget.clone().acquire_many_owned(budget_cost(bytes.len()));
+        let Some(charge) = self
+            .wait(async { charge.await.ok() }, deadline, "the relay is busy", shutdown)
+            .await
+        else {
+            return false;
+        };
+        let slot = self.hub.data_slots.clone().acquire_owned();
+        let Some(slot) = self
+            .wait(async { slot.await.ok() }, deadline, "the hub is not reading", shutdown)
+            .await
+        else {
+            return false;
+        };
+        self.touch();
         self.relay.metrics.relayed(bytes.len());
-        self.hub.send(Frame::Data {
+        // Encoded into a buffer of its own: the queue never pins the rest
+        // of the device's receive buffer.
+        let frame = Frame::Data {
             stream: self.id,
             payload: bytes,
-        });
-        true
+        }
+        .encode();
+        self.hub
+            .send_data(HubOut::Data {
+                frame,
+                _charge: charge,
+                _slot: slot,
+            })
+            .await
     }
 }
 
+/// Sends one message, giving up after `limit`.
+async fn send(sink: &mut SplitSink<WebSocket, Message>, limit: Duration, message: Message) -> Result<(), WriteEnd> {
+    match tokio::time::timeout(limit, sink.send(message)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(WriteEnd::Gone),
+        Err(_) => Err(WriteEnd::Stalled),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn write_loop(
     relay: Arc<Relay>,
     hub: Arc<HubHandle>,
     id: u32,
     mut sink: SplitSink<WebSocket, Message>,
-    mut rx: mpsc::UnboundedReceiver<DeviceOut>,
+    mut rx: mpsc::Receiver<DeviceOut>,
     unacked: Arc<AtomicU64>,
     activity: Arc<AtomicU64>,
-) {
+    grant: Arc<Grant>,
+) -> WriteEnd {
+    let limit = relay.config.write_timeout;
     let mut ping = tokio::time::interval(relay.config.ping_interval);
     ping.tick().await;
-    loop {
+    let end = loop {
         tokio::select! {
             item = rx.recv() => match item {
-                Some(DeviceOut::Data(bytes)) => {
-                    let len = bytes.len();
-                    if sink.send(Message::Binary(bytes)).await.is_err() {
-                        break;
+                Some(DeviceOut::Data(bytes, charge)) => {
+                    let cost = data_cost(bytes.len());
+                    if let Err(end) = send(&mut sink, limit, Message::Binary(bytes)).await {
+                        break end;
                     }
-                    unacked.fetch_sub(len as u64, Ordering::SeqCst);
+                    drop(charge);
+                    unacked.fetch_sub(cost, Ordering::SeqCst);
                     activity.store(relay.now_ms(), Ordering::Relaxed);
                     // Written: the hub may send as much again.
-                    if let Ok(credit) = u32::try_from(len)
-                        && credit > 0
-                    {
-                        hub.send(Frame::Window { stream: id, credit });
-                    }
+                    hub.grant(id, &grant, cost);
                 }
                 Some(DeviceOut::Close(code, reason)) => {
-                    let _ = sink.send(close_message(code, &reason)).await;
-                    break;
+                    let _ = send(&mut sink, limit, close_message(code, &reason)).await;
+                    break WriteEnd::Closed;
                 }
-                None => break,
+                None => break WriteEnd::Closed,
             },
             _ = ping.tick() => {
-                if sink.send(Message::Ping(Bytes::new())).await.is_err() {
-                    break;
+                if let Err(end) = send(&mut sink, limit, Message::Ping(Bytes::new())).await {
+                    break end;
                 }
             }
         }
-    }
-    let _ = sink.close().await;
+    };
+    let _ = tokio::time::timeout(limit, sink.close()).await;
+    end
 }

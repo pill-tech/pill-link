@@ -21,9 +21,15 @@ const SECRET_REPLY: &[u8] = b"pill-secret-hub-answer:b81d02f6";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn relay_sees_only_ciphertext() {
-    let relay = relay(config()).await;
-    let (hub_proxy, hub_wire) = recording_proxy(relay.addr()).await;
-    let (device_proxy, device_wire) = recording_proxy(relay.addr()).await;
+    // The hub reaches the relay through a proxy, so the relay's origin is
+    // the proxy's: that is the address the hub dialed and signs.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = listener.local_addr().unwrap();
+    let (hub_proxy, hub_wire) = recording_proxy(relay_addr).await;
+    let (device_proxy, device_wire) = recording_proxy(relay_addr).await;
+    let mut config = config();
+    config.public_url = Some(format!("http://{hub_proxy}"));
+    let relay = pill_link_server::RunningRelay::start_on(listener, config).unwrap();
 
     let identity = Arc::new(HubIdentity::generate());
     let mut hub = HubConnection::connect(&format!("http://{hub_proxy}"), identity.clone())
@@ -342,7 +348,8 @@ async fn a_hub_with_a_forged_key_is_refused() {
         }
         other => panic!("{other:?}"),
     };
-    let mut auth = attacker.sign_auth(&challenge, pill_link_protocol::unix_ms());
+    let origin = pill_link_protocol::canonical_origin(&relay.url()).unwrap();
+    let mut auth = attacker.sign_auth(&origin, &challenge, pill_link_protocol::unix_ms());
     auth.hub_key = victim.hub_key().to_string();
     let text = serde_json::to_string(&pill_link_protocol::HubMessage::Auth(auth)).unwrap();
     ws.send(tokio_tungstenite::tungstenite::Message::Text(text.into()))
@@ -369,7 +376,8 @@ async fn a_hub_with_a_stale_clock_is_refused() {
         }
         other => panic!("{other:?}"),
     };
-    let auth = identity.sign_auth(&challenge, pill_link_protocol::unix_ms() - 10 * 60 * 1000);
+    let origin = pill_link_protocol::canonical_origin(&relay.url()).unwrap();
+    let auth = identity.sign_auth(&origin, &challenge, pill_link_protocol::unix_ms() - 10 * 60 * 1000);
     let text = serde_json::to_string(&pill_link_protocol::HubMessage::Auth(auth)).unwrap();
     ws.send(tokio_tungstenite::tungstenite::Message::Text(text.into()))
         .await
@@ -388,6 +396,8 @@ async fn a_hub_with_a_stale_clock_is_refused() {
 async fn idle_streams_are_closed() {
     let mut config = config();
     config.idle_timeout = Duration::from_millis(400);
+    // No pings (which a live device answers) before the idle timeout.
+    config.ping_interval = Duration::from_secs(30);
     let relay = relay(config).await;
     let identity = Arc::new(HubIdentity::generate());
     let _hub = echo_hub(&relay, &identity, b"").await;
@@ -475,7 +485,11 @@ async fn serve_stops_when_another_connection_takes_over() {
     let url = relay.url();
     let served = {
         let identity = identity.clone();
-        tokio::spawn(async move { serve(&url, identity, HubOptions::default(), stopped, |s| echo(s, b"")).await })
+        let options = HubOptions {
+            stop_after_replaced: 1,
+            ..HubOptions::default()
+        };
+        tokio::spawn(async move { serve(&url, identity, options, stopped, |s| echo(s, b"")).await })
     };
     eventually("hub online", || relay.relay().hubs_online() == 1).await;
     let _other = echo_hub(&relay, &identity, b"").await;
@@ -486,5 +500,96 @@ async fn serve_stops_when_another_connection_takes_over() {
             .unwrap(),
         ServeEnd::Replaced
     );
+    relay.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn serve_rides_out_a_takeover_below_its_threshold() {
+    // A rolling upgrade: the old process briefly reconnects and takes the
+    // hub over. The new one waits and takes it back instead of stopping.
+    let relay = relay(config()).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let url = relay.url();
+    let served = {
+        let identity = identity.clone();
+        let options = HubOptions {
+            stop_after_replaced: 2,
+            replaced_backoff: Duration::from_millis(200),
+            ..HubOptions::default()
+        };
+        tokio::spawn(async move { serve(&url, identity, options, stopped, |s| echo(s, b"served:")).await })
+    };
+    eventually("hub online", || relay.relay().hubs_online() == 1).await;
+    let old = HubConnection::connect(&relay.url(), identity.clone()).await.unwrap();
+    assert!(old.welcome().replaced);
+    // serve() comes back and takes over from the old process.
+    let old = spawn_echo_hub(old, b"old:");
+    let old = tokio::time::timeout(Duration::from_secs(5), old)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(old.disconnect().unwrap().code, close::REPLACED);
+    let mut device = connect_device(&relay.url(), &identity.hub_key()).await.unwrap();
+    device.send(b"x").await.unwrap();
+    assert_eq!(device.recv().await.unwrap().unwrap(), b"served:x");
+    assert!(!served.is_finished());
+    stop.send(true).unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), served)
+            .await
+            .unwrap()
+            .unwrap(),
+        ServeEnd::Shutdown
+    );
+    relay.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quiet_streams_stay_open_while_the_device_answers_pings() {
+    // A Pill feed with nothing to say for longer than the idle timeout is
+    // still healthy: the device answering the relay's pings keeps it open.
+    let mut config = config();
+    config.idle_timeout = Duration::from_millis(1200);
+    config.ping_interval = Duration::from_millis(200);
+    let relay = relay(config).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let _hub = echo_hub(&relay, &identity, b"").await;
+    let mut device = connect_device(&relay.url(), &identity.hub_key()).await.unwrap();
+    // The device must be reading to answer pings.
+    let quiet = tokio::time::timeout(Duration::from_millis(3000), device.recv()).await;
+    assert!(quiet.is_err(), "the stream ended while quiet: {quiet:?}");
+    device.send(b"still here").await.unwrap();
+    assert_eq!(device.recv().await.unwrap().unwrap(), b"still here");
+    relay.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proof_for_another_relay_is_refused() {
+    // A hostile relay passes our challenge on to a hub that dialed it; the
+    // hub signs the hostile relay's origin, which is no good here.
+    let relay = relay(config()).await;
+    let identity = HubIdentity::generate();
+    let (mut ws, challenge) = raw_challenge(&relay.url()).await;
+    let auth = identity.sign_auth("https://evil.example", &challenge, pill_link_protocol::unix_ms());
+    let text = serde_json::to_string(&pill_link_protocol::HubMessage::Auth(auth)).unwrap();
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(text.into()))
+        .await
+        .unwrap();
+    let (code, reason) = bye_code(&mut ws).await;
+    assert_eq!(code, close::AUTH_FAILED);
+    assert!(reason.contains("another relay"), "{reason}");
+    assert_eq!(relay.relay().hubs_online(), 0);
+
+    // And the client library refuses a relay reached under another name
+    // the same way: it signs the address it dialed.
+    let mut config = config();
+    config.public_url = Some("https://pill.link".into());
+    let strict = pill_link_server::RunningRelay::start(config).await.unwrap();
+    match HubConnection::connect(&strict.url(), Arc::new(HubIdentity::generate())).await {
+        Err(ClientError::Rejected { code, .. }) => assert_eq!(code, close::AUTH_FAILED),
+        other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
+    }
+    strict.shutdown().await.unwrap();
     relay.shutdown().await.unwrap();
 }

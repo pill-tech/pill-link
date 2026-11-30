@@ -9,21 +9,29 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use pill_link_crypto::{DEFAULT_MAX_MESSAGE, HubIdentity, respond};
+use pill_link_crypto::{DEFAULT_MAX_MESSAGE, HubIdentity, MAX_SEALED, respond};
 use pill_link_protocol::auth::decode_challenge;
+use pill_link_protocol::frame::data_cost;
 use pill_link_protocol::{Frame, HubId, HubMessage, Limits, PROTOCOL_VERSION, RelayMessage, close, unix_ms};
 use rand_core::{OsRng, RngCore};
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::stream::SecureStream;
 use crate::transport::{FrameRx, FrameTx, HubStream, Incoming};
+use crate::url::relay_origin;
 use crate::{ClientError, hub_connect_url, tls_init};
 
 /// The largest WebSocket message a hub takes from the relay.
 const MAX_WS_MESSAGE: usize = 1024 * 1024 + 64;
+/// Data frames queued for the relay at once; senders wait beyond this.
+const DATA_SLOTS: usize = 256;
+/// The most streams a hub keeps room for, whatever the relay announces.
+const MAX_STREAMS: usize = 65_536;
+/// The largest per-stream window a hub accepts from a relay.
+const MAX_WINDOW: u32 = 16 * 1024 * 1024;
 
 /// How a hub connects.
 #[derive(Debug, Clone)]
@@ -36,6 +44,22 @@ pub struct HubOptions {
     pub max_message: usize,
     /// Streams opened but not yet accepted; more are turned away.
     pub accept_backlog: usize,
+    /// How long one write to the relay may take before the connection is
+    /// given up as stalled.
+    pub write_timeout: Duration,
+    /// How long a stream's send waits for the relay to grant room before
+    /// the stream is closed (4008).
+    pub credit_timeout: Duration,
+    /// [`serve`] returns [`ServeEnd::Replaced`] once this many connections
+    /// in a row were taken over by another connection with the same key
+    /// (1: at the first). Below that it waits
+    /// [`replaced_backoff`](Self::replaced_backoff) and connects again, so
+    /// a rolling upgrade where the old process briefly reconnects does not
+    /// take the new one down for good. Two processes sharing a key still
+    /// settle: each takeover counts against the one taken over.
+    pub stop_after_replaced: u32,
+    /// How long [`serve`] waits after being taken over before trying again.
+    pub replaced_backoff: Duration,
 }
 
 impl Default for HubOptions {
@@ -45,6 +69,10 @@ impl Default for HubOptions {
             handshake_timeout: Duration::from_secs(15),
             max_message: DEFAULT_MAX_MESSAGE,
             accept_backlog: 128,
+            write_timeout: Duration::from_secs(30),
+            credit_timeout: Duration::from_secs(300),
+            stop_after_replaced: 3,
+            replaced_backoff: Duration::from_secs(15),
         }
     }
 }
@@ -77,15 +105,79 @@ struct Entry {
     closed: Arc<AtomicBool>,
 }
 
+/// Credit a stream owes the relay, sent as one `Window` however many frames
+/// it covers. At most one is queued per stream.
+#[derive(Default)]
+pub(crate) struct Grant {
+    owed: AtomicU64,
+    queued: AtomicBool,
+}
+
+/// The answer to the relay's latest ping. At most one is queued.
+#[derive(Default)]
+struct PongSlot {
+    nonce: AtomicU64,
+    queued: AtomicBool,
+}
+
+/// What the writer sends the relay.
+enum Out {
+    /// A control frame (a stream's close).
+    Frame(Frame),
+    /// A data frame, holding one of the data slots until written.
+    Data { frame: Frame, _slot: OwnedSemaphorePermit },
+    /// Whatever credit the stream owes by the time it is written.
+    Window(u32, Arc<Grant>),
+    /// The answer to the latest ping.
+    Pong,
+}
+
 /// What the streams of one connection share.
 pub(crate) struct Shared {
-    out: mpsc::UnboundedSender<Frame>,
+    /// One queue in order, so a stream's close never passes its data.
+    /// Data frames take a slot of `data_slots` first; the queue has room
+    /// for the control frames on top (at most a close and a window per
+    /// stream, and one pong), so they never wait. A full queue all the same
+    /// means the relay stopped reading: the connection ends.
+    out: mpsc::Sender<Out>,
+    data_slots: Arc<Semaphore>,
     streams: Mutex<HashMap<u32, Entry>>,
+    max_streams: usize,
+    pong: Arc<PongSlot>,
+    ended: Arc<watch::Sender<Option<Disconnect>>>,
 }
 
 impl Shared {
+    fn control(&self, item: Out) {
+        if let Err(TrySendError::Full(_)) = self.out.try_send(item) {
+            end(&self.ended, close::LIMIT, "the relay is not reading");
+        }
+    }
+
+    /// Queues a control frame.
     pub(crate) fn send(&self, frame: Frame) {
-        let _ = self.out.send(frame);
+        self.control(Out::Frame(frame));
+    }
+
+    /// Queues a data frame, waiting while the queue is full.
+    pub(crate) async fn send_data(&self, frame: Frame) -> Result<(), ()> {
+        let slot = self.data_slots.clone().acquire_owned().await.map_err(|_| ())?;
+        self.out.send(Out::Data { frame, _slot: slot }).await.map_err(|_| ())
+    }
+
+    /// Owes the relay `credit` more on `stream`.
+    pub(crate) fn grant(&self, stream: u32, grant: &Arc<Grant>, credit: u64) {
+        grant.owed.fetch_add(credit, Ordering::SeqCst);
+        if !grant.queued.swap(true, Ordering::SeqCst) {
+            self.control(Out::Window(stream, grant.clone()));
+        }
+    }
+
+    fn pong(&self, nonce: u64) {
+        self.pong.nonce.store(nonce, Ordering::SeqCst);
+        if !self.pong.queued.swap(true, Ordering::SeqCst) {
+            self.control(Out::Pong);
+        }
     }
 
     pub(crate) fn forget(&self, id: u32) {
@@ -127,6 +219,9 @@ impl HubConnection {
         .await
         .map_err(|_| ClientError::Timeout("connecting to the relay"))??;
         let (mut sink, mut source) = ws.split();
+        // The proof is bound to the relay this hub dialed, never to one the
+        // relay names, so another relay cannot use it.
+        let origin = relay_origin(relay)?;
 
         let challenge = match tokio::time::timeout(timeout, next_text(&mut source)).await {
             Err(_) => return Err(ClientError::Timeout("waiting for the relay's challenge")),
@@ -142,7 +237,7 @@ impl HubConnection {
             RelayMessage::Bye { code, reason } => return Err(ClientError::Rejected { code, reason }),
             RelayMessage::Welcome { .. } => return Err(ClientError::Protocol("welcome before auth".into())),
         };
-        let auth = HubMessage::Auth(identity.sign_auth(&challenge, unix_ms()));
+        let auth = HubMessage::Auth(identity.sign_auth(&origin, &challenge, unix_ms()));
         let auth = serde_json::to_string(&auth).map_err(|e| ClientError::Protocol(e.to_string()))?;
         sink.send(Message::Text(auth.into())).await?;
 
@@ -169,20 +264,43 @@ impl HubConnection {
             RelayMessage::Bye { code, reason } => return Err(ClientError::Rejected { code, reason }),
             RelayMessage::Challenge { .. } => return Err(ClientError::Protocol("a second challenge".into())),
         };
+        // A window that cannot hold one sealed frame would stall every
+        // stream for good.
+        let limits = &welcome.limits;
+        if (limits.max_frame as usize) < MAX_SEALED || u64::from(limits.window) < data_cost(MAX_SEALED) {
+            return Err(ClientError::Protocol(format!(
+                "the relay's limits are too small (max_frame {}, window {})",
+                limits.max_frame, limits.window
+            )));
+        }
+        // And one far beyond what a relay needs would let it make the hub
+        // hold that much per stream.
+        if limits.window > MAX_WINDOW {
+            return Err(ClientError::Protocol(format!(
+                "the relay's window is too large ({})",
+                limits.window
+            )));
+        }
         tracing::debug!(
             hub = welcome.hub_id.short(),
             replaced = welcome.replaced,
             "connected to the relay"
         );
 
-        let (out_tx, out_rx) = mpsc::unbounded_channel();
-        let shared = Arc::new(Shared {
-            out: out_tx,
-            streams: Mutex::new(HashMap::new()),
-        });
-        let (incoming_tx, incoming) = mpsc::channel(options.accept_backlog.max(1));
         let (ended_tx, ended) = watch::channel(None);
         let ended_tx = Arc::new(ended_tx);
+        let max_streams = (welcome.limits.max_streams as usize).clamp(1, MAX_STREAMS);
+        let (out_tx, out_rx) = mpsc::channel(DATA_SLOTS + 2 * max_streams + 16);
+        let pong = Arc::new(PongSlot::default());
+        let shared = Arc::new(Shared {
+            out: out_tx,
+            data_slots: Arc::new(Semaphore::new(DATA_SLOTS)),
+            streams: Mutex::new(HashMap::new()),
+            max_streams,
+            pong: pong.clone(),
+            ended: ended_tx.clone(),
+        });
+        let (incoming_tx, incoming) = mpsc::channel(options.accept_backlog.max(1));
         let (stop, stop_rx) = oneshot::channel();
         let base = Instant::now();
         let last_seen = Arc::new(AtomicU64::new(0));
@@ -194,9 +312,13 @@ impl HubConnection {
             stop_rx,
             ended.clone(),
             ended_tx.clone(),
-            base,
-            last_seen.clone(),
-            ping_every,
+            Heartbeat {
+                base,
+                last_seen: last_seen.clone(),
+                ping_every,
+            },
+            pong,
+            options.write_timeout,
         ));
         let reader = Reader {
             shared,
@@ -282,61 +404,103 @@ where
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn write_loop<S>(
-    mut sink: S,
-    mut out: mpsc::UnboundedReceiver<Frame>,
-    mut stop: oneshot::Receiver<()>,
-    mut ended: watch::Receiver<Option<Disconnect>>,
-    ended_tx: Arc<watch::Sender<Option<Disconnect>>>,
+struct Heartbeat {
     base: Instant,
     last_seen: Arc<AtomicU64>,
     ping_every: Duration,
+}
+
+/// Sends one frame, giving up after `limit`.
+async fn write<S>(sink: &mut S, frame: &Frame, limit: Duration) -> Result<(), (u16, String)>
+where
+    S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    match tokio::time::timeout(limit, sink.send(Message::Binary(frame.encode()))).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err((1006, err.to_string())),
+        Err(_) => Err((close::HEARTBEAT_TIMEOUT, "writing to the relay timed out".into())),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_loop<S>(
+    mut sink: S,
+    mut out: mpsc::Receiver<Out>,
+    mut stop: oneshot::Receiver<()>,
+    mut ended: watch::Receiver<Option<Disconnect>>,
+    ended_tx: Arc<watch::Sender<Option<Disconnect>>>,
+    heartbeat: Heartbeat,
+    pong: Arc<PongSlot>,
+    write_timeout: Duration,
 ) where
     S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
 {
+    // What to send for a queued item, if anything is left to send.
+    let frame_for = |item: Out| -> Option<Frame> {
+        match item {
+            Out::Frame(frame) | Out::Data { frame, .. } => Some(frame),
+            Out::Window(stream, grant) => {
+                grant.queued.store(false, Ordering::SeqCst);
+                let owed = grant.owed.swap(0, Ordering::SeqCst);
+                (owed > 0).then(|| Frame::Window {
+                    stream,
+                    credit: u32::try_from(owed).unwrap_or(u32::MAX),
+                })
+            }
+            Out::Pong => {
+                pong.queued.store(false, Ordering::SeqCst);
+                Some(Frame::Pong {
+                    nonce: pong.nonce.load(Ordering::SeqCst),
+                })
+            }
+        }
+    };
+    let ping_every = heartbeat.ping_every;
     let mut tick = tokio::time::interval(ping_every);
     tick.tick().await;
     loop {
         tokio::select! {
-            frame = out.recv() => {
-                let Some(frame) = frame else { break };
-                if let Err(err) = sink.send(Message::Binary(frame.encode())).await {
-                    end(&ended_tx, 1006, err.to_string());
+            item = out.recv() => {
+                let Some(item) = item else { break };
+                let Some(frame) = frame_for(item) else { continue };
+                if let Err((code, reason)) = write(&mut sink, &frame, write_timeout).await {
+                    end(&ended_tx, code, reason);
                     break;
                 }
             }
             _ = &mut stop => {
                 // Send what the streams already queued (their last data and
                 // end-to-end closes) before closing.
-                while let Ok(frame) = out.try_recv() {
-                    if sink.send(Message::Binary(frame.encode())).await.is_err() {
+                while let Ok(item) = out.try_recv() {
+                    let Some(frame) = frame_for(item) else { continue };
+                    if write(&mut sink, &frame, write_timeout).await.is_err() {
                         break;
                     }
                 }
                 end(&ended_tx, close::NORMAL, "closed by the hub");
-                let _ = sink.send(Message::Close(None)).await;
+                let _ = tokio::time::timeout(write_timeout, sink.send(Message::Close(None))).await;
                 break;
             }
             _ = ended.changed() => {
-                let _ = sink.send(Message::Close(None)).await;
+                let _ = tokio::time::timeout(write_timeout, sink.send(Message::Close(None))).await;
                 break;
             }
             _ = tick.tick() => {
-                let silent = base.elapsed().saturating_sub(Duration::from_millis(last_seen.load(Ordering::SeqCst)));
+                let seen = Duration::from_millis(heartbeat.last_seen.load(Ordering::SeqCst));
+                let silent = heartbeat.base.elapsed().saturating_sub(seen);
                 if silent > ping_every * 3 {
                     end(&ended_tx, close::HEARTBEAT_TIMEOUT, "the relay stopped answering");
                     break;
                 }
                 let frame = Frame::Ping { nonce: OsRng.next_u64() };
-                if sink.send(Message::Binary(frame.encode())).await.is_err() {
-                    end(&ended_tx, 1006, "connection lost");
+                if let Err((code, reason)) = write(&mut sink, &frame, write_timeout).await {
+                    end(&ended_tx, code, reason);
                     break;
                 }
             }
         }
     }
-    let _ = sink.close().await;
+    let _ = tokio::time::timeout(write_timeout, sink.close()).await;
 }
 
 struct Reader {
@@ -443,7 +607,8 @@ impl Reader {
                 Ok(())
             }
             Frame::Ping { nonce } => {
-                self.shared.send(Frame::Pong { nonce });
+                // Coalesced: however fast the relay pings, one pong waits.
+                self.shared.pong(nonce);
                 Ok(())
             }
             Frame::Pong { .. } => Ok(()),
@@ -460,6 +625,9 @@ impl Reader {
             if streams.contains_key(&stream) {
                 return Err("the relay opened a stream twice");
             }
+            if streams.len() >= self.shared.max_streams {
+                return Err("the relay opened more streams than it allows");
+            }
             streams.insert(
                 stream,
                 Entry {
@@ -474,8 +642,10 @@ impl Reader {
             id: stream,
             credit,
             pending,
+            grant: Arc::new(Grant::default()),
             shared: self.shared.clone(),
             closed,
+            credit_timeout: self.options.credit_timeout,
         });
         let pending = PendingStream {
             id: stream,
@@ -495,8 +665,8 @@ impl Reader {
     fn data(&self, stream: u32, payload: Bytes) {
         let mut streams = self.shared.streams.lock().expect("streams lock");
         let Some(entry) = streams.get(&stream) else { return };
-        let len = payload.len() as u64;
-        let pending = entry.pending.fetch_add(len, Ordering::SeqCst) + len;
+        let cost = data_cost(payload.len());
+        let pending = entry.pending.fetch_add(cost, Ordering::SeqCst) + cost;
         if pending > self.recv_window {
             // The relay sent more than it was granted.
             let entry = streams.remove(&stream).expect("present");
@@ -583,8 +753,9 @@ pub enum ServeEnd {
 
 /// Keeps the hub connected to `relay`, reconnecting with backoff, and runs
 /// `handler` on every stream that finishes its handshake. Returns when
-/// `shutdown` turns true (or its sender is dropped), or when another
-/// connection of the same hub takes over.
+/// `shutdown` turns true (or its sender is dropped), or when other
+/// connections of the same hub took over
+/// [`HubOptions::stop_after_replaced`] times in a row.
 pub async fn serve<F, Fut>(
     relay: &str,
     identity: Arc<HubIdentity>,
@@ -599,6 +770,8 @@ where
     const MIN: Duration = Duration::from_millis(250);
     const MAX: Duration = Duration::from_secs(30);
     let handler = Arc::new(handler);
+    let stop_after_replaced = options.stop_after_replaced.max(1);
+    let mut replaced = 0u32;
     let mut backoff = MIN;
     loop {
         if *shutdown.borrow() {
@@ -635,8 +808,22 @@ where
                 let why = connection.disconnect();
                 tracing::info!(code = why.as_ref().map(|d| d.code), "hub's relay connection ended");
                 if why.is_some_and(|d| d.code == close::REPLACED) {
-                    return ServeEnd::Replaced;
+                    replaced += 1;
+                    if replaced >= stop_after_replaced {
+                        return ServeEnd::Replaced;
+                    }
+                    tracing::warn!(
+                        replaced,
+                        stop_after_replaced,
+                        "another connection of this hub took over; trying again"
+                    );
+                    tokio::select! {
+                        _ = tokio::time::sleep(options.replaced_backoff) => {}
+                        _ = shutdown.changed() => return ServeEnd::Shutdown,
+                    }
+                    continue;
                 }
+                replaced = 0;
                 if since.elapsed() > Duration::from_secs(60) {
                     backoff = MIN;
                 }

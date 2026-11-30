@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! relay → hub   {"t":"challenge","v":1,"challenge":"<b64u 32>","ts":<ms>}
-//! hub → relay   {"t":"auth","v":1,"hub_key":"…","challenge":"…","nonce":"…","ts":<ms>,"sig":"…"}
+//! hub → relay   {"t":"auth","v":1,"origin":"https://pill.link","hub_key":"…","challenge":"…","nonce":"…","ts":<ms>,"sig":"…"}
 //! relay → hub   {"t":"welcome","v":1,"hub_id":"…","replaced":false,"limits":{…}}
 //! relay → hub   {"t":"bye","code":4013,"reason":"replaced by a newer connection"}
 //! ```

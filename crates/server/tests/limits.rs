@@ -10,6 +10,7 @@ use bytes::Bytes;
 use common::*;
 use futures_util::SinkExt;
 use pill_link_client::{ClientError, HubIdentity, connect_device};
+use pill_link_protocol::frame::{HEADER_LEN, data_cost};
 use pill_link_protocol::{Frame, close};
 use pill_link_server::Rate;
 use tokio_tungstenite::tungstenite::Message;
@@ -79,7 +80,9 @@ async fn the_relay_holds_device_data_to_the_hubs_window() {
     assert_eq!(opened as usize, window);
 
     // The device sends far more than the window; the hub grants nothing.
+    // Each frame costs its payload and its header.
     const CHUNK: usize = 8192;
+    let cost = data_cost(CHUNK) as usize;
     for i in 0..12u8 {
         device.send(Message::Binary(Bytes::from(vec![i; CHUNK]))).await.unwrap();
     }
@@ -91,13 +94,14 @@ async fn the_relay_holds_device_data_to_the_hubs_window() {
         assert_eq!(s, stream);
         received += payload.len();
     }
-    assert_eq!(received, (window / CHUNK) * CHUNK, "no more than the window");
+    assert_eq!(received, (window / cost) * CHUNK, "no more than the window");
+    let left = window - (window / cost) * cost;
 
-    // Granting room lets exactly that much more through.
+    // Granting room for two more frames lets exactly those through.
     hub.send(Message::Binary(
         Frame::Window {
             stream,
-            credit: (2 * CHUNK) as u32,
+            credit: (2 * cost - left) as u32,
         }
         .encode(),
     ))
@@ -166,7 +170,7 @@ async fn data_from_the_hub_reaches_the_device_unchanged() {
     match next_frame(&mut hub, Duration::from_secs(5)).await {
         Some(Frame::Window { stream: s, credit }) => {
             assert_eq!(s, stream);
-            assert_eq!(credit as usize, payload.len());
+            assert_eq!(credit as usize, payload.len() + HEADER_LEN);
         }
         other => panic!("expected a window, got {other:?}"),
     }
@@ -347,4 +351,254 @@ async fn metrics_need_their_token() {
     assert!(body.contains("pill_link_hubs_online 0"));
     assert!(body.contains("pill_link_bytes_relayed_total"));
     relay.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn empty_data_frames_are_refused_both_ways() {
+    // From a device: the stream closes with a protocol error.
+    let relay = relay(config()).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let _hub = echo_hub(&relay, &identity, b"").await;
+    let mut device = raw_device(&relay.url(), &identity).await;
+    device.send(Message::Binary(Bytes::new())).await.unwrap();
+    assert_eq!(close_code(&mut device).await, close::PROTOCOL);
+
+    // From a hub: the hub is dropped.
+    let other = HubIdentity::generate();
+    let (mut hub, _) = raw_hub(&relay.url(), &other).await;
+    let mut device = raw_device(&relay.url(), &other).await;
+    let Some(Frame::Open { stream, .. }) = next_frame(&mut hub, Duration::from_secs(5)).await else {
+        panic!("expected an open")
+    };
+    let mut empty = vec![2u8];
+    empty.extend_from_slice(&stream.to_be_bytes());
+    hub.send(Message::Binary(Bytes::from(empty))).await.unwrap();
+    let (code, _) = bye_code(&mut hub).await;
+    assert_eq!(code, close::PROTOCOL);
+    assert_eq!(close_code(&mut device).await, close::HUB_GONE);
+    relay.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ping_flood_is_cut_off_and_pongs_are_coalesced() {
+    let relay = relay(config()).await;
+    let identity = HubIdentity::generate();
+    let (mut hub, _) = raw_hub(&relay.url(), &identity).await;
+    // Thousands of pings, without reading a single answer.
+    let mut sent = 0;
+    for nonce in 0..5000u64 {
+        if hub.send(Message::Binary(Frame::Ping { nonce }.encode())).await.is_err() {
+            break;
+        }
+        sent += 1;
+    }
+    assert!(sent > 20);
+    // The relay answered at most the burst, then dropped the hub.
+    let mut pongs = 0;
+    let code = loop {
+        match tokio::time::timeout(Duration::from_secs(5), futures_util::StreamExt::next(&mut hub))
+            .await
+            .expect("answers in time")
+        {
+            Some(Ok(Message::Binary(bytes))) => {
+                if let Ok(Frame::Pong { .. }) = Frame::decode(&bytes) {
+                    pongs += 1;
+                }
+            }
+            Some(Ok(Message::Text(text))) => {
+                if let Ok(pill_link_protocol::RelayMessage::Bye { code, .. }) = serde_json::from_str(text.as_str()) {
+                    break code;
+                }
+            }
+            Some(Ok(_)) => {}
+            Some(Err(_)) | None => break 1006,
+        }
+    };
+    assert_eq!(code, close::LIMIT);
+    assert!(pongs <= 11, "{pongs} pongs");
+    eventually("hub dropped", || relay.relay().hubs_online() == 0).await;
+    relay.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stalled_hub_does_not_grow_the_relay() {
+    // A hub that reads nothing and grants nothing, while its devices push
+    // as fast as they can: the relay forwards at most a window per stream,
+    // holds the devices back, then drops the silent hub and lets go of
+    // everything.
+    let mut config = config();
+    config.max_frame = pill_link_protocol::MIN_MAX_FRAME;
+    config.window = pill_link_protocol::MIN_MAX_FRAME * 2;
+    let window = config.window as usize;
+    let relay = relay(config).await;
+    let identity = HubIdentity::generate();
+    let (mut hub, _) = raw_hub(&relay.url(), &identity).await;
+    const DEVICES: usize = 4;
+    const FRAME: usize = 16 * 1024;
+    let mut pushers = Vec::new();
+    for _ in 0..DEVICES {
+        let mut device = raw_device(&relay.url(), &identity).await;
+        pushers.push(tokio::spawn(async move {
+            // Far more than any socket buffers hold.
+            for _ in 0..8192 {
+                let frame = Bytes::from(vec![7u8; FRAME]);
+                if device.send(Message::Binary(frame)).await.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+    // Per stream at most a window of credit is queued, each frame charged a
+    // little more for its queue entry.
+    let bound = DEVICES * (window + (window / FRAME + 1) * 128);
+    for _ in 0..40 {
+        let buffered = relay.relay().buffered_bytes();
+        assert!(buffered <= bound, "relay buffered {buffered} bytes, bound {bound}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(pushers.iter().all(|p| !p.is_finished()), "the devices are held back");
+    // The hub answers no pings: dropped, and every byte let go.
+    eventually("silent hub dropped", || relay.relay().hubs_online() == 0).await;
+    eventually("buffers freed", || relay.relay().buffered_bytes() == 0).await;
+    // What reached the hub was within the window of each stream.
+    let mut received = 0;
+    while let Some(frame) = next_frame(&mut hub, Duration::from_secs(2)).await {
+        if let Frame::Data { payload, .. } = frame {
+            received += payload.len();
+        }
+    }
+    assert!(received > 0);
+    assert!(received <= DEVICES * window, "{received} bytes reached the hub");
+    for pusher in pushers {
+        pusher.abort();
+    }
+    relay.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hubs_are_capped_per_address() {
+    let mut config = config();
+    config.max_hubs_per_ip = 2;
+    let relay = relay(config).await;
+    let _a = echo_hub(&relay, &Arc::new(HubIdentity::generate()), b"").await;
+    let _b = echo_hub(&relay, &Arc::new(HubIdentity::generate()), b"").await;
+    match pill_link_client::HubConnection::connect(&relay.url(), Arc::new(HubIdentity::generate())).await {
+        Err(ClientError::Rejected { code, .. }) => assert_eq!(code, close::LIMIT),
+        other => panic!("expected the limit, got {:?}", other.map(|_| ())),
+    }
+    assert_eq!(relay.relay().hubs_online(), 2);
+    relay.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sockets_waiting_to_authenticate_are_capped() {
+    let mut config = config();
+    config.max_pending_auth = 1;
+    config.auth_timeout = Duration::from_secs(2);
+    let relay = relay(config).await;
+    // One socket holds the only slot by never answering its challenge.
+    let (_waiting, _) = raw_challenge(&relay.url()).await;
+    match pill_link_client::HubConnection::connect(&relay.url(), Arc::new(HubIdentity::generate())).await {
+        Err(ClientError::Refused(503)) => {}
+        other => panic!("expected 503, got {:?}", other.map(|_| ())),
+    }
+    // Once it times out, the slot is free again.
+    eventually("slot freed", || relay.relay().pending_auth() == 0).await;
+    let _hub = pill_link_client::HubConnection::connect(&relay.url(), Arc::new(HubIdentity::generate()))
+        .await
+        .unwrap();
+    relay.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_request_headers_are_cut_off() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut config = config();
+    config.header_read_timeout = Duration::from_millis(300);
+    let relay = relay(config).await;
+    let mut slow = tokio::net::TcpStream::connect(relay.addr()).await.unwrap();
+    slow.write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\n").await.unwrap();
+    let mut buf = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(5), slow.read_to_end(&mut buf)).await;
+    assert!(read.is_ok(), "the relay closed the slow connection");
+    relay.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connections_are_capped() {
+    let mut config = config();
+    config.max_connections = 2;
+    let relay = relay(config).await;
+    let first = tokio::net::TcpStream::connect(relay.addr()).await.unwrap();
+    let _second = tokio::net::TcpStream::connect(relay.addr()).await.unwrap();
+    // A third is not served while two are open...
+    let third = tokio::spawn({
+        let addr = relay.addr();
+        async move { get(addr, "/healthz", &[]).await.0 }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!third.is_finished());
+    // ...and is once one closes.
+    drop(first);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), third)
+            .await
+            .unwrap()
+            .unwrap(),
+        200
+    );
+    relay.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hsts_is_sent_over_https_only() {
+    let relay = relay(config()).await;
+    let (_, head, _) = get(relay.addr(), "/healthz", &[]).await;
+    assert!(!head.contains("strict-transport-security"));
+    let (_, head, _) = get(relay.addr(), "/healthz", &[("X-Forwarded-Proto", "https")]).await;
+    assert!(
+        head.contains("strict-transport-security: max-age=31536000; includesubdomains"),
+        "{head}"
+    );
+    relay.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hub_refuses_a_relay_whose_window_is_too_small() {
+    // A fake relay that welcomes the hub with a window no sealed frame fits.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        let challenge = pill_link_protocol::Challenge::new([1; 32], pill_link_protocol::unix_ms());
+        ws.send(Message::Text(
+            serde_json::to_string(&challenge.message()).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+        let _auth = futures_util::StreamExt::next(&mut ws).await;
+        let identity_id = HubIdentity::from_secret_bytes(&[9; 32]).hub_id();
+        let welcome = pill_link_protocol::RelayMessage::Welcome {
+            v: 1,
+            hub_id: identity_id,
+            replaced: false,
+            limits: pill_link_protocol::Limits {
+                max_frame: 65_536,
+                window: 1000,
+                max_streams: 4,
+                ping_interval_ms: 20_000,
+                idle_timeout_ms: 300_000,
+            },
+        };
+        ws.send(Message::Text(serde_json::to_string(&welcome).unwrap().into()))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    });
+    let identity = Arc::new(HubIdentity::from_secret_bytes(&[9; 32]));
+    match pill_link_client::HubConnection::connect(&format!("http://{addr}"), identity).await {
+        Err(ClientError::Protocol(why)) => assert!(why.contains("too small"), "{why}"),
+        other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
+    }
 }

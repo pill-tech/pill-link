@@ -19,8 +19,9 @@ command (see [Self-hosting](#self-hosting)).
 ## How it works
 
 1. **The hub dials out.** `pill-hub` opens one WebSocket to `wss://pill.link/v1/hub/connect` and
-   proves it holds its Ed25519 key by signing a fresh challenge. The relay routes it by `hub_id`,
-   a short digest of that key.
+   proves it holds its Ed25519 key by signing a fresh challenge together with the relay origin it
+   dialed (`https://pill.link`), so the proof is no good at any other relay. The relay routes it by
+   `hub_id`, a short digest of that key.
 2. **A screen opens a tunnel.** A paired screen (or a node) opens
    `wss://pill.link/v1/tunnel/<hub_id>`. The relay opens a stream to the hub over the hub's
    connection and passes frames both ways, with per-stream flow control.
@@ -102,13 +103,18 @@ It needs WebCrypto X25519 and Ed25519 (current Chrome, Edge, Firefox and Safari;
 ## Self-hosting
 
 ```sh
-docker compose up -d        # builds and runs the relay on :8080
+PILL_LINK_PUBLIC_URL=https://relay.example.com docker compose up -d   # builds and runs the relay on :8080
 curl localhost:8080/healthz # {"hubs":0,"ok":true,"protocol":1,"tunnels":0,"version":"0.1.0"}
 ```
 
 Put TLS in front of it (Caddy, nginx, a cloud load balancer, or Fly.io with the included
 `fly.toml`) and point hubs and screens at `https://<your host>`. WebSockets must pass through,
-with idle timeouts above the relay's 20 s ping. Without Docker:
+with idle timeouts above the relay's 20 s ping.
+
+`PILL_LINK_PUBLIC_URL` must be the origin hubs dial (`https://<your host>`, no path): hubs sign it
+into their proof of key, and the relay refuses proofs signed for any other origin. It is required
+whenever the relay listens beyond loopback. On loopback it defaults to `http://<listen address>`,
+which is enough to try the relay locally without Docker:
 
 ```sh
 cargo build --release -p pill-link-server
@@ -116,7 +122,33 @@ PILL_LINK_LISTEN=127.0.0.1:8080 ./target/release/pill-link
 ```
 
 The relay keeps all state in memory. Restarting it drops connections, and hubs reconnect by
-themselves (`serve()` backs off from 250 ms up to 30 s).
+themselves (`serve()` backs off from 250 ms up to 30 s). When another process with the same hub key
+takes over, `serve()` waits (`HubOptions::replaced_backoff`, 15 s) and tries again, and stops with
+`ServeEnd::Replaced` only after `HubOptions::stop_after_replaced` (3) takeovers in a row, so a
+rolling upgrade where the old process reconnects for a moment cannot take the new one down for
+good. Set it to 1 to stop at the first takeover.
+
+### One machine per relay
+
+The relay keeps its routing table in memory: a hub is reachable only through the machine it is
+connected to. Run **exactly one** instance behind a hostname. Two instances behind one name are
+split-brain: a device that lands on the wrong one is told 4004 (hub offline) while the hub is
+online on the other. On Fly.io the included `fly.toml` disables auto-start; deploy with
+`fly deploy --ha=false` and keep `fly scale count 1`.
+
+Scaling past one machine needs routing by hub id first, for example a `fly-replay` answer that
+sends `/v1/tunnel/{hub_id}` to the machine holding that hub's connection. Until then, scale up
+(a bigger machine and the limits below), not out.
+
+### Memory
+
+Every byte the relay queues for a peer is charged to one budget, `PILL_LINK_BUFFER_BUDGET`
+(256 MiB by default). Flow control keeps each stream to one window (64 KiB by default) in each
+direction; the budget keeps the sum of all of them in bounds, so many streams buffering at once
+cannot exhaust memory. The defaults fit a 1 GB machine: 256 MiB of queued data, plus at most
+10,500 connections (2,000 hubs, 8,000 tunnels, 256 hubs still authenticating, the rest plain
+HTTP) at a few tens of KiB of socket buffers each. Scale the connection limits and the budget
+together with the machine's memory.
 
 ### Settings
 
@@ -125,15 +157,21 @@ All settings come from environment variables; `pill-link --help` lists them.
 | Variable | Default | |
 | --- | --- | --- |
 | `PILL_LINK_LISTEN` | `0.0.0.0:8080` (or `0.0.0.0:$PORT`) | listen address |
-| `PILL_LINK_PUBLIC_URL` | taken from the request | this relay's origin, for links it hands out |
-| `PILL_LINK_APP_URL` | unset (shows a short page) | where `/pair/{hub_id}` sends browsers |
+| `PILL_LINK_PUBLIC_URL` | required beyond loopback | this relay's origin: signed by hubs, and used for links it hands out |
+| `PILL_LINK_APP_URL` | unset (shows a short page) | where `/pair/{hub_id}` sends browsers (no `#` fragment) |
 | `PILL_LINK_CLIENT_IP_HEADER` | unset (peer address) | client address header from a trusted proxy, such as `fly-client-ip` |
 | `PILL_LINK_METRICS_TOKEN` | unset (`/metrics` off) | bearer token for Prometheus `/metrics` (16+ characters) |
-| `PILL_LINK_MAX_FRAME` | `65536` | largest frame, in bytes |
-| `PILL_LINK_WINDOW` | `262144` | per-stream flow-control window, in bytes |
+| `PILL_LINK_MAX_FRAME` | `32768` | largest frame payload, in bytes |
+| `PILL_LINK_WINDOW` | `65536` | per-stream flow-control credit, in bytes (at least max frame + 5) |
+| `PILL_LINK_BUFFER_BUDGET` | `268435456` | bytes queued for all peers at once |
 | `PILL_LINK_MAX_STREAMS_PER_HUB` | `256` | |
-| `PILL_LINK_MAX_HUBS` / `_MAX_TUNNELS` / `_MAX_TUNNELS_PER_IP` | `10000` / `100000` / `128` | |
-| `PILL_LINK_IDLE_TIMEOUT_SECS` | `300` | close streams that carry nothing |
+| `PILL_LINK_MAX_HUBS` / `_MAX_HUBS_PER_IP` | `2000` / `8` | addresses count by IPv4 address or IPv6 /64 |
+| `PILL_LINK_MAX_TUNNELS` / `_MAX_TUNNELS_PER_IP` | `8000` / `128` | |
+| `PILL_LINK_MAX_PENDING_AUTH` | `256` | hub sockets that have not proved their key yet |
+| `PILL_LINK_MAX_CONNECTIONS` | `10500` | TCP connections of every kind; the relay stops accepting at the cap |
+| `PILL_LINK_WRITE_TIMEOUT_SECS` | `20` | a peer that takes longer to take one write is dropped |
+| `PILL_LINK_HEADER_TIMEOUT_SECS` | `10` | time a client has to send a request's headers |
+| `PILL_LINK_IDLE_TIMEOUT_SECS` | `300` | close streams whose device neither sends nor answers pings |
 | `PILL_LINK_PING_INTERVAL_SECS` | `20` | hubs are dropped after 3 silent intervals |
 | `PILL_LINK_RATE_TUNNEL` | `120/60` | tunnel opens per minute per address, `/burst` |
 | `PILL_LINK_RATE_HUB_CONNECT` | `30/10` | hub connections per minute per address |

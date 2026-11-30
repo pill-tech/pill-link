@@ -1,5 +1,18 @@
-# The hosted relay at pill.link runs on Fly.io: `fly deploy`.
+# The hosted relay at pill.link runs on Fly.io.
 # Set the metrics token as a secret: `fly secrets set PILL_LINK_METRICS_TOKEN=…`.
+#
+# ONE MACHINE ONLY. The relay keeps its routing table (which hub is connected
+# where) in memory, so a hub on one machine is invisible to a device that
+# lands on another: two machines means split-brain, with devices told 4004
+# (hub offline) for hubs that are online elsewhere. Deploy and scale with
+#
+#   fly deploy --ha=false
+#   fly scale count 1
+#
+# and never let Fly start a second machine (auto_start_machines = false
+# below). Scaling past one machine needs routing by hub id first: a
+# `fly-replay` header that sends `/v1/tunnel/{hub_id}` to the machine holding
+# that hub (see README.md, "Scaling past one machine").
 app = "pill-link"
 primary_region = "fra"
 kill_signal = "SIGTERM"
@@ -10,23 +23,37 @@ kill_timeout = "15s"
 
 [env]
   PILL_LINK_LISTEN = "0.0.0.0:8080"
+  # Hubs sign this origin into their proof of key; it must be the address
+  # they dial.
   PILL_LINK_PUBLIC_URL = "https://pill.link"
   PILL_LINK_CLIENT_IP_HEADER = "fly-client-ip"
   PILL_LINK_LOG_FORMAT = "json"
   RUST_LOG = "info"
+  # Sized for the 1 GB machine below (these are the defaults, set here so
+  # they are visible): at most 256 MiB of relayed data queued at once, and
+  # 10,500 connections of every kind.
+  PILL_LINK_BUFFER_BUDGET = "268435456"
+  PILL_LINK_WINDOW = "65536"
+  PILL_LINK_MAX_HUBS = "2000"
+  PILL_LINK_MAX_TUNNELS = "8000"
+  PILL_LINK_MAX_PENDING_AUTH = "256"
+  PILL_LINK_MAX_CONNECTIONS = "10500"
 
 [http_service]
   internal_port = 8080
   force_https = true
-  # Hubs hold long-lived WebSockets: never stop machines under them.
+  # Hubs hold long-lived WebSockets: never stop the machine under them, and
+  # never start a second one (split-brain, see above).
   auto_stop_machines = "off"
-  auto_start_machines = true
+  auto_start_machines = false
   min_machines_running = 1
 
+  # Fly's proxy turns connections away before the relay's own cap
+  # (PILL_LINK_MAX_CONNECTIONS) is reached.
   [http_service.concurrency]
     type = "connections"
-    soft_limit = 20000
-    hard_limit = 25000
+    soft_limit = 9000
+    hard_limit = 10000
 
   [[http_service.checks]]
     grace_period = "5s"

@@ -19,6 +19,9 @@ pill-link-client = { path = "crates/client" }
 # async / net
 tokio = { version = "1.47", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
 axum = { version = "0.8", default-features = false, features = ["ws", "http1", "tokio", "json", "query"] }
+hyper = { version = "1.6", default-features = false, features = ["server", "http1"] }
+hyper-util = { version = "0.1.10", default-features = false, features = ["tokio", "server", "http1"] }
+tower = { version = "0.5.2", default-features = false, features = ["util"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 bytes = "1.10"

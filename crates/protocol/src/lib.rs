@@ -13,6 +13,7 @@
 //! - [`frame`]: the binary frames that multiplex device streams over the
 //!   hub's one connection.
 //! - [`close`]: close codes shared by the relay, hubs and devices.
+//! - [`origin`]: a relay's canonical origin, which a hub's proof is bound to.
 //!
 //! The end-to-end encryption that keeps the relay blind lives in
 //! `pill-link-crypto`; the relay only ever moves the opaque bytes it makes.
@@ -23,11 +24,13 @@ pub mod close;
 pub mod control;
 pub mod frame;
 pub mod ids;
+pub mod origin;
 
 pub use auth::{AuthError, AuthPolicy, Challenge, HubAuth};
 pub use control::{HubMessage, Limits, RelayMessage};
 pub use frame::{Frame, FrameError};
 pub use ids::{HubId, HubKey, IdError};
+pub use origin::{OriginError, canonical_origin, parse_origin};
 
 /// The protocol version this crate speaks, in `v` fields.
 pub const PROTOCOL_VERSION: u8 = 1;
@@ -39,15 +42,17 @@ pub const HUB_CONNECT_PATH: &str = "/v1/hub/connect";
 pub const TUNNEL_PATH_PREFIX: &str = "/v1/tunnel/";
 
 /// The largest opaque payload the relay forwards in one frame, by default.
-pub const DEFAULT_MAX_FRAME: u32 = 64 * 1024;
+pub const DEFAULT_MAX_FRAME: u32 = 32 * 1024;
 
 /// The smallest `max_frame` a relay may announce: one sealed fragment of
 /// `pill-link-crypto` (16 KiB of plaintext plus its overhead) must fit.
 pub const MIN_MAX_FRAME: u32 = 17 * 1024;
 
-/// The bytes of payload either side may have in flight on one stream
-/// before the other grants more, by default.
-pub const DEFAULT_WINDOW: u32 = 256 * 1024;
+/// The credit either side may have in flight on one stream before the
+/// other grants more, by default. Credit counts each `Data` frame's payload
+/// and its header ([`frame::data_cost`]), so a window must be at least
+/// `max_frame + frame::HEADER_LEN`.
+pub const DEFAULT_WINDOW: u32 = 64 * 1024;
 
 /// The path a device opens its tunnel to `hub_id` on.
 pub fn tunnel_path(hub_id: &HubId) -> String {

@@ -686,6 +686,8 @@ dependencies = [
  "axum",
  "bytes",
  "futures-util",
+ "hyper",
+ "hyper-util",
  "pill-link-client",
  "pill-link-crypto",
  "pill-link-protocol",
@@ -695,6 +697,7 @@ dependencies = [
  "subtle",
  "tokio",
  "tokio-tungstenite 0.30.0",
+ "tower",
  "tracing",
  "tracing-subscriber",
 ]

@@ -51,9 +51,11 @@ impl HubIdentity {
         &self.signing
     }
 
-    /// Answers a relay's challenge.
-    pub fn sign_auth(&self, challenge: &[u8; CHALLENGE_LEN], now_ms: u64) -> HubAuth {
-        sign_auth(&self.signing, challenge, now_ms)
+    /// Answers the challenge of the relay at `origin`: the canonical origin
+    /// (`pill_link_protocol::canonical_origin`) of the address the hub
+    /// dialed, never one the relay names.
+    pub fn sign_auth(&self, origin: &str, challenge: &[u8; CHALLENGE_LEN], now_ms: u64) -> HubAuth {
+        sign_auth(&self.signing, origin, challenge, now_ms)
     }
 }
 

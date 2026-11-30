@@ -17,13 +17,20 @@ export const KIND_FINAL = 0;
 export const KIND_MORE = 1;
 export const KIND_CLOSE = 2;
 export const MAX_FRAGMENT = 16 * 1024;
+/** The largest sealed frame: kind, a full fragment and the 16-byte tag. */
+export const MAX_SEALED = 1 + MAX_FRAGMENT + 16;
 export const DEFAULT_MAX_MESSAGE = 16 * 1024 * 1024;
+/** The most received-but-unread bytes a tunnel holds before it fails. */
+export const DEFAULT_MAX_QUEUED = 32 * 1024 * 1024;
+/** The longest close reason, in UTF-8 bytes (what fits a WebSocket close frame). */
+export const MAX_REASON = 123;
 
 const HELLO = 1;
 const REPLY = 2;
 const REPLY_LEN = 101;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+const strictDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 /** Bytes backed by a plain ArrayBuffer, as WebCrypto and WebSocket take them. */
 export type Bytes = Uint8Array<ArrayBuffer>;
@@ -90,11 +97,37 @@ async function sha256(...parts: Uint8Array[]): Promise<Bytes> {
 
 // ---------------------------------------------------------------- identity
 
+const P = (1n << 255n) - 19n;
+/** An order-8 point's y; the other is P - this. */
+const Y_ORDER_8 = 0x7a03ac9277fdc74ec6cc392cfa53202a0f67100d760b3cba4fd84d3d706a17c7n;
+/**
+ * The y-coordinates of Ed25519's eight small-order points: the identity
+ * (y = 1), the order-2 point (y = -1), the two order-4 points (y = 0) and
+ * the four order-8 points. With the sign bit, their eight encodings are
+ * 01 00…00, ec ff…ff 7f, 00 00…00, 00 00…80, c7 17…03 7a, c7 17…03 fa,
+ * 26 e8…fc 05 and 26 e8…fc 85.
+ */
+const SMALL_ORDER_Y = [1n, P - 1n, 0n, Y_ORDER_8, P - Y_ORDER_8];
+
+/**
+ * Whether 32 bytes are an Ed25519 key a hub could hold: not one of the
+ * small-order points (which "verify" signatures they never made under some
+ * implementations), and canonically encoded (y below p). The Rust side
+ * refuses the same keys; WebCrypto does not promise to.
+ */
+export function isUsableHubKey(bytes: Uint8Array): boolean {
+  if (bytes.length !== 32) return false;
+  let y = 0n;
+  for (let i = 31; i >= 0; i--) y = (y << 8n) | BigInt(i === 31 ? bytes[i] & 0x7f : bytes[i]);
+  return y < P && !SMALL_ORDER_Y.includes(y);
+}
+
 /** The 32 bytes of a hub key (43 characters of unpadded base64url). */
 export function decodeHubKey(hubKey: string): Bytes {
   if (hubKey.length !== 43) throw new TunnelError("a hub key is 43 characters of base64url");
   const bytes = base64urlDecode(hubKey);
   if (bytes.length !== 32 || base64urlEncode(bytes) !== hubKey) throw new TunnelError("bad hub key");
+  if (!isUsableHubKey(bytes)) throw new TunnelError("not a usable hub key");
   return bytes;
 }
 
@@ -105,7 +138,7 @@ export async function hubIdFromKey(hubKey: string): Promise<string> {
 }
 
 export interface PairingLink {
-  /** The relay's origin, such as https://pill.link. */
+  /** The relay's origin, such as https://pill.link, and any base path. */
   relay: string;
   hubId: string;
   hubKey: string;
@@ -114,22 +147,135 @@ export interface PairingLink {
 }
 
 /**
+ * The canonical origin of an http(s) or ws(s) address, as the Rust side
+ * makes it: scheme http or https, host lower-cased, default port dropped,
+ * no user info. Anything after the host is ignored.
+ */
+export function canonicalOrigin(address: string): string {
+  const text = address.trim();
+  const schemeAt = text.indexOf("://");
+  if (schemeAt < 0) throw new TunnelError("no scheme");
+  const scheme = text.slice(0, schemeAt).toLowerCase();
+  const [name, defaultPort] =
+    scheme === "https" || scheme === "wss" ? ["https", 443] : scheme === "http" || scheme === "ws" ? ["http", 80] : ["", 0];
+  if (!name) throw new TunnelError("not an http(s) or ws(s) address");
+  const rest = text.slice(schemeAt + 3);
+  const end = rest.search(/[/?#\\]/);
+  const authority = (end < 0 ? rest : rest.slice(0, end)).toLowerCase();
+  if (authority.includes("@")) throw new TunnelError("user info is not allowed");
+  let host: string;
+  let port: string | undefined;
+  if (authority.startsWith("[")) {
+    const close = authority.indexOf("]");
+    const inside = authority.slice(1, close);
+    if (close < 0 || !/^[0-9a-f:.]+$/.test(inside)) throw new TunnelError("bad host");
+    host = `[${inside}]`;
+    const after = authority.slice(close + 1);
+    if (after) {
+      if (!after.startsWith(":")) throw new TunnelError("bad port");
+      port = after.slice(1);
+    }
+  } else {
+    const colon = authority.indexOf(":");
+    host = colon < 0 ? authority : authority.slice(0, colon);
+    port = colon < 0 ? undefined : authority.slice(colon + 1);
+    if (!/^[a-z0-9._-]+$/.test(host)) throw new TunnelError("bad host");
+  }
+  let suffix = "";
+  if (port !== undefined) {
+    if (!/^[0-9]{1,5}$/.test(port)) throw new TunnelError("bad port");
+    const n = Number(port);
+    if (n < 1 || n > 65535) throw new TunnelError("bad port");
+    if (n !== defaultPort) suffix = `:${n}`;
+  }
+  const origin = `${name}://${host}${suffix}`;
+  if (origin.length > 255) throw new TunnelError("origin too long");
+  return origin;
+}
+
+/** Strict percent-decoding: `%` starts two hex digits, `+` is a plus, and the result must be UTF-8. */
+function percentDecode(text: string): string {
+  const bytes: number[] = [];
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "%") {
+      const hex = text.slice(i + 1, i + 3);
+      if (!/^[0-9a-fA-F]{2}$/.test(hex)) throw new TunnelError("bad percent-encoding");
+      bytes.push(parseInt(hex, 16));
+      i += 2;
+    } else {
+      bytes.push(text.charCodeAt(i));
+    }
+  }
+  try {
+    return strictDecoder.decode(new Uint8Array(bytes));
+  } catch {
+    throw new TunnelError("bad percent-encoding");
+  }
+}
+
+/**
  * Reads `https://<relay>/pair/<hub_id>#k=<hub_key>&t=<token>`. Refused when
  * the key is missing or belongs to another hub than the path names, before
  * any token is spent.
+ *
+ * The rules match the Rust `PairingLink::parse` exactly: a plain ASCII
+ * http(s) link with no user info, whose path ends in the segments `pair`
+ * and the hub id (one trailing `/` allowed); the segments before it
+ * (letters, digits, `-._~`) are kept as the relay's base path. The query is
+ * ignored. In the fragment, `k` and `t` may each appear once; their values
+ * are percent-decoded (`+` stays `+`).
  */
 export async function parsePairingLink(href: string): Promise<PairingLink> {
-  const url = new URL(href);
-  if (url.protocol !== "https:" && url.protocol !== "http:") throw new TunnelError("not an http(s) link");
-  const match = /^(.*)\/pair\/([a-z2-7]{32})\/?$/.exec(url.pathname);
-  if (!match) throw new TunnelError("no /pair/<hub_id> path");
-  const params = new URLSearchParams(url.hash.slice(1));
-  const hubKey = params.get("k");
-  if (!hubKey) throw new TunnelError("no k= in the link");
-  const hubId = match[2];
+  const text = href.trim();
+  if (!/^[\x21-\x7e]+$/.test(text) || text.includes("\\")) throw new TunnelError("not a plain ASCII link");
+  const hashAt = text.indexOf("#");
+  if (hashAt < 0) throw new TunnelError("no #k= fragment");
+  const address = text.slice(0, hashAt);
+  const fragment = text.slice(hashAt + 1);
+  const schemeAt = address.indexOf("://");
+  if (schemeAt < 0) throw new TunnelError("no scheme");
+  const scheme = address.slice(0, schemeAt).toLowerCase();
+  if (scheme !== "https" && scheme !== "http") throw new TunnelError("not an http(s) link");
+  const rest = address.slice(schemeAt + 3);
+  const pathAt = rest.search(/[/?]/);
+  const host = pathAt < 0 ? rest : rest.slice(0, pathAt);
+  let origin: string;
+  try {
+    origin = canonicalOrigin(`${scheme}://${host}`);
+  } catch {
+    throw new TunnelError("bad host");
+  }
+  let path = pathAt < 0 ? "" : rest.slice(pathAt);
+  const query = path.indexOf("?");
+  if (query >= 0) path = path.slice(0, query);
+  if (!path.startsWith("/")) throw new TunnelError("no /pair/<hub_id> path");
+  path = path.slice(1);
+  if (path.endsWith("/")) path = path.slice(0, -1);
+  const segments = path.split("/");
+  if (segments.length < 2 || segments[segments.length - 2] !== "pair") throw new TunnelError("no /pair/<hub_id> path");
+  const hubId = segments[segments.length - 1];
+  if (!/^[a-z2-7]{32}$/.test(hubId)) throw new TunnelError("bad hub id");
+  const prefix = segments.slice(0, -2);
+  if (prefix.some((s) => s === "" || s === "." || s === ".." || !/^[A-Za-z0-9._~-]+$/.test(s))) {
+    throw new TunnelError("bad path");
+  }
+  const relay = prefix.length > 0 ? `${origin}/${prefix.join("/")}` : origin;
+
+  let hubKey: string | undefined;
+  let token: string | undefined;
+  for (const part of fragment.split("&")) {
+    const eq = part.indexOf("=");
+    if (eq < 0) continue;
+    const name = part.slice(0, eq);
+    if (name !== "k" && name !== "t") continue;
+    if ((name === "k" ? hubKey : token) !== undefined) throw new TunnelError("k= or t= appears twice");
+    const value = percentDecode(part.slice(eq + 1));
+    if (name === "k") hubKey = value;
+    else token = value;
+  }
+  if (hubKey === undefined) throw new TunnelError("no k= in the link");
   if ((await hubIdFromKey(hubKey)) !== hubId) throw new TunnelError("the key is for another hub");
-  const token = params.get("t") || undefined;
-  return { relay: url.origin + match[1], hubId, hubKey, token };
+  return { relay, hubId, hubKey, token: token || undefined };
 }
 
 /** `wss://<relay>/v1/tunnel/<hub_id>`. */
@@ -138,6 +284,24 @@ export function tunnelUrl(relay: string, hubId: string): string {
   const ws = base.replace(/^https:/i, "wss:").replace(/^http:/i, "ws:");
   if (!/^wss?:\/\/[^/]/i.test(ws)) throw new TunnelError("bad relay address");
   return `${ws}/v1/tunnel/${hubId}`;
+}
+
+/**
+ * A close reason as the Rust side sends it: control characters dropped,
+ * then cut to 123 UTF-8 bytes without splitting a character.
+ */
+export function sanitizeReason(reason: string): string {
+  let out = "";
+  let bytes = 0;
+  for (const c of reason) {
+    const code = c.codePointAt(0) ?? 0;
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) continue;
+    const size = encoder.encode(c).length;
+    if (bytes + size > MAX_REASON) break;
+    out += c;
+    bytes += size;
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------- handshake
@@ -274,6 +438,8 @@ export class Initiator {
     const c2h = await hkdf(shared, th, "pill-link/v1 c2h", 32);
     const h2c = await hkdf(shared, th, "pill-link/v1 h2c", 32);
     const sessionId = await hkdf(shared, th, "pill-link/v1 sid", 16);
+    // Done with the shared secret: wipe this copy (WebCrypto keeps its own).
+    shared.fill(0);
     return { sealer: new Sealer(c2h), opener: new Opener(h2c), sessionId };
   }
 }
@@ -333,11 +499,44 @@ export interface TunnelOptions {
   handshakeTimeoutMs?: number;
   /** The largest message taken from the hub (default 16 MiB). */
   maxMessage?: number;
+  /**
+   * The most received bytes held before `recv()` takes them (default 32 MiB).
+   * A browser cannot push back on a WebSocket, so past this the tunnel fails
+   * rather than grow.
+   */
+  maxQueued?: number;
   /** A WebSocket class, where there is no global one. */
   WebSocket?: typeof WebSocket;
 }
 
 type Item = { frame: Uint8Array } | { closed: { code: number; reason: string } };
+
+/** Received items waiting for `recv()`, bounded in bytes. */
+class Inbox {
+  readonly items: Item[] = [];
+  private bytes = 0;
+  overflowed = false;
+  private readonly max: number;
+  constructor(max: number) {
+    this.max = max;
+  }
+  /** Adds an item; false (and nothing added) when it would pass the bound. */
+  push(item: Item): boolean {
+    const size = "frame" in item ? item.frame.length : 0;
+    if (this.bytes + size > this.max) {
+      this.overflowed = true;
+      return false;
+    }
+    this.bytes += size;
+    this.items.push(item);
+    return true;
+  }
+  shift(): Item | undefined {
+    const item = this.items.shift();
+    if (item && "frame" in item) this.bytes -= item.frame.length;
+    return item;
+  }
+}
 
 /** An end-to-end encrypted stream to a hub. */
 export class PillLinkTunnel {
@@ -346,16 +545,20 @@ export class PillLinkTunnel {
   private readonly ws: WebSocket;
   private readonly sealer: Sealer;
   private readonly opener: MessageOpener;
-  private readonly queue: Item[];
+  private readonly inbox: Inbox;
   private wake: (() => void) | null = null;
+  private waiting = false;
+  /** Set once the hub closed the stream on purpose: `recv()` answers null. */
   private ended = false;
+  /** Set once the stream failed: every later `recv()` throws it. */
+  private failure: TunnelError | null = null;
 
-  private constructor(ws: WebSocket, session: Session, queue: Item[], maxMessage: number) {
+  private constructor(ws: WebSocket, session: Session, inbox: Inbox, maxMessage: number) {
     this.ws = ws;
     this.sealer = session.sealer;
     this.opener = new MessageOpener(session.opener, maxMessage);
     this.sessionId = session.sessionId;
-    this.queue = queue;
+    this.inbox = inbox;
   }
 
   /** Opens a tunnel to the hub with `hubKey` through `relay` (such as https://pill.link). */
@@ -370,23 +573,43 @@ export class PillLinkTunnel {
     const initiator = await Initiator.create(hubKey);
     const ws = new WS(url);
     ws.binaryType = "arraybuffer";
-    const queue: Item[] = [];
+    const inbox = new Inbox(options.maxQueued ?? DEFAULT_MAX_QUEUED);
     let notify: (() => void) | null = null;
     let tunnel: PillLinkTunnel | null = null;
+    let done = false;
+    const finish = (item: Item): void => {
+      if (done) return;
+      done = true;
+      inbox.items.push(item);
+      if (tunnel) tunnel.wakeUp();
+      else notify?.();
+    };
     const push = (item: Item): void => {
-      queue.push(item);
+      if (done) return;
+      if (!inbox.push(item)) {
+        finish({ closed: { code: 4029, reason: "too much unread data" } });
+        ws.close(4029, "too much unread data");
+        return;
+      }
       if (tunnel) tunnel.wakeUp();
       else notify?.();
     };
     ws.onmessage = (event: MessageEvent): void => {
       if (typeof event.data === "string") {
-        push({ closed: { code: 4000, reason: "text frame from the relay" } });
+        finish({ closed: { code: 4000, reason: "text frame from the relay" } });
         ws.close(4000);
         return;
       }
-      push({ frame: new Uint8Array(event.data as ArrayBuffer) });
+      const frame = new Uint8Array(event.data as ArrayBuffer);
+      // Nothing larger opens, and nothing empty is allowed.
+      if (frame.length === 0 || frame.length > MAX_SEALED) {
+        finish({ closed: { code: 4000, reason: "bad frame from the relay" } });
+        ws.close(4000);
+        return;
+      }
+      push({ frame });
     };
-    ws.onclose = (event: CloseEvent): void => push({ closed: { code: event.code, reason: event.reason } });
+    ws.onclose = (event: CloseEvent): void => finish({ closed: { code: event.code, reason: event.reason } });
     ws.onerror = (): void => {};
 
     const next = (): Promise<Item> =>
@@ -396,7 +619,7 @@ export class PillLinkTunnel {
           reject(new TunnelError("timed out waiting for the hub"));
         }, timeoutMs);
         const check = (): void => {
-          const item = queue.shift();
+          const item = inbox.shift();
           if (item) {
             clearTimeout(timer);
             notify = null;
@@ -408,13 +631,18 @@ export class PillLinkTunnel {
       });
 
     await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new TunnelError("timed out connecting to the relay")), timeoutMs);
+      const timer = setTimeout(() => {
+        notify = null;
+        // Give up on the socket too, so it does not linger half-open.
+        ws.close();
+        reject(new TunnelError("timed out connecting to the relay"));
+      }, timeoutMs);
       ws.onopen = (): void => {
         clearTimeout(timer);
         resolve();
       };
       notify = (): void => {
-        const item = queue[0];
+        const item = inbox.items[0];
         if (item && "closed" in item) {
           clearTimeout(timer);
           reject(new TunnelError(item.closed.reason || "the relay refused the tunnel", item.closed.code));
@@ -434,7 +662,7 @@ export class PillLinkTunnel {
       ws.close(4000, "handshake failed");
       throw err;
     }
-    tunnel = new PillLinkTunnel(ws, session, queue, options.maxMessage ?? DEFAULT_MAX_MESSAGE);
+    tunnel = new PillLinkTunnel(ws, session, inbox, options.maxMessage ?? DEFAULT_MAX_MESSAGE);
     return tunnel;
   }
 
@@ -446,52 +674,65 @@ export class PillLinkTunnel {
 
   /** Sends one message (bytes, or a string as UTF-8). */
   send(message: Uint8Array | string): void {
-    if (this.ended || this.ws.readyState !== 1) throw new TunnelError("the tunnel is closed");
+    if (this.ended || this.failure || this.ws.readyState !== 1) throw new TunnelError("the tunnel is closed");
     const bytes = typeof message === "string" ? encoder.encode(message) : message;
     for (const frame of sealMessage(this.sealer, bytes)) this.ws.send(frame);
   }
 
+  private fail(error: TunnelError, code: number, reason: string): TunnelError {
+    this.failure = error;
+    this.ws.close(code, reason);
+    return error;
+  }
+
   /**
    * The next message; `null` once the hub closed the stream on purpose.
-   * Rejects when the stream was cut short or anything was tampered with.
+   * Rejects when the stream was cut short or anything was tampered with,
+   * and keeps rejecting with the same error after that. One `recv()` at a
+   * time: a second while the first waits is refused.
    */
   async recv(): Promise<Uint8Array | null> {
-    for (;;) {
-      if (this.ended) return null;
-      const item = this.queue.shift();
-      if (!item) {
-        await new Promise<void>((resolve) => (this.wake = resolve));
-        continue;
+    if (this.waiting) throw new TunnelError("recv() is already waiting; call it again once it returns");
+    this.waiting = true;
+    try {
+      for (;;) {
+        if (this.failure) throw this.failure;
+        if (this.ended) return null;
+        const item = this.inbox.shift();
+        if (!item) {
+          await new Promise<void>((resolve) => (this.wake = resolve));
+          continue;
+        }
+        if ("closed" in item) {
+          this.failure = new TunnelError(item.closed.reason || "the tunnel was cut", item.closed.code);
+          throw this.failure;
+        }
+        let event: TunnelEvent | null;
+        try {
+          event = this.opener.push(item.frame);
+        } catch (err) {
+          const error = err instanceof TunnelError ? err : new TunnelError(String(err));
+          throw this.fail(error, 4000, "tampered");
+        }
+        if (event === null) continue;
+        if (event.type === "close") {
+          this.ended = true;
+          this.ws.close(1000);
+          return null;
+        }
+        return event.data;
       }
-      if ("closed" in item) {
-        this.ended = true;
-        throw new TunnelError(item.closed.reason || "the tunnel was cut", item.closed.code);
-      }
-      let event: TunnelEvent | null;
-      try {
-        event = this.opener.push(item.frame);
-      } catch (err) {
-        this.ended = true;
-        this.ws.close(4000, "tampered");
-        throw err;
-      }
-      if (event === null) continue;
-      if (event.type === "close") {
-        this.ended = true;
-        this.ws.close(1000);
-        return null;
-      }
-      return event.data;
+    } finally {
+      this.waiting = false;
     }
   }
 
   /** Closes the stream: the hub reads the end, not a cut. */
   close(reason = ""): void {
-    if (this.ended) return;
+    if (this.ended || this.failure) return;
     this.ended = true;
     if (this.ws.readyState === 1) {
-      const bytes = encoder.encode(reason).subarray(0, 123);
-      this.ws.send(this.sealer.seal(KIND_CLOSE, bytes));
+      this.ws.send(this.sealer.seal(KIND_CLOSE, encoder.encode(sanitizeReason(reason))));
       this.ws.close(1000);
     }
     this.wakeUp();

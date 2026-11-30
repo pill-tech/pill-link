@@ -4,20 +4,27 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{ConnectInfo, Path, State};
+use axum::extract::{ConnectInfo, Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use pill_link_protocol::HubId;
 use serde_json::json;
 use subtle::ConstantTimeEq;
 
 use crate::config::Config;
+use crate::limit::ip_key;
 use crate::metrics::Metrics;
 use crate::relay::Relay;
 
-/// The caller's address: the proxy's header when one is configured and
-/// holds an address, else the peer.
+/// The key the caller is limited by: its address (the proxy's header when
+/// one is configured and holds an address, else the peer), with IPv6 cut
+/// to its /64 ([`ip_key`]).
 pub(crate) fn client_ip(config: &Config, headers: &HeaderMap, peer: SocketAddr) -> IpAddr {
+    ip_key(raw_client_ip(config, headers, peer))
+}
+
+fn raw_client_ip(config: &Config, headers: &HeaderMap, peer: SocketAddr) -> IpAddr {
     config
         .client_ip_header
         .as_ref()
@@ -82,7 +89,7 @@ fn status_inner(relay: &Relay, raw: &str, ip: IpAddr) -> Response {
 /// The relay's own origin, for links it hands out.
 fn origin(config: &Config, headers: &HeaderMap) -> String {
     if let Some(url) = &config.public_url {
-        return url.clone();
+        return pill_link_protocol::parse_origin(url).unwrap_or_else(|_| url.clone());
     }
     let host = headers
         .get(header::HOST)
@@ -152,16 +159,36 @@ pub(crate) async fn metrics(State(relay): State<Arc<Relay>>, headers: HeaderMap)
     if !bool::from(presented.as_bytes().ct_eq(token.as_bytes())) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let body = relay.metrics.render(relay.hubs_online(), relay.tunnels_open());
+    let body = relay
+        .metrics
+        .render(relay.hubs_online(), relay.tunnels_open(), relay.buffered_bytes());
     no_store(([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response())
 }
 
+/// Whether a request reached the relay over HTTPS: the relay's public URL
+/// is `https://`, or the proxy in front says so.
+fn over_https(config: &Config, headers: &HeaderMap) -> bool {
+    config.public_url.as_deref().is_some_and(|u| u.starts_with("https://"))
+        || headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("https"))
+}
+
 /// Headers on every answer.
-pub(crate) async fn security_headers(mut response: Response) -> Response {
+pub(crate) async fn security_headers(State(relay): State<Arc<Relay>>, request: Request, next: Next) -> Response {
+    let https = over_https(&relay.config, request.headers());
+    let mut response = next.run(request).await;
     let headers = response.headers_mut();
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    if https {
+        headers.insert(
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+        );
+    }
     response
 }
 
@@ -193,6 +220,28 @@ mod tests {
 
         headers.insert("x-forwarded-for", HeaderValue::from_static("garbage"));
         assert_eq!(client_ip(&config, &headers, peer), peer.ip());
+    }
+
+    #[test]
+    fn client_ip_is_cut_to_its_64() {
+        let peer: SocketAddr = "[2001:db8:1:2:3:4:5:6]:5000".parse().unwrap();
+        assert_eq!(
+            client_ip(&Config::default(), &HeaderMap::new(), peer),
+            "2001:db8:1:2::".parse::<IpAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn hsts_only_over_https() {
+        let mut config = Config::default();
+        let mut headers = HeaderMap::new();
+        assert!(!over_https(&config, &headers));
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("HTTPS"));
+        assert!(over_https(&config, &headers));
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("http"));
+        assert!(!over_https(&config, &headers));
+        config.public_url = Some("https://pill.link".into());
+        assert!(over_https(&config, &headers));
     }
 
     #[test]

@@ -52,21 +52,36 @@ Text messages, JSON, tagged by `t`:
 
 ```text
 relay → hub   {"t":"challenge","v":1,"challenge":"<32 random bytes>","ts":<relay ms>}
-hub → relay   {"t":"auth","v":1,"hub_key":"…","challenge":"<echoed>","nonce":"<16 random bytes>","ts":<hub ms>,"sig":"<64 bytes>"}
+hub → relay   {"t":"auth","v":1,"origin":"https://pill.link","hub_key":"…","challenge":"<echoed>",
+               "nonce":"<16 random bytes>","ts":<hub ms>,"sig":"<64 bytes>"}
 relay → hub   {"t":"welcome","v":1,"hub_id":"…","replaced":false,
-               "limits":{"max_frame":65536,"window":262144,"max_streams":256,"ping_interval_ms":20000,"idle_timeout_ms":300000}}
+               "limits":{"max_frame":32768,"window":65536,"max_streams":256,"ping_interval_ms":20000,"idle_timeout_ms":300000}}
 ```
+
+`origin` is the **canonical origin of the relay the hub dialed**, never one
+the relay names: `scheme://host[:port]`, with the scheme `https` (for
+`https` and `wss` addresses) or `http` (for `http` and `ws`), the host lower
+case (IPv6 in brackets), the port left out when it is 443 or 80
+respectively, and no user info, path, query or fragment. A hub that dials
+`wss://Pill.Link:443/v1/hub/connect` signs `https://pill.link`. It is at most
+255 bytes.
 
 `sig` is Ed25519 (strict verification) over:
 
 ```text
-"pill-link/v1/hub-auth\0" ‖ challenge (32) ‖ nonce (16) ‖ ts (u64) ‖ hub_key (32)
+"pill-link/v1/hub-auth\0" ‖ len(origin) (u16) ‖ origin ‖ challenge (32) ‖ nonce (16) ‖ ts (u64) ‖ hub_key (32)
 ```
+
+`web/test/vectors.json` (`auth`) pins one such message byte for byte.
 
 The relay accepts the answer when all of these hold, and otherwise sends
 `{"t":"bye","code":4001,"reason":…}` and closes:
 
 - `v` is 1.
+- `origin` is the relay's own origin: the canonical form of
+  `PILL_LINK_PUBLIC_URL`, or `http://<listen address>` for a relay on
+  loopback with no public URL. A relay listening beyond loopback refuses to
+  start without `PILL_LINK_PUBLIC_URL`.
 - It is the first answer to this challenge. A challenge is spent by its
   first answer, right or wrong.
 - It arrived within 30 s of the challenge (and within the relay's auth
@@ -77,6 +92,10 @@ The relay accepts the answer when all of these hold, and otherwise sends
 
 Because the challenge is fresh for every connection and covered by the
 signature, an answer recorded on one connection is useless on any other.
+Because the origin is covered too, a hostile relay that passes another
+relay's challenge on to a hub that dialed it gets an answer signed for
+itself, which the other relay refuses: it cannot register as the hub
+elsewhere.
 
 ### Takeover
 
@@ -84,9 +103,13 @@ There is at most one connection per `hub_id`. When a second one
 authenticates, it **replaces** the first. The old connection gets
 `{"t":"bye","code":4013}`, its streams are closed with 4012, and `welcome`
 tells the new one `"replaced":true`. Only the holder of the private key can
-take over. A hub that sees 4013 should stop reconnecting, because another
-process holds its key. The Rust client's `serve()` returns
-`ServeEnd::Replaced`. A relay limits takeovers per `hub_id` (12 a minute by
+take over. A hub that is taken over again and again should stop
+reconnecting, because another process holds its key. The Rust client's
+`serve()` waits 15 s after a takeover and connects again, and returns
+`ServeEnd::Replaced` after three takeovers in a row
+(`HubOptions::stop_after_replaced`; 1 stops at the first), so a rolling
+upgrade where the old process reconnects for a moment does not take the new
+one down for good. A relay limits takeovers per `hub_id` (12 a minute by
 default), so two processes with one key cannot thrash.
 
 ### Frames
@@ -107,11 +130,17 @@ kind (u8) ‖ stream (u32) ‖ body
 | 6 | `Pong` | 0 | `nonce` (u64), echoed | both |
 
 The relay picks stream ids. A frame with the wrong length, an unknown kind,
-stream 0 on a stream frame, or any other stream on a ping is a protocol
-error (4000), and the relay drops the hub.
+stream 0 on a stream frame, any other stream on a ping, or a `Data` frame
+with an empty payload is a protocol error (4000), and the relay drops the
+hub.
 
-**Flow control.** Credit counts `Data` payload bytes, per stream and per
-direction, and starts at `limits.window`:
+**Flow control.** Credit is counted per stream and per direction and
+starts at `limits.window`. A `Data` frame costs its payload **plus its
+5-byte header**: `cost = len(payload) + 5`. Counting the header means a
+side can never send unbounded numbers of tiny frames for free, and every
+`Window` grant hands back exactly what the frames it covers cost. A
+window is therefore at least `max_frame + 5`, so the largest frame always
+fits.
 
 - *Device → hub*: the relay forwards a device's frame only once it holds
   that much credit, and the hub grants more (`Window`) as it consumes
@@ -123,12 +152,35 @@ direction, and starts at `limits.window`:
   device. A hub that sends beyond its credit, or grants beyond the window,
   loses that stream (4000).
 
-The relay therefore buffers at most one window per stream and direction.
+Both sides may coalesce grants: one `Window` can cover many frames.
+
+**What the relay buffers.** Every byte the relay holds for a peer is
+charged, with 64 bytes more per frame for its queue entry, to one budget
+for the whole relay (`PILL_LINK_BUFFER_BUDGET`, 256 MiB by default):
+
+- *Toward a hub*, a stream holds at most one window of credit, and its
+  device's frames wait (the relay stops reading the device's socket) until
+  there is credit, budget, and one of the hub's 1,024 queue slots free.
+  Control frames toward a hub are bounded by count: at most an `Open`, a
+  `Close` and one coalesced `Window` per stream, and one coalesced `Pong`. A
+  hub that lets its queue fill anyway is dropped (4029).
+- *Toward a device*, a stream holds at most one window of credit. If taking
+  a frame would spend more than the relay's budget, the stream is closed
+  (4029) instead.
+- Every write to a hub or a device must finish within the write timeout
+  (20 s): a hub that stops reading is dropped (4014); a device that stops
+  reading loses its stream (4008).
+
+So the relay holds at most one window per stream and direction, and never
+more than its budget in all.
 
 **Heartbeat.** The relay pings every `ping_interval_ms` and drops a hub
 it has heard nothing from for three intervals (4014). Hubs should ping too
 and reconnect when the relay goes quiet. Any frame counts as hearing from
-the other side.
+the other side. The relay answers pings with at most one `Pong` waiting at
+a time (the latest nonce), and takes at most 10 pings at once from a hub
+and one a second after that, protocol and WebSocket pings together; a hub
+that pings faster is dropped (4029).
 
 ## Device tunnel (`/v1/tunnel/{hub_id}`)
 
@@ -141,13 +193,22 @@ the hub is connected and under its limits, the relay opens a stream to it
   device;
 - the device closing its socket becomes `Close` to the hub, and the hub's
   `Close` becomes the device's WebSocket close code and reason;
-- a text message from the device closes the tunnel with 1003.
+- a text message from the device closes the tunnel with 1003, and an empty
+  binary message with 4000.
 
 When the hub is not connected, the WebSocket is accepted and closed at once
 with 4004, so browsers can read the reason. Requests refused before the
 upgrade (rate limits, a full relay) answer HTTP 429 or 503. The relay pings
 devices every `ping_interval_ms` to keep NATs and proxies from dropping idle
 sockets.
+
+**Idle streams.** A stream that carries nothing for `idle_timeout_ms` is
+closed (4008). A device answering the relay's WebSocket pings counts as
+activity, as does a device ping (at most 10 at once and one a second after
+that; faster closes the stream with 4029). So a healthy device whose Pill
+feed is quiet keeps its stream for as long as it likes; only a device that
+has gone silent altogether, or a hub that grants no credit for a whole
+idle timeout, loses it.
 
 ## End-to-end encryption
 
@@ -213,6 +274,13 @@ https://<relay>/pair/<hub_id>#k=<hub_key>&t=<token>
 
 - The fragment (`k`, `t`) never reaches the relay: browsers do not send it,
   and they keep it across redirects.
+- Clients read links the same way (the Rust `PairingLink::parse` and the
+  TypeScript `parsePairingLink`): a plain ASCII `http(s)` link with no user
+  info, whose path ends in the segments `pair` and `<hub_id>` (one trailing
+  `/` allowed; `/repair/<hub_id>` is not a pairing link). Segments before
+  them (letters, digits, `-._~`) are the relay's base path; the query is
+  ignored. In the fragment `k` and `t` may each appear once, and their values
+  are percent-decoded (`%XX` only; `+` stays `+`).
 - A client checks `hub_id(k) == <hub_id>` before using the link, and refuses
   a link whose key belongs to another hub before its token is spent.
 - `t` is Pill's own one-time pairing token. It travels only inside the
@@ -232,7 +300,14 @@ https://<relay>/pair/<hub_id>#k=<hub_key>&t=<token>
 | `GET /metrics` | Prometheus text, only with `Authorization: Bearer $PILL_LINK_METRICS_TOKEN`; 404 when no token is configured |
 
 Every answer carries `X-Content-Type-Options: nosniff`,
-`Referrer-Policy: no-referrer` and `X-Frame-Options: DENY`.
+`Referrer-Policy: no-referrer` and `X-Frame-Options: DENY`. Answers over
+HTTPS (an `https://` public URL, or `X-Forwarded-Proto: https` from the
+proxy in front) also carry
+`Strict-Transport-Security: max-age=31536000; includeSubDomains`.
+
+A client must send a request's headers within 10 s, and the relay accepts
+at most `PILL_LINK_MAX_CONNECTIONS` TCP connections at once (10,500 by
+default), so slow or idle sockets cannot pile up.
 
 ## Close codes
 
@@ -245,11 +320,11 @@ Every answer carries `X-Content-Type-Options: nosniff`,
 | 4000 | protocol error (bad frame, window exceeded, handshake failed) |
 | 4001 | the hub could not prove its key |
 | 4004 | no hub with that id is connected |
-| 4008 | the stream was idle too long (or the hub stopped reading) |
+| 4008 | the stream was idle too long (or the hub or device stopped reading) |
 | 4012 | the hub's connection ended, taking its streams with it |
 | 4013 | a newer connection of the same hub took over |
-| 4014 | the hub missed its heartbeats |
-| 4029 | a limit was reached (streams, connections, attempts) |
+| 4014 | the hub missed its heartbeats, or stopped reading what the relay sends |
+| 4029 | a limit was reached (streams, connections, attempts, pings, the relay's buffer) |
 
 ## Limits
 
@@ -257,18 +332,29 @@ All configurable (see the README). The defaults:
 
 | Limit | Default |
 | --- | --- |
-| `max_frame` | 64 KiB (at least 17 KiB) |
-| `window` | 256 KiB per stream and direction |
+| `max_frame` | 32 KiB (at least 17 KiB) |
+| `window` | 64 KiB of credit per stream and direction (at least `max_frame` + 5) |
+| buffered, relay-wide | 256 MiB |
 | streams per hub | 256 |
-| hubs | 10,000 |
-| tunnels | 100,000 in all, 128 per address |
-| stream idle timeout | 300 s |
+| hubs | 2,000 in all, 8 per address |
+| hubs still authenticating | 256 |
+| tunnels | 8,000 in all, 128 per address |
+| TCP connections | 10,500 |
+| stream idle timeout | 300 s (answered pings count as activity) |
 | ping interval | 20 s (hubs dropped after 60 s of silence) |
+| write timeout | 20 s |
+| request headers | 10 s |
 | tunnel opens | 120 a minute per address, bursts of 60 |
 | hub connections | 30 a minute per address, bursts of 10 |
 | hub takeovers | 12 a minute per hub, bursts of 6 |
 | status lookups | 60 a minute per address, bursts of 20 |
 | new streams | 600 a minute per hub, bursts of 120 |
+| pings | 10 at once per connection, then one a second |
+
+"Per address" means per IPv4 address, or per IPv6 /64. The defaults fit a
+relay on a machine with 1 GB of memory; the README explains how to scale
+them. A relay is **one machine**: its routing table lives in memory, so two
+instances behind one name would each see only their own hubs.
 
 ## Threat model
 
@@ -288,7 +374,9 @@ network):**
   key later does not open recorded streams. It does let the thief pose as
   the hub from then on, so keep it like any server key.
 - *Hub registration*: only the holder of a hub's private key can register
-  as that `hub_id`; challenges are single-use and time-bounded.
+  as that `hub_id`; challenges are single-use and time-bounded, and the
+  answer is bound to the relay's origin, so one relay cannot replay a hub's
+  proof at another.
 
 **Not protected (by design or out of scope):**
 

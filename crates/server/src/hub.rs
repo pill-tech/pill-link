@@ -1,27 +1,40 @@
 //! `/v1/hub/connect`: a hub proves its key and carries its streams.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
+use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
-use pill_link_protocol::frame::HEADER_LEN;
+use pill_link_protocol::frame::{HEADER_LEN, data_cost};
 use pill_link_protocol::{Challenge, Frame, HubKey, HubMessage, PROTOCOL_VERSION, RelayMessage, close, unix_ms};
 use rand_core::{OsRng, RngCore};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::http::client_ip;
+use crate::limit::PingBudget;
 use crate::metrics::Metrics;
-use crate::relay::{DeviceOut, HubHandle, HubOut, RegisterError, Relay};
+use crate::relay::{DeviceOut, HubHandle, HubOut, PendingAuthGuard, PongSlot, RegisterError, Relay, budget_cost};
 
 /// Text messages before `welcome` are small; this bounds them.
 const MAX_AUTH_MESSAGE: usize = 4096;
+/// Pings a hub may send at once (protocol and WebSocket pings together).
+pub(crate) const PING_BURST: u32 = 10;
+/// And one more this often after that.
+pub(crate) const PING_EVERY: Duration = Duration::from_secs(1);
+
+/// Socket buffers: small reads, and a write buffer that holds one frame.
+pub(crate) fn tune(ws: WebSocketUpgrade, max_frame: usize) -> WebSocketUpgrade {
+    ws.read_buffer_size(8 * 1024)
+        .write_buffer_size(0)
+        .max_write_buffer_size(2 * (max_frame + HEADER_LEN) + 4096)
+}
 
 pub(crate) async fn connect(
     State(relay): State<Arc<Relay>>,
@@ -37,25 +50,33 @@ pub(crate) async fn connect(
     if relay.shutting_down() {
         return (StatusCode::SERVICE_UNAVAILABLE, "shutting down").into_response();
     }
+    let Some(pending) = relay.try_pending_auth() else {
+        Metrics::inc(&relay.metrics.hubs_refused_total);
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many hubs authenticating; try again",
+        )
+            .into_response();
+    };
     let max = relay.config.max_frame as usize + HEADER_LEN;
-    ws.max_message_size(max)
+    tune(ws, relay.config.max_frame as usize)
+        .max_message_size(max)
         .max_frame_size(max)
-        .on_upgrade(move |socket| run(relay, socket))
+        .on_upgrade(move |socket| run(relay, socket, ip, pending))
 }
 
-async fn bye(socket: &mut WebSocket, code: u16, reason: &str) {
+async fn bye(socket: &mut WebSocket, limit: Duration, code: u16, reason: &str) {
     let text = serde_json::to_string(&RelayMessage::Bye {
         code,
         reason: reason.to_owned(),
     })
     .unwrap_or_default();
-    let _ = socket.send(Message::Text(text.into())).await;
-    let _ = socket
-        .send(Message::Close(Some(CloseFrame {
-            code: close::sendable(code),
-            reason: close::sanitize_reason(reason).into(),
-        })))
-        .await;
+    let _ = tokio::time::timeout(limit, socket.send(Message::Text(text.into()))).await;
+    let close = Message::Close(Some(CloseFrame {
+        code: close::sendable(code),
+        reason: close::sanitize_reason(reason).into(),
+    }));
+    let _ = tokio::time::timeout(limit, socket.send(close)).await;
 }
 
 async fn authenticate(relay: &Relay, socket: &mut WebSocket) -> Result<HubKey, (u16, String)> {
@@ -79,53 +100,69 @@ async fn authenticate(relay: &Relay, socket: &mut WebSocket) -> Result<HubKey, (
     let HubMessage::Auth(auth) =
         serde_json::from_str::<HubMessage>(answer.as_str()).map_err(|_| (close::PROTOCOL, "expected auth".into()))?;
     challenge
-        .verify(&auth, unix_ms(), &relay.auth_policy)
+        .verify(&auth, &relay.origin, unix_ms(), &relay.auth_policy)
         .map_err(|err| (close::AUTH_FAILED, err.to_string()))
 }
 
-async fn run(relay: Arc<Relay>, mut socket: WebSocket) {
+async fn run(relay: Arc<Relay>, mut socket: WebSocket, ip: IpAddr, pending: PendingAuthGuard) {
     let _connection = relay.connection_guard();
+    let limit = relay.config.write_timeout;
+    // The whole exchange, writes included, is bounded by the auth timeout.
     let key = match tokio::time::timeout(relay.config.auth_timeout, authenticate(&relay, &mut socket)).await {
         Ok(Ok(key)) => key,
         Ok(Err((code, reason))) => {
+            drop(pending);
             if code == close::AUTH_FAILED {
                 Metrics::inc(&relay.metrics.hub_auth_failures_total);
                 tracing::debug!(%reason, "hub auth refused");
             }
             if code != 1006 {
-                bye(&mut socket, code, &reason).await;
+                bye(&mut socket, limit, code, &reason).await;
             }
             return;
         }
         Err(_) => {
+            drop(pending);
             Metrics::inc(&relay.metrics.hub_auth_failures_total);
-            bye(&mut socket, close::AUTH_FAILED, "no answer to the challenge").await;
+            bye(&mut socket, limit, close::AUTH_FAILED, "no answer to the challenge").await;
             return;
         }
     };
+    drop(pending);
     let hub_id = key.hub_id();
     if !relay.rate_hub_takeover.check(&hub_id) {
         Metrics::inc(&relay.metrics.rate_limited_total);
         bye(
             &mut socket,
+            limit,
             close::LIMIT,
             "this hub reconnects too often; wait a minute",
         )
         .await;
         return;
     }
+    let Some(_ip_guard) = relay.hubs_per_ip.acquire(ip) else {
+        Metrics::inc(&relay.metrics.hubs_refused_total);
+        bye(&mut socket, limit, close::LIMIT, "too many hubs from this address").await;
+        return;
+    };
     if relay.shutting_down() {
-        bye(&mut socket, close::GOING_AWAY, "relay shutting down").await;
+        bye(&mut socket, limit, close::GOING_AWAY, "relay shutting down").await;
         return;
     }
 
-    let (out_tx, out_rx) = mpsc::unbounded_channel();
     let generation = relay.next_generation();
-    let handle = HubHandle::new(hub_id.clone(), generation, out_tx, relay.config.rate_stream_open);
+    let (handle, out_rx) = HubHandle::new(
+        hub_id.clone(),
+        generation,
+        relay.config.max_streams_per_hub,
+        relay.config.rate_stream_open,
+    );
     let replaced = match relay.register(handle.clone()) {
         Ok(replaced) => replaced,
         Err(RegisterError::Full) => {
-            bye(&mut socket, close::LIMIT, "relay is full").await;
+            Metrics::inc(&relay.metrics.hubs_refused_total);
+            bye(&mut socket, limit, close::LIMIT, "relay is full").await;
             return;
         }
     };
@@ -139,12 +176,9 @@ async fn run(relay: Arc<Relay>, mut socket: WebSocket) {
         replaced,
         limits: relay.config.limits(),
     };
-    let sent = socket
-        .send(Message::Text(
-            serde_json::to_string(&welcome).unwrap_or_default().into(),
-        ))
-        .await;
-    if sent.is_err() {
+    let text = serde_json::to_string(&welcome).unwrap_or_default();
+    let sent = tokio::time::timeout(limit, socket.send(Message::Text(text.into()))).await;
+    if !matches!(sent, Ok(Ok(()))) {
         relay.unregister(&hub_id, generation);
         handle.close_all(close::HUB_GONE, "hub disconnected");
         return;
@@ -152,15 +186,24 @@ async fn run(relay: Arc<Relay>, mut socket: WebSocket) {
     tracing::info!(hub = hub_id.short(), replaced, "hub online");
 
     let (sink, stream) = socket.split();
-    let writer = tokio::spawn(write_loop(sink, out_rx, relay.config.ping_interval));
+    let (end_tx, end_rx) = oneshot::channel();
+    let writer = tokio::spawn(write_loop(
+        relay.clone(),
+        handle.clone(),
+        sink,
+        out_rx,
+        end_rx,
+        handle.pong.clone(),
+    ));
     let (code, reason) = read_loop(&relay, &handle, stream).await;
 
     relay.unregister(&hub_id, generation);
-    let _ = handle.out.send(if code == 1006 {
-        HubOut::Stop
-    } else {
-        HubOut::Bye(code, reason.clone())
-    });
+    // Devices waiting for a place in this hub's queue stop waiting.
+    handle.data_slots.close();
+    if handle.overflowed.load(Ordering::SeqCst) {
+        Metrics::inc(&relay.metrics.queue_overflows_total);
+    }
+    let _ = end_tx.send((code, reason));
     let streams = handle.stream_count();
     if code == close::GOING_AWAY {
         handle.close_all(close::GOING_AWAY, "relay shutting down");
@@ -174,39 +217,85 @@ async fn run(relay: Arc<Relay>, mut socket: WebSocket) {
     tracing::info!(hub = hub_id.short(), code, streams, "hub offline");
 }
 
+/// Sends one message, giving up after `limit`.
+async fn send(sink: &mut SplitSink<WebSocket, Message>, message: Message, limit: Duration) -> Result<(), bool> {
+    match tokio::time::timeout(limit, sink.send(message)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(false),
+        Err(_) => Err(true),
+    }
+}
+
 async fn write_loop(
-    mut sink: futures_util::stream::SplitSink<WebSocket, Message>,
-    mut out: mpsc::UnboundedReceiver<HubOut>,
-    ping_every: Duration,
+    relay: Arc<Relay>,
+    handle: Arc<HubHandle>,
+    mut sink: SplitSink<WebSocket, Message>,
+    mut out: mpsc::Receiver<HubOut>,
+    mut end: oneshot::Receiver<(u16, String)>,
+    pong: Arc<PongSlot>,
 ) {
-    let mut tick = tokio::time::interval(ping_every);
+    let limit = relay.config.write_timeout;
+    let mut tick = tokio::time::interval(relay.config.ping_interval);
     tick.tick().await;
     loop {
-        tokio::select! {
-            item = out.recv() => match item {
-                Some(HubOut::Frame(frame)) => {
-                    if sink.send(Message::Binary(frame.encode())).await.is_err() {
-                        break;
+        let message = tokio::select! {
+            ended = &mut end => {
+                if let Ok((code, reason)) = ended
+                    && code != 1006
+                {
+                    let text = serde_json::to_string(&RelayMessage::Bye { code, reason: reason.clone() }).unwrap_or_default();
+                    if send(&mut sink, Message::Text(text.into()), limit).await.is_ok() {
+                        let frame = CloseFrame { code: close::sendable(code), reason: close::sanitize_reason(&reason).into() };
+                        let _ = send(&mut sink, Message::Close(Some(frame)), limit).await;
                     }
                 }
-                Some(HubOut::Bye(code, reason)) => {
-                    let text = serde_json::to_string(&RelayMessage::Bye { code, reason: reason.clone() }).unwrap_or_default();
-                    let _ = sink.send(Message::Text(text.into())).await;
-                    let frame = CloseFrame { code: close::sendable(code), reason: close::sanitize_reason(&reason).into() };
-                    let _ = sink.send(Message::Close(Some(frame))).await;
-                    break;
-                }
-                Some(HubOut::Stop) | None => break,
-            },
-            _ = tick.tick() => {
-                let ping = Frame::Ping { nonce: OsRng.next_u64() };
-                if sink.send(Message::Binary(ping.encode())).await.is_err() {
-                    break;
-                }
+                break;
             }
+            item = out.recv() => match item {
+                // The budget and slot permits go when the frame is written.
+                Some(HubOut::Data { frame: bytes, _charge, _slot }) => {
+                    match send(&mut sink, Message::Binary(bytes), limit).await {
+                        Ok(()) => continue,
+                        Err(timed_out) => {
+                            stalled(&relay, &handle, timed_out);
+                            break;
+                        }
+                    }
+                }
+                Some(HubOut::Frame(frame)) => Message::Binary(frame.encode()),
+                Some(HubOut::Window(stream, grant)) => {
+                    grant.queued.store(false, Ordering::SeqCst);
+                    let owed = grant.owed.swap(0, Ordering::SeqCst);
+                    if owed == 0 {
+                        continue;
+                    }
+                    let credit = u32::try_from(owed).unwrap_or(u32::MAX);
+                    Message::Binary(Frame::Window { stream, credit }.encode())
+                }
+                Some(HubOut::Pong) => {
+                    pong.queued.store(false, Ordering::SeqCst);
+                    Message::Binary(Frame::Pong { nonce: pong.nonce.load(Ordering::SeqCst) }.encode())
+                }
+                None => break,
+            },
+            _ = tick.tick() => Message::Binary(Frame::Ping { nonce: OsRng.next_u64() }.encode()),
+        };
+        if let Err(timed_out) = send(&mut sink, message, limit).await {
+            stalled(&relay, &handle, timed_out);
+            break;
         }
     }
-    let _ = sink.close().await;
+    let _ = tokio::time::timeout(limit, sink.close()).await;
+}
+
+/// The writer could not write: end the hub's connection.
+fn stalled(relay: &Relay, handle: &HubHandle, timed_out: bool) {
+    if timed_out {
+        Metrics::inc(&relay.metrics.write_timeouts_total);
+        handle.kill(close::HEARTBEAT_TIMEOUT, "the hub is not reading");
+    } else {
+        handle.kill(1006, "");
+    }
 }
 
 /// Reads the hub's frames until its connection ends; answers why.
@@ -218,6 +307,7 @@ async fn read_loop(
     let silence = relay.config.ping_interval * 3;
     let mut kill = handle.kill.subscribe();
     let mut shutdown = relay.shutdown_signal();
+    let mut pings = PingBudget::new(PING_BURST, PING_EVERY);
     loop {
         let message = tokio::select! {
             message = tokio::time::timeout(silence, stream.next()) => message,
@@ -241,6 +331,10 @@ async fn read_loop(
                         return (close::PROTOCOL, err.to_string());
                     }
                 };
+                if matches!(frame, Frame::Ping { .. }) && !pings.allow(Instant::now()) {
+                    Metrics::inc(&relay.metrics.ping_floods_total);
+                    return (close::LIMIT, "too many pings".into());
+                }
                 if let Err(why) = on_frame(relay, handle, frame) {
                     Metrics::inc(&relay.metrics.protocol_errors_total);
                     return (close::PROTOCOL, why.into());
@@ -251,21 +345,30 @@ async fn read_loop(
                 Metrics::inc(&relay.metrics.protocol_errors_total);
                 return (close::PROTOCOL, "unexpected text frame".into());
             }
-            Message::Ping(_) | Message::Pong(_) => {}
+            // The WebSocket layer answers these itself, one pong at a time;
+            // they count against the same budget.
+            Message::Ping(_) => {
+                if !pings.allow(Instant::now()) {
+                    Metrics::inc(&relay.metrics.ping_floods_total);
+                    return (close::LIMIT, "too many pings".into());
+                }
+            }
+            Message::Pong(_) => {}
         }
     }
 }
 
 /// Ends one stream for breaking its window, telling both sides.
-fn stream_violation(relay: &Relay, handle: &HubHandle, stream: u32, why: &str) {
-    Metrics::inc(&relay.metrics.protocol_errors_total);
+fn stream_violation(relay: &Relay, handle: &HubHandle, stream: u32, code: u16, why: &str) {
+    if code == close::PROTOCOL {
+        Metrics::inc(&relay.metrics.protocol_errors_total);
+    }
     if let Some(slot) = handle.remove_stream(stream) {
-        let _ = slot.to_device.send(DeviceOut::Close(close::PROTOCOL, why.to_owned()));
-        slot.credit.close();
+        crate::relay::close_device(&slot, code, why);
     }
     handle.send(Frame::Close {
         stream,
-        code: close::PROTOCOL,
+        code,
         reason: why.to_owned(),
     });
 }
@@ -283,10 +386,7 @@ fn on_frame(relay: &Arc<Relay>, handle: &Arc<HubHandle>, frame: Frame) -> Result
         }
         Frame::Close { stream, code, reason } => {
             if let Some(slot) = handle.remove_stream(stream) {
-                let _ = slot
-                    .to_device
-                    .send(DeviceOut::Close(close::sendable(code), close::sanitize_reason(&reason)));
-                slot.credit.close();
+                crate::relay::close_device(&slot, close::sendable(code), &close::sanitize_reason(&reason));
             }
             Ok(())
         }
@@ -297,7 +397,7 @@ fn on_frame(relay: &Arc<Relay>, handle: &Arc<HubHandle>, frame: Frame) -> Result
             };
             if slot.credit.available_permits() as u64 + u64::from(credit) > window {
                 drop(streams);
-                stream_violation(relay, handle, stream, "credit beyond the window");
+                stream_violation(relay, handle, stream, close::PROTOCOL, "credit beyond the window");
                 return Ok(());
             }
             slot.credit.add_permits(credit as usize);
@@ -305,7 +405,7 @@ fn on_frame(relay: &Arc<Relay>, handle: &Arc<HubHandle>, frame: Frame) -> Result
             Ok(())
         }
         Frame::Ping { nonce } => {
-            handle.send(Frame::Pong { nonce });
+            handle.pong(nonce);
             Ok(())
         }
         Frame::Pong { .. } => Ok(()),
@@ -316,14 +416,125 @@ fn on_frame(relay: &Arc<Relay>, handle: &Arc<HubHandle>, frame: Frame) -> Result
 fn data_to_device(relay: &Relay, handle: &HubHandle, stream: u32, payload: Bytes, window: u64) {
     let streams = handle.streams.lock().expect("streams lock");
     let Some(slot) = streams.get(&stream) else { return };
-    let len = payload.len() as u64;
-    let unacked = slot.unacked.fetch_add(len, Ordering::SeqCst) + len;
+    let cost = data_cost(payload.len());
+    let unacked = slot.unacked.fetch_add(cost, Ordering::SeqCst) + cost;
     if unacked > window {
         drop(streams);
-        stream_violation(relay, handle, stream, "data beyond the window");
+        stream_violation(relay, handle, stream, close::PROTOCOL, "data beyond the window");
         return;
     }
+    let Ok(charge) = relay.budget.clone().try_acquire_many_owned(budget_cost(payload.len())) else {
+        // Every stream is within its window, but together they hold all
+        // the relay may buffer: shed this one rather than grow.
+        drop(streams);
+        Metrics::inc(&relay.metrics.buffer_full_total);
+        stream_violation(relay, handle, stream, close::LIMIT, "relay buffer full");
+        return;
+    };
     slot.activity.store(relay.now_ms(), Ordering::Relaxed);
     relay.metrics.relayed(payload.len());
-    let _ = slot.to_device.send(DeviceOut::Data(payload));
+    // A copy of exactly this frame, so the queue never pins the rest of
+    // the hub's receive buffer.
+    let payload = Bytes::copy_from_slice(&payload);
+    match slot.to_device.try_send(DeviceOut::Data(payload, charge)) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            // Cannot happen within the window (the queue holds a window of
+            // the smallest frames); treated as a violation all the same.
+            drop(streams);
+            stream_violation(relay, handle, stream, close::PROTOCOL, "data beyond the window");
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Config, Rate};
+    use pill_link_protocol::HubId;
+
+    #[test]
+    fn the_buffer_budget_caps_every_stream_together() {
+        // Four streams, each well within its window, together want more
+        // than the relay may buffer: the ones past the budget are closed,
+        // and the relay never holds more than the budget.
+        let config = Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            buffer_budget: 100_000,
+            ..Config::default()
+        };
+        let relay = Relay::new(config);
+        let window = u64::from(relay.config.window);
+        let (hub, _out) = HubHandle::new(HubId::parse(&"c".repeat(32)).unwrap(), 1, 16, Rate::UNLIMITED);
+        let mut streams: Vec<_> = (0..4)
+            .map(|_| match hub.open_stream(16, relay.config.window, 0) {
+                Ok(parts) => parts,
+                Err(_) => panic!("stream opens"),
+            })
+            .collect();
+        let payload = Bytes::from(vec![1u8; 20_000]);
+        for parts in &streams {
+            for _ in 0..2 {
+                data_to_device(&relay, &hub, parts.id, payload.clone(), window);
+                assert!(relay.buffered_bytes() <= 100_000);
+            }
+        }
+        // Two frames each for the first two streams fit (4 x 20,069 bytes);
+        // the next two streams were shed.
+        assert_eq!(relay.buffered_bytes(), 4 * budget_cost(20_000) as usize);
+        assert_eq!(relay.metrics.buffer_full_total.load(Ordering::Relaxed), 2);
+        let mut data = Vec::new();
+        for (n, parts) in streams.iter_mut().enumerate() {
+            let mut frames = 0;
+            let mut closed = None;
+            while let Ok(item) = parts.to_device_rx.try_recv() {
+                match item {
+                    DeviceOut::Data(bytes, charge) => {
+                        frames += 1;
+                        data.push((bytes, charge));
+                    }
+                    DeviceOut::Close(code, _) => closed = Some(code),
+                }
+            }
+            if n < 2 {
+                assert_eq!((frames, closed), (2, None), "stream {n}");
+            } else {
+                assert_eq!((frames, closed), (0, Some(close::LIMIT)), "stream {n}");
+            }
+        }
+        // Written out: the budget is free again.
+        drop(data);
+        assert_eq!(relay.buffered_bytes(), 0);
+    }
+
+    #[test]
+    fn data_past_the_window_is_a_violation_even_in_small_frames() {
+        // Credit counts headers too: a hub sending one-byte frames runs out
+        // after window / 6 of them, not window.
+        let config = Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            ..Config::default()
+        };
+        let relay = Relay::new(config);
+        let window = u64::from(relay.config.window);
+        let (hub, _out) = HubHandle::new(HubId::parse(&"d".repeat(32)).unwrap(), 1, 16, Rate::UNLIMITED);
+        let Ok(mut parts) = hub.open_stream(16, relay.config.window, 0) else {
+            panic!("stream opens")
+        };
+        let fits = window / data_cost(1);
+        for _ in 0..fits + 1 {
+            data_to_device(&relay, &hub, parts.id, Bytes::from_static(b"x"), window);
+        }
+        let mut frames = 0u64;
+        let mut closed = None;
+        while let Ok(item) = parts.to_device_rx.try_recv() {
+            match item {
+                DeviceOut::Data(..) => frames += 1,
+                DeviceOut::Close(code, _) => closed = Some(code),
+            }
+        }
+        assert_eq!(frames, fits);
+        assert_eq!(closed, Some(close::PROTOCOL));
+    }
 }

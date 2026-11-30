@@ -27,14 +27,24 @@ mod relay;
 mod tunnel;
 
 use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use axum::Router;
+use axum::extract::ConnectInfo;
+use axum::http::Request;
 use axum::routing::get;
-use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use hyper::body::Incoming;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::task::JoinHandle;
+use tower::ServiceExt;
 
 pub use config::{Config, Rate};
 pub use relay::Relay;
@@ -49,7 +59,10 @@ pub fn router(relay: Arc<Relay>) -> Router {
         .route("/v1/hub/connect", get(hub::connect))
         .route("/v1/hub/{hub_id}/status", get(http::status))
         .route("/v1/tunnel/{hub_id}", get(tunnel::tunnel))
-        .layer(axum::middleware::map_response(http::security_headers))
+        .layer(axum::middleware::from_fn_with_state(
+            relay.clone(),
+            http::security_headers,
+        ))
         .with_state(relay)
 }
 
@@ -60,24 +73,119 @@ pub async fn serve(
     listener: TcpListener,
     config: Config,
     shutdown: impl Future<Output = ()> + Send + 'static,
-) -> std::io::Result<()> {
-    serve_relay(listener, Relay::new(config), shutdown).await
+) -> io::Result<()> {
+    config.validate().map_err(io::Error::other)?;
+    let bound = listener.local_addr()?;
+    serve_relay(listener, Relay::bound(config, bound), shutdown).await
 }
 
+/// A TCP connection that holds one of the relay's connection permits for
+/// as long as it is open, including after a WebSocket upgrade.
+struct Counted {
+    stream: TcpStream,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl AsyncRead for Counted {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Counted {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+}
+
+/// Resolves once shutdown has begun.
+async fn stopped(signal: &mut tokio::sync::watch::Receiver<bool>) {
+    let _ = signal.wait_for(|s| *s).await;
+}
+
+/// Accepts connections until shutdown. Each one holds a permit of
+/// `max_connections` (the relay stops accepting at the cap), and must send
+/// a request's headers within `header_read_timeout`, so slow or idle
+/// sockets cannot pile up.
 async fn serve_relay(
     listener: TcpListener,
     relay: Arc<Relay>,
     shutdown: impl Future<Output = ()> + Send + 'static,
-) -> std::io::Result<()> {
+) -> io::Result<()> {
     let grace = relay.config.shutdown_grace;
     let signal_relay = relay.clone();
-    let signal = async move {
+    tokio::spawn(async move {
         shutdown.await;
         tracing::info!("shutting down");
         signal_relay.begin_shutdown();
-    };
-    let app = router(relay.clone()).into_make_service_with_connect_info::<SocketAddr>();
-    axum::serve(listener, app).with_graceful_shutdown(signal).await?;
+    });
+    let app = router(relay.clone());
+    let permits = Arc::new(Semaphore::new(relay.config.max_connections));
+    let mut stopping = relay.shutdown_signal();
+    loop {
+        let permit = tokio::select! {
+            permit = permits.clone().acquire_owned() => permit.expect("never closed"),
+            _ = stopped(&mut stopping) => break,
+        };
+        let (stream, peer) = tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok(accepted) => accepted,
+                Err(err) => {
+                    // Out of descriptors and the like: wait a moment rather
+                    // than spin.
+                    tracing::warn!(error = %err, "accept failed");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            },
+            _ = stopped(&mut stopping) => break,
+        };
+        let _ = stream.set_nodelay(true);
+        let io = TokioIo::new(Counted {
+            stream,
+            _permit: permit,
+        });
+        let app = app.clone();
+        let header_timeout = relay.config.header_read_timeout;
+        let mut stop = relay.shutdown_signal();
+        tokio::spawn(async move {
+            let service = hyper::service::service_fn(move |mut request: Request<Incoming>| {
+                request.extensions_mut().insert(ConnectInfo(peer));
+                app.clone().oneshot(request)
+            });
+            let mut builder = hyper::server::conn::http1::Builder::new();
+            builder.timer(TokioTimer::new()).header_read_timeout(header_timeout);
+            let connection = builder.serve_connection(io, service).with_upgrades();
+            tokio::pin!(connection);
+            tokio::select! {
+                _ = connection.as_mut() => return,
+                _ = stopped(&mut stop) => {}
+            }
+            connection.as_mut().graceful_shutdown();
+            let _ = tokio::time::timeout(grace, connection).await;
+        });
+    }
+    drop(listener);
     relay.drain(grace).await;
     Ok(())
 }
@@ -101,7 +209,7 @@ impl RunningRelay {
     pub fn start_on(listener: TcpListener, config: Config) -> std::io::Result<Self> {
         config.validate().map_err(std::io::Error::other)?;
         let addr = listener.local_addr()?;
-        let relay = Relay::new(config);
+        let relay = Relay::bound(config, addr);
         let (stop, stopped) = oneshot::channel::<()>();
         let task = tokio::spawn(serve_relay(listener, relay.clone(), async move {
             let _ = stopped.await;

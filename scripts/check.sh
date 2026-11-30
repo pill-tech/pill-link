@@ -27,7 +27,15 @@ if [ "${1:-}" = "--docker" ]; then
   step "docker image"
   docker build -q -t pill-link:check .
   docker run --rm pill-link:check --version
-  cid="$(docker run -d -p 127.0.0.1:18090:8080 pill-link:check)"
+  # Beyond loopback the relay needs its public origin, which hubs sign.
+  code=0
+  timeout 30 docker run --rm pill-link:check 2>/dev/null || code=$?
+  if [ "$code" != 2 ]; then
+    echo "expected the relay to refuse to start without PILL_LINK_PUBLIC_URL (exit 2), got $code" >&2
+    exit 1
+  fi
+  echo "refuses to start without PILL_LINK_PUBLIC_URL: ok"
+  cid="$(docker run -d -p 127.0.0.1:18090:8080 -e PILL_LINK_PUBLIC_URL=http://127.0.0.1:18090 pill-link:check)"
   trap 'docker rm -f "$cid" >/dev/null' EXIT
   for _ in $(seq 1 50); do
     curl -sf localhost:18090/healthz && break

@@ -161,8 +161,15 @@ function oneTimeKey(key: Uint8Array, nonce: Uint8Array): Uint8Array {
   return block.subarray(0, 32);
 }
 
+/** Refuses a key or nonce of the wrong length before anything is computed with it. */
+function checkKeyAndNonce(key: Uint8Array, nonce: Uint8Array): void {
+  if (key.length !== 32) throw new Error("chacha20poly1305: the key must be 32 bytes");
+  if (nonce.length !== 12) throw new Error("chacha20poly1305: the nonce must be 12 bytes");
+}
+
 /** Encrypts and authenticates: ciphertext followed by the 16-byte tag. */
 export function seal(key: Uint8Array, nonce: Uint8Array, plaintext: Uint8Array, aad: Uint8Array): Uint8Array<ArrayBuffer> {
+  checkKeyAndNonce(key, nonce);
   const ciphertext = chacha20(key, 1, nonce, plaintext);
   const tag = poly1305(macData(aad, ciphertext), oneTimeKey(key, nonce));
   const out = new Uint8Array(ciphertext.length + 16);
@@ -173,6 +180,7 @@ export function seal(key: Uint8Array, nonce: Uint8Array, plaintext: Uint8Array, 
 
 /** Checks the tag and decrypts; `null` when anything was altered. */
 export function open(key: Uint8Array, nonce: Uint8Array, sealed: Uint8Array, aad: Uint8Array): Uint8Array<ArrayBuffer> | null {
+  checkKeyAndNonce(key, nonce);
   if (sealed.length < 16) return null;
   const ciphertext = sealed.subarray(0, sealed.length - 16);
   const tag = sealed.subarray(sealed.length - 16);

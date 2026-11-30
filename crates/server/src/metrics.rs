@@ -36,6 +36,11 @@ counters! {
     oversized_frames_total: "Frames refused for exceeding max_frame.",
     idle_closed_total: "Streams closed after carrying nothing for too long.",
     protocol_errors_total: "Connections or streams closed for breaking the protocol.",
+    hubs_refused_total: "Hub connections refused by a limit (relay full, per-address cap, sockets waiting to authenticate).",
+    buffer_full_total: "Streams closed because the relay's buffer budget was spent.",
+    queue_overflows_total: "Hubs dropped for leaving more queued than the relay allows.",
+    write_timeouts_total: "Hubs or streams dropped because a write to them timed out.",
+    ping_floods_total: "Connections or streams closed for pinging too often.",
 }
 
 impl Metrics {
@@ -51,7 +56,7 @@ impl Metrics {
     }
 
     /// The text `/metrics` answers.
-    pub fn render(&self, hubs_online: usize, tunnels_open: usize) -> String {
+    pub fn render(&self, hubs_online: usize, tunnels_open: usize, buffered_bytes: usize) -> String {
         let mut out = String::new();
         let _ = writeln!(out, "# HELP pill_link_hubs_online Hubs connected now.");
         let _ = writeln!(out, "# TYPE pill_link_hubs_online gauge");
@@ -59,6 +64,12 @@ impl Metrics {
         let _ = writeln!(out, "# HELP pill_link_tunnels_open Device tunnels open now.");
         let _ = writeln!(out, "# TYPE pill_link_tunnels_open gauge");
         let _ = writeln!(out, "pill_link_tunnels_open {tunnels_open}");
+        let _ = writeln!(
+            out,
+            "# HELP pill_link_buffered_bytes Bytes queued for hubs and devices now (with per-frame overhead)."
+        );
+        let _ = writeln!(out, "# TYPE pill_link_buffered_bytes gauge");
+        let _ = writeln!(out, "pill_link_buffered_bytes {buffered_bytes}");
         self.write_counters(&mut out);
         out
     }
@@ -73,9 +84,10 @@ mod tests {
         let m = Metrics::default();
         Metrics::inc(&m.hub_connections_total);
         m.relayed(100);
-        let text = m.render(2, 3);
+        let text = m.render(2, 3, 7);
         assert!(text.contains("pill_link_hubs_online 2\n"));
         assert!(text.contains("pill_link_tunnels_open 3\n"));
+        assert!(text.contains("pill_link_buffered_bytes 7\n"));
         assert!(text.contains("pill_link_hub_connections_total 1\n"));
         assert!(text.contains("pill_link_bytes_relayed_total 100\n"));
         assert!(text.contains("# TYPE pill_link_frames_relayed_total counter\n"));

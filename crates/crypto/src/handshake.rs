@@ -65,14 +65,20 @@ pub struct Initiator {
 impl Initiator {
     /// Starts a handshake with the hub whose key the device was given.
     pub fn new(expected: HubKey) -> Self {
-        Self::from_secret(expected, StaticSecret::random_from_rng(OsRng).to_bytes())
+        // The secret goes straight into a StaticSecret, which wipes it when
+        // dropped; no plain copy of it is made.
+        Self::with_secret(expected, StaticSecret::random_from_rng(OsRng))
     }
 
     /// Starts a handshake with a given ephemeral secret. Only for test
     /// vectors: a reused ephemeral secret gives up forward secrecy.
     #[doc(hidden)]
     pub fn from_secret(expected: HubKey, secret: [u8; 32]) -> Self {
-        let secret = StaticSecret::from(secret);
+        let secret = Zeroizing::new(secret);
+        Self::with_secret(expected, StaticSecret::from(*secret))
+    }
+
+    fn with_secret(expected: HubKey, secret: StaticSecret) -> Self {
         let public = PublicKey::from(&secret).to_bytes();
         Self {
             secret,
@@ -110,7 +116,7 @@ impl Initiator {
 /// The hub's side: reads a device's hello, answers the reply to send and
 /// the session.
 pub fn respond(identity: &HubIdentity, hello: &[u8]) -> Result<(Session, Vec<u8>), CryptoError> {
-    respond_with_secret(identity, hello, StaticSecret::random_from_rng(OsRng).to_bytes())
+    respond_inner(identity, hello, StaticSecret::random_from_rng(OsRng))
 }
 
 /// [`respond`] with a given ephemeral secret. Only for test vectors.
@@ -120,11 +126,19 @@ pub fn respond_with_secret(
     hello: &[u8],
     secret: [u8; 32],
 ) -> Result<(Session, Vec<u8>), CryptoError> {
+    let secret = Zeroizing::new(secret);
+    respond_inner(identity, hello, StaticSecret::from(*secret))
+}
+
+fn respond_inner(
+    identity: &HubIdentity,
+    hello: &[u8],
+    secret: StaticSecret,
+) -> Result<(Session, Vec<u8>), CryptoError> {
     if hello.len() != HELLO_LEN || &hello[..4] != MAGIC || hello[4] != HELLO {
         return Err(CryptoError::Malformed);
     }
     let client_public: [u8; 32] = hello[5..].try_into().expect("length checked");
-    let secret = StaticSecret::from(secret);
     let public = PublicKey::from(&secret).to_bytes();
     let th = transcript(&identity.hub_key(), &client_public, &public);
     let keys = derive(&th, &secret, &client_public)?;
@@ -134,7 +148,8 @@ pub fn respond_with_secret(
     reply.push(REPLY);
     reply.extend_from_slice(&public);
     reply.extend_from_slice(&sig.to_bytes());
-    // The hub sends with h2c and receives with c2h.
+    // The hub sends with h2c and receives with c2h. `secret` and `keys`
+    // wipe themselves when dropped here.
     Ok((Session::new(&keys.h2c, &keys.c2h, keys.sid), reply))
 }
 

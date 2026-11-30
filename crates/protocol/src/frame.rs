@@ -15,9 +15,11 @@
 //! | 5    | Ping   | 0      | nonce (u64) | both |
 //! | 6    | Pong   | 0      | nonce (u64), echoed | both |
 //!
-//! A stream's ids are picked by the relay. Credit counts `Data` payload
-//! bytes: a side may have at most the credit it was granted in flight, and
-//! grants more (`Window`) as it consumes what it received.
+//! A stream's ids are picked by the relay. A `Data` frame costs its payload
+//! plus its header ([`data_cost`]) in credit: a side may have at most the
+//! credit it was granted in flight, and grants more (`Window`) as it
+//! consumes what it received. A `Data` frame with no payload is a protocol
+//! error: it would cost almost nothing and carry nothing.
 
 use bytes::{BufMut, Bytes, BytesMut};
 
@@ -25,6 +27,12 @@ use crate::close::MAX_REASON;
 
 /// Bytes before a frame's body.
 pub const HEADER_LEN: usize = 5;
+
+/// The flow-control credit a `Data` frame with `payload_len` bytes of
+/// payload costs: the payload and the frame's header.
+pub const fn data_cost(payload_len: usize) -> u64 {
+    payload_len as u64 + HEADER_LEN as u64
+}
 
 const OPEN: u8 = 1;
 const DATA: u8 = 2;
@@ -96,6 +104,9 @@ pub enum FrameError {
     /// A window frame granting nothing.
     #[error("window frame grants no credit")]
     ZeroCredit,
+    /// A data frame with no payload.
+    #[error("data frame carries nothing")]
+    EmptyData,
 }
 
 impl Frame {
@@ -171,10 +182,15 @@ impl Frame {
                 stream,
                 window: u32_body(body)?,
             }),
-            DATA => on_stream(Frame::Data {
-                stream,
-                payload: bytes.slice(HEADER_LEN..),
-            }),
+            DATA => {
+                if body.is_empty() {
+                    return Err(FrameError::EmptyData);
+                }
+                on_stream(Frame::Data {
+                    stream,
+                    payload: bytes.slice(HEADER_LEN..),
+                })
+            }
             CLOSE => {
                 if body.len() < 2 || body.len() - 2 > MAX_REASON {
                     return Err(FrameError::Length);
@@ -235,10 +251,6 @@ mod tests {
             stream: u32::MAX,
             payload: Bytes::from_static(b"\x00\x01ciphertext"),
         });
-        round_trip(Frame::Data {
-            stream: 7,
-            payload: Bytes::new(),
-        });
         round_trip(Frame::Close {
             stream: 3,
             code: 4004,
@@ -271,6 +283,8 @@ mod tests {
         assert_eq!(decode(&[2, 0, 0, 0]), Err(FrameError::Length));
         assert_eq!(decode(&[9, 0, 0, 0, 1]), Err(FrameError::Kind(9)));
         assert_eq!(decode(&[2, 0, 0, 0, 0, 1]), Err(FrameError::Stream));
+        // Data with no payload.
+        assert_eq!(decode(&[2, 0, 0, 0, 7]), Err(FrameError::EmptyData));
         assert_eq!(
             decode(&[5, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1]),
             Err(FrameError::Stream)
@@ -282,6 +296,12 @@ mod tests {
         let mut long = vec![3, 0, 0, 0, 1, 3, 232];
         long.extend(std::iter::repeat_n(b'a', MAX_REASON + 1));
         assert_eq!(decode(&long), Err(FrameError::Length));
+    }
+
+    #[test]
+    fn data_costs_its_header_too() {
+        assert_eq!(data_cost(1), 6);
+        assert_eq!(data_cost(16_401), 16_406);
     }
 
     #[test]

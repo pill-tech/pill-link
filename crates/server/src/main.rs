@@ -18,18 +18,25 @@ USAGE:
 
 SETTINGS (environment):
     PILL_LINK_LISTEN                 address to listen on (default 0.0.0.0:8080, or 0.0.0.0:$PORT)
-    PILL_LINK_PUBLIC_URL             this relay's public origin, e.g. https://pill.link
+    PILL_LINK_PUBLIC_URL             this relay's origin, e.g. https://pill.link; hubs sign it into
+                                     their proof of key. Required unless listening on loopback.
     PILL_LINK_APP_URL                where /pair/{hub_id} sends browsers (the Pill web app)
     PILL_LINK_CLIENT_IP_HEADER       client address header set by a trusted proxy (e.g. fly-client-ip)
     PILL_LINK_METRICS_TOKEN          enables /metrics for `Authorization: Bearer <token>` (16+ chars)
-    PILL_LINK_MAX_FRAME              largest frame in bytes (default 65536)
-    PILL_LINK_WINDOW                 per-stream flow-control window in bytes (default 262144)
+    PILL_LINK_MAX_FRAME              largest frame payload in bytes (default 32768)
+    PILL_LINK_WINDOW                 per-stream flow-control credit in bytes, >= max frame + 5 (default 65536)
+    PILL_LINK_BUFFER_BUDGET          bytes queued for all peers at once (default 268435456)
     PILL_LINK_MAX_STREAMS_PER_HUB    (default 256)
-    PILL_LINK_MAX_HUBS               (default 10000)
-    PILL_LINK_MAX_TUNNELS            (default 100000)
+    PILL_LINK_MAX_HUBS               (default 2000)
+    PILL_LINK_MAX_HUBS_PER_IP        (default 8)
+    PILL_LINK_MAX_PENDING_AUTH       hub sockets not yet authenticated (default 256)
+    PILL_LINK_MAX_TUNNELS            (default 8000)
     PILL_LINK_MAX_TUNNELS_PER_IP     (default 128)
+    PILL_LINK_MAX_CONNECTIONS        TCP connections of every kind (default 10500)
     PILL_LINK_IDLE_TIMEOUT_SECS      (default 300)
     PILL_LINK_PING_INTERVAL_SECS     (default 20)
+    PILL_LINK_WRITE_TIMEOUT_SECS     (default 20)
+    PILL_LINK_HEADER_TIMEOUT_SECS    time to send request headers (default 10)
     PILL_LINK_AUTH_TIMEOUT_SECS      (default 10)
     PILL_LINK_AUTH_MAX_SKEW_SECS     (default 120)
     PILL_LINK_SHUTDOWN_GRACE_SECS    (default 10)

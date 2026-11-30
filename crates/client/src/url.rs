@@ -1,4 +1,4 @@
-use pill_link_protocol::{HUB_CONNECT_PATH, HubId, tunnel_path};
+use pill_link_protocol::{HUB_CONNECT_PATH, HubId, canonical_origin, tunnel_path};
 
 use crate::ClientError;
 
@@ -23,6 +23,12 @@ pub(crate) fn ws_base(relay: &str) -> Result<String, ClientError> {
         return Err(ClientError::BadUrl("no host".into()));
     }
     Ok(format!("{scheme}://{rest}"))
+}
+
+/// The canonical origin of the relay at `relay`, which a hub signs into
+/// its proof so the proof is good at that relay only.
+pub(crate) fn relay_origin(relay: &str) -> Result<String, ClientError> {
+    canonical_origin(&ws_base(relay)?).map_err(|e| ClientError::BadUrl(e.to_string()))
 }
 
 /// Where a hub connects: `wss://<relay>/v1/hub/connect`.
@@ -52,6 +58,17 @@ mod tests {
             hub_connect_url("https://pill.link").unwrap(),
             "wss://pill.link/v1/hub/connect"
         );
+    }
+
+    #[test]
+    fn relay_origins_are_canonical() {
+        assert_eq!(relay_origin("https://Pill.Link/").unwrap(), "https://pill.link");
+        assert_eq!(
+            relay_origin("wss://relay.example.com:443/base").unwrap(),
+            "https://relay.example.com"
+        );
+        assert_eq!(relay_origin("http://127.0.0.1:8080").unwrap(), "http://127.0.0.1:8080");
+        assert!(relay_origin("https://user@pill.link").is_err());
     }
 
     #[test]

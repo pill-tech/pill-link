@@ -123,13 +123,47 @@ pub async fn raw_hub(relay_url: &str, identity: &HubIdentity) -> (Ws, Limits) {
         RelayMessage::Challenge { challenge, .. } => decode_challenge(&challenge).unwrap(),
         other => panic!("expected a challenge, got {other:?}"),
     };
-    let auth = HubMessage::Auth(identity.sign_auth(&challenge, unix_ms()));
+    let origin = pill_link_protocol::canonical_origin(relay_url).unwrap();
+    let auth = HubMessage::Auth(identity.sign_auth(&origin, &challenge, unix_ms()));
     ws.send(Message::Text(serde_json::to_string(&auth).unwrap().into()))
         .await
         .unwrap();
     match next_relay_message(&mut ws).await {
         RelayMessage::Welcome { limits, .. } => (ws, limits),
         other => panic!("expected a welcome, got {other:?}"),
+    }
+}
+
+/// A raw hub socket that has read the challenge and not answered yet.
+pub async fn raw_challenge(relay_url: &str) -> (Ws, [u8; 32]) {
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("{}/v1/hub/connect", ws_base(relay_url)))
+        .await
+        .unwrap();
+    match next_relay_message(&mut ws).await {
+        RelayMessage::Challenge { challenge, .. } => {
+            let challenge = decode_challenge(&challenge).unwrap();
+            (ws, challenge)
+        }
+        other => panic!("expected a challenge, got {other:?}"),
+    }
+}
+
+/// The code of the relay's `bye`, skipping frames before it; 1006 when the
+/// connection ends without one.
+pub async fn bye_code(ws: &mut Ws) -> (u16, String) {
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), ws.next())
+            .await
+            .expect("relay says bye in time")
+        {
+            Some(Ok(Message::Text(text))) => {
+                if let Ok(RelayMessage::Bye { code, reason }) = serde_json::from_str(text.as_str()) {
+                    return (code, reason);
+                }
+            }
+            Some(Ok(_)) => continue,
+            Some(Err(_)) | None => return (1006, String::new()),
+        }
     }
 }
 

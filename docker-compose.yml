@@ -1,4 +1,5 @@
-# Your own relay in one command: `docker compose up -d`.
+# Your own relay in one command:
+#   PILL_LINK_PUBLIC_URL=https://relay.example.com docker compose up -d
 # Put it behind TLS (Caddy, a load balancer, Fly.io) and give hubs and
 # devices https://<your host>. See README.md, "Self-hosting".
 services:
@@ -10,7 +11,8 @@ services:
       - "8080:8080"
     environment:
       PILL_LINK_LISTEN: 0.0.0.0:8080
-      # PILL_LINK_PUBLIC_URL: https://relay.example.com
+      # The origin hubs dial; they sign it into their proof of key. Required.
+      PILL_LINK_PUBLIC_URL: ${PILL_LINK_PUBLIC_URL:?set PILL_LINK_PUBLIC_URL to this relay origin, e.g. https://relay.example.com}
       # PILL_LINK_APP_URL: https://app.pill.dev/connect
       # PILL_LINK_CLIENT_IP_HEADER: x-forwarded-for   # only behind a proxy that sets it
       # PILL_LINK_METRICS_TOKEN: change-me-to-a-long-random-string

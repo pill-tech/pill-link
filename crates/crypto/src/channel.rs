@@ -34,7 +34,8 @@ impl Sealer {
         if self.counter == u64::MAX {
             return Err(CryptoError::NonceExhausted);
         }
-        let mut plaintext = Vec::with_capacity(1 + data.len() + TAG_LEN);
+        // The plaintext copy is wiped once sealed.
+        let mut plaintext = zeroize::Zeroizing::new(Vec::with_capacity(1 + data.len() + TAG_LEN));
         plaintext.push(kind);
         plaintext.extend_from_slice(data);
         let sealed = self
@@ -42,7 +43,7 @@ impl Sealer {
             .encrypt(
                 &nonce(self.counter),
                 Payload {
-                    msg: &plaintext,
+                    msg: plaintext.as_slice(),
                     aad: MAGIC,
                 },
             )

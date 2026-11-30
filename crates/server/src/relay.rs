@@ -1,44 +1,99 @@
 //! The relay's routing table: which hubs are connected, and the streams
 //! open to each. All of it lives in memory; nothing is written down.
+//!
+//! # What the relay buffers
+//!
+//! Every byte the relay holds for a peer is in one of two queues, and both
+//! are bounded:
+//!
+//! - **To a hub** (one queue per hub): data from devices, which the relay
+//!   only forwards within the hub's credit for that stream, and only after
+//!   taking a slot ([`HUB_DATA_SLOTS`] per hub) and its size from the
+//!   relay-wide buffer budget. Control frames (opens, closes, window grants,
+//!   the pong) ride on top; window grants and the pong are coalesced, so
+//!   there are at most a few per stream. A hub that lets that queue fill is
+//!   dropped (4029).
+//! - **To a device** (one queue per stream): data from the hub, which the
+//!   hub may only send within the credit the relay granted it (the window),
+//!   each frame charged to the buffer budget. When the budget is spent the
+//!   stream is closed (4029) rather than the relay growing.
+//!
+//! The budget charges each frame its payload, its header and
+//! [`ITEM_OVERHEAD`] for the queue entry, so the sum of all queues stays
+//! under `Config::buffer_budget` however small the frames.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use pill_link_protocol::{AuthPolicy, Frame, HubId};
-use tokio::sync::{Notify, Semaphore, mpsc, watch};
+use pill_link_protocol::frame::HEADER_LEN;
+use pill_link_protocol::{AuthPolicy, Frame, HubId, close};
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
 use crate::config::{Config, Rate};
 use crate::limit::{ConcurrencyLimiter, RateLimiter};
 use crate::metrics::Metrics;
 
-/// What the relay sends a hub's writer.
-#[derive(Debug)]
-pub(crate) enum HubOut {
-    Frame(Frame),
-    /// Say `bye` with this code and reason, then close.
-    Bye(u16, String),
-    /// Close without a word (the hub is gone already).
-    Stop,
+/// Data frames queued to one hub at once; device readers wait beyond this.
+pub(crate) const HUB_DATA_SLOTS: usize = 1024;
+/// Bytes the buffer budget charges per queued frame on top of its size.
+pub(crate) const ITEM_OVERHEAD: usize = 64;
+
+/// What the budget charges for a data frame with `payload_len` bytes.
+pub(crate) fn budget_cost(payload_len: usize) -> u32 {
+    u32::try_from(payload_len + HEADER_LEN + ITEM_OVERHEAD).unwrap_or(u32::MAX)
 }
 
-/// What the relay sends a device's writer.
-#[derive(Debug)]
+/// Credit owed to a peer, sent as one `Window` however many frames it
+/// covers. At most one is queued per stream.
+#[derive(Default)]
+pub(crate) struct Grant {
+    pub owed: AtomicU64,
+    pub queued: AtomicBool,
+}
+
+/// The answer to a hub's latest ping. At most one is queued.
+#[derive(Default)]
+pub(crate) struct PongSlot {
+    pub nonce: AtomicU64,
+    pub queued: AtomicBool,
+}
+
+/// What the relay queues for a hub's writer.
+pub(crate) enum HubOut {
+    /// A control frame: a stream opened or closed.
+    Frame(Frame),
+    /// An encoded data frame, holding its share of the buffer budget and a
+    /// slot in the hub's queue until written.
+    Data {
+        frame: Bytes,
+        _charge: OwnedSemaphorePermit,
+        _slot: OwnedSemaphorePermit,
+    },
+    /// Whatever credit the stream owes the hub by the time it is written.
+    Window(u32, Arc<Grant>),
+    /// The answer to the hub's latest ping.
+    Pong,
+}
+
+/// What the relay queues for a device's writer.
 pub(crate) enum DeviceOut {
-    Data(Bytes),
+    /// Data from the hub, holding its share of the buffer budget.
+    Data(Bytes, OwnedSemaphorePermit),
     Close(u16, String),
 }
 
 /// A stream between a device and a hub, as the hub's side of the relay
 /// sees it.
 pub(crate) struct StreamSlot {
-    pub to_device: mpsc::UnboundedSender<DeviceOut>,
+    pub to_device: mpsc::Sender<DeviceOut>,
     /// Credit the device side has toward the hub.
     pub credit: Arc<Semaphore>,
-    /// Bytes the hub sent that are not yet written to the device.
+    /// Credit the hub used that is not yet written to the device.
     pub unacked: Arc<AtomicU64>,
     /// When the stream last carried data, in ms since the relay started.
     pub activity: Arc<AtomicU64>,
@@ -48,11 +103,15 @@ pub(crate) struct StreamSlot {
 pub(crate) struct HubHandle {
     pub hub_id: HubId,
     pub generation: u64,
-    pub out: mpsc::UnboundedSender<HubOut>,
+    out: mpsc::Sender<HubOut>,
+    pub data_slots: Arc<Semaphore>,
+    pub pong: Arc<PongSlot>,
     pub streams: Mutex<HashMap<u32, StreamSlot>>,
     next_stream: AtomicU32,
     pub kill: watch::Sender<Option<(u16, String)>>,
     pub open_rate: RateLimiter<()>,
+    /// Set when the hub let its queue fill up.
+    pub overflowed: AtomicBool,
 }
 
 /// Why a stream could not be opened.
@@ -64,28 +123,75 @@ pub(crate) enum OpenError {
 /// The parts of a new stream its tunnel task keeps.
 pub(crate) struct StreamParts {
     pub id: u32,
-    pub to_device_tx: mpsc::UnboundedSender<DeviceOut>,
-    pub to_device_rx: mpsc::UnboundedReceiver<DeviceOut>,
+    pub to_device_tx: mpsc::Sender<DeviceOut>,
+    pub to_device_rx: mpsc::Receiver<DeviceOut>,
     pub credit: Arc<Semaphore>,
     pub unacked: Arc<AtomicU64>,
     pub activity: Arc<AtomicU64>,
+    /// Credit the relay owes the hub for data written to the device.
+    pub grant: Arc<Grant>,
 }
 
 impl HubHandle {
-    pub fn new(hub_id: HubId, generation: u64, out: mpsc::UnboundedSender<HubOut>, stream_rate: Rate) -> Arc<Self> {
-        Arc::new(Self {
+    /// A hub handle and the receiving end of its queue.
+    pub fn new(
+        hub_id: HubId,
+        generation: u64,
+        max_streams: u32,
+        stream_rate: Rate,
+    ) -> (Arc<Self>, mpsc::Receiver<HubOut>) {
+        // Room for every data slot, plus an open, a close and a window for
+        // each stream and the pong: control frames never have to wait.
+        let control = 3 * max_streams as usize + 16;
+        let (out, rx) = mpsc::channel(HUB_DATA_SLOTS + control);
+        let handle = Arc::new(Self {
             hub_id,
             generation,
             out,
+            data_slots: Arc::new(Semaphore::new(HUB_DATA_SLOTS)),
+            pong: Arc::new(PongSlot::default()),
             streams: Mutex::new(HashMap::new()),
             next_stream: AtomicU32::new(1),
             kill: watch::channel(None).0,
             open_rate: RateLimiter::new(stream_rate, 1),
-        })
+            overflowed: AtomicBool::new(false),
+        });
+        (handle, rx)
     }
 
+    /// Queues a control item. A full queue means the hub stopped reading:
+    /// it is dropped.
+    fn control(&self, item: HubOut) {
+        if let Err(TrySendError::Full(_)) = self.out.try_send(item) {
+            self.overflowed.store(true, Ordering::SeqCst);
+            self.kill(close::LIMIT, "the hub is not reading");
+        }
+    }
+
+    /// Queues a control frame.
     pub fn send(&self, frame: Frame) {
-        let _ = self.out.send(HubOut::Frame(frame));
+        self.control(HubOut::Frame(frame));
+    }
+
+    /// Queues an encoded data frame that holds its budget and slot.
+    pub async fn send_data(&self, item: HubOut) -> bool {
+        self.out.send(item).await.is_ok()
+    }
+
+    /// Owes the hub `credit` more on `stream`.
+    pub fn grant(&self, stream: u32, grant: &Arc<Grant>, credit: u64) {
+        grant.owed.fetch_add(credit, Ordering::SeqCst);
+        if !grant.queued.swap(true, Ordering::SeqCst) {
+            self.control(HubOut::Window(stream, grant.clone()));
+        }
+    }
+
+    /// Answers a ping; however many come, one pong waits.
+    pub fn pong(&self, nonce: u64) {
+        self.pong.nonce.store(nonce, Ordering::SeqCst);
+        if !self.pong.queued.swap(true, Ordering::SeqCst) {
+            self.control(HubOut::Pong);
+        }
     }
 
     /// Tells the hub's connection to end.
@@ -115,7 +221,11 @@ impl HubHandle {
                 break id;
             }
         };
-        let (to_device_tx, to_device_rx) = mpsc::unbounded_channel();
+        // Every frame the hub may have in flight costs at least a header
+        // and a byte, so this many entries hold a whole window, and a close
+        // always fits on top.
+        let capacity = window as usize / (HEADER_LEN + 1) + 4;
+        let (to_device_tx, to_device_rx) = mpsc::channel(capacity);
         let parts = StreamParts {
             id,
             to_device_tx: to_device_tx.clone(),
@@ -123,6 +233,7 @@ impl HubHandle {
             credit: Arc::new(Semaphore::new(window as usize)),
             unacked: Arc::new(AtomicU64::new(0)),
             activity: Arc::new(AtomicU64::new(now_ms)),
+            grant: Arc::new(Grant::default()),
         };
         streams.insert(
             id,
@@ -152,14 +263,21 @@ impl HubHandle {
             .map(|(_, s)| s)
             .collect();
         for slot in streams {
-            let _ = slot.to_device.send(DeviceOut::Close(code, reason.to_owned()));
-            slot.credit.close();
+            close_device(&slot, code, reason);
         }
     }
 
     pub fn stream_count(&self) -> usize {
         self.streams.lock().expect("streams lock").len()
     }
+}
+
+/// Tells a stream's device writer to close, after what is queued. The
+/// queue always has room for it (see [`HubHandle::open_stream`]); the
+/// credit is closed so the device's reader stops waiting either way.
+pub(crate) fn close_device(slot: &StreamSlot, code: u16, reason: &str) {
+    let _ = slot.to_device.try_send(DeviceOut::Close(code, reason.to_owned()));
+    slot.credit.close();
 }
 
 /// Why a hub could not be registered.
@@ -172,15 +290,21 @@ pub struct Relay {
     pub(crate) config: Config,
     pub(crate) metrics: Metrics,
     pub(crate) auth_policy: AuthPolicy,
+    /// The origin hubs sign into their proof.
+    pub(crate) origin: String,
+    /// Bytes queued for peers, over every connection.
+    pub(crate) budget: Arc<Semaphore>,
     hubs: Mutex<HashMap<HubId, Arc<HubHandle>>>,
     generation: AtomicU64,
     started: Instant,
     tunnels_open: AtomicUsize,
+    pending_auth: AtomicUsize,
     pub(crate) rate_tunnel: RateLimiter<IpAddr>,
     pub(crate) rate_hub_connect: RateLimiter<IpAddr>,
     pub(crate) rate_hub_takeover: RateLimiter<HubId>,
     pub(crate) rate_status: RateLimiter<IpAddr>,
     pub(crate) tunnels_per_ip: Arc<ConcurrencyLimiter>,
+    pub(crate) hubs_per_ip: Arc<ConcurrencyLimiter>,
     shutdown: watch::Sender<bool>,
     connections: AtomicUsize,
     drained: Notify,
@@ -206,30 +330,70 @@ impl Drop for TunnelGuard {
     }
 }
 
+/// Counts a hub socket that has not proved its key yet, until dropped.
+pub(crate) struct PendingAuthGuard(Arc<Relay>);
+
+impl Drop for PendingAuthGuard {
+    fn drop(&mut self) {
+        self.0.pending_auth.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Adds one to `counter` unless it is at `max`, in one step, so racing
+/// callers can never take it past `max`.
+fn take_one(counter: &AtomicUsize, max: usize) -> bool {
+    let mut n = counter.load(Ordering::SeqCst);
+    loop {
+        if n >= max {
+            return false;
+        }
+        match counter.compare_exchange_weak(n, n + 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(now) => n = now,
+        }
+    }
+}
+
 impl Relay {
-    /// A relay with `config`.
+    /// A relay with `config`, listening on `config.listen`.
     pub fn new(config: Config) -> Arc<Self> {
+        let listen = config.listen;
+        Self::bound(config, listen)
+    }
+
+    /// A relay with `config` whose listener is bound to `bound` (which
+    /// names the origin of a loopback relay with no public URL).
+    pub(crate) fn bound(config: Config, bound: SocketAddr) -> Arc<Self> {
         const KEYS: usize = 100_000;
         Arc::new(Self {
             auth_policy: AuthPolicy {
                 max_skew: config.auth_max_skew,
                 ..AuthPolicy::default()
             },
+            origin: config.auth_origin(bound),
+            budget: Arc::new(Semaphore::new(config.buffer_budget)),
             metrics: Metrics::default(),
             hubs: Mutex::new(HashMap::new()),
             generation: AtomicU64::new(1),
             started: Instant::now(),
             tunnels_open: AtomicUsize::new(0),
+            pending_auth: AtomicUsize::new(0),
             rate_tunnel: RateLimiter::new(config.rate_tunnel, KEYS),
             rate_hub_connect: RateLimiter::new(config.rate_hub_connect, KEYS),
             rate_hub_takeover: RateLimiter::new(config.rate_hub_takeover, KEYS),
             rate_status: RateLimiter::new(config.rate_status, KEYS),
             tunnels_per_ip: ConcurrencyLimiter::new(config.max_tunnels_per_ip),
+            hubs_per_ip: ConcurrencyLimiter::new(config.max_hubs_per_ip),
             shutdown: watch::channel(false).0,
             connections: AtomicUsize::new(0),
             drained: Notify::new(),
             config,
         })
+    }
+
+    /// The origin hubs must sign into their proof of key.
+    pub fn origin(&self) -> &str {
+        &self.origin
     }
 
     /// Milliseconds since the relay started (a clock that never goes back).
@@ -252,10 +416,7 @@ impl Relay {
         drop(hubs);
         Ok(match old {
             Some(old) => {
-                old.kill(
-                    pill_link_protocol::close::REPLACED,
-                    "replaced by a newer connection of this hub",
-                );
+                old.kill(close::REPLACED, "replaced by a newer connection of this hub");
                 true
             }
             None => false,
@@ -284,9 +445,27 @@ impl Relay {
         self.tunnels_open.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn tunnel_guard(self: &Arc<Self>) -> TunnelGuard {
-        self.tunnels_open.fetch_add(1, Ordering::SeqCst);
-        TunnelGuard(self.clone())
+    /// Hub sockets waiting to prove their key now.
+    pub fn pending_auth(&self) -> usize {
+        self.pending_auth.load(Ordering::SeqCst)
+    }
+
+    /// Bytes queued for hubs and devices now, as the budget counts them.
+    pub fn buffered_bytes(&self) -> usize {
+        self.config
+            .buffer_budget
+            .saturating_sub(self.budget.available_permits())
+    }
+
+    /// Counts a new tunnel, unless `max_tunnels` are open.
+    pub(crate) fn try_tunnel_guard(self: &Arc<Self>) -> Option<TunnelGuard> {
+        take_one(&self.tunnels_open, self.config.max_tunnels).then(|| TunnelGuard(self.clone()))
+    }
+
+    /// Counts a hub socket waiting to authenticate, unless
+    /// `max_pending_auth` are.
+    pub(crate) fn try_pending_auth(self: &Arc<Self>) -> Option<PendingAuthGuard> {
+        take_one(&self.pending_auth, self.config.max_pending_auth).then(|| PendingAuthGuard(self.clone()))
     }
 
     pub(crate) fn connection_guard(self: &Arc<Self>) -> ConnectionGuard {
@@ -322,5 +501,95 @@ impl Relay {
         if tokio::time::timeout(grace, wait).await.is_err() {
             tracing::warn!(open = self.connections.load(Ordering::SeqCst), "shutdown grace ran out");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caps_are_taken_atomically() {
+        // Many threads racing for the last slots never take more.
+        let counter = Arc::new(AtomicUsize::new(0));
+        let taken = Arc::new(AtomicUsize::new(0));
+        let threads: Vec<_> = (0..16)
+            .map(|_| {
+                let counter = counter.clone();
+                let taken = taken.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..1000 {
+                        if take_one(&counter, 100) {
+                            taken.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(counter.load(Ordering::SeqCst), 100);
+        assert_eq!(taken.load(Ordering::SeqCst), 100);
+    }
+
+    #[test]
+    fn tunnel_guards_respect_the_cap() {
+        let config = Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            max_tunnels: 2,
+            ..Config::default()
+        };
+        let relay = Relay::new(config);
+        let a = relay.try_tunnel_guard().unwrap();
+        let _b = relay.try_tunnel_guard().unwrap();
+        assert!(relay.try_tunnel_guard().is_none());
+        drop(a);
+        assert!(relay.try_tunnel_guard().is_some());
+    }
+
+    #[test]
+    fn the_hub_queue_never_grows_past_its_capacity() {
+        // A hub that reads nothing: control frames fill the queue, and the
+        // first one that does not fit drops the hub instead of growing.
+        let id = HubId::parse(&"a".repeat(32)).unwrap();
+        let (hub, _rx) = HubHandle::new(id, 1, 4, Rate::UNLIMITED);
+        let mut kill = hub.kill.subscribe();
+        for n in 0..(HUB_DATA_SLOTS + 3 * 4 + 16) {
+            hub.send(Frame::Close {
+                stream: n as u32 + 1,
+                code: 1000,
+                reason: String::new(),
+            });
+        }
+        assert!(kill.borrow_and_update().is_none());
+        hub.send(Frame::Close {
+            stream: 1,
+            code: 1000,
+            reason: String::new(),
+        });
+        assert_eq!(kill.borrow().as_ref().map(|k| k.0), Some(close::LIMIT));
+        assert!(hub.overflowed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn pongs_and_grants_are_coalesced() {
+        let id = HubId::parse(&"b".repeat(32)).unwrap();
+        let (hub, mut rx) = HubHandle::new(id, 1, 4, Rate::UNLIMITED);
+        for nonce in 0..10_000 {
+            hub.pong(nonce);
+        }
+        let grant = Arc::new(Grant::default());
+        for _ in 0..10_000 {
+            hub.grant(7, &grant, 6);
+        }
+        let mut queued = Vec::new();
+        while let Ok(item) = rx.try_recv() {
+            queued.push(item);
+        }
+        assert_eq!(queued.len(), 2, "one pong and one window");
+        assert_eq!(hub.pong.nonce.load(Ordering::SeqCst), 9_999);
+        assert_eq!(grant.owed.load(Ordering::SeqCst), 60_000);
+        assert!(hub.kill.borrow().is_none());
     }
 }
