@@ -417,8 +417,10 @@ test("frames no session could open are refused at once", async () => {
 
 test("a clean close reads as the end, and close() sends a clean reason", async () => {
   const { tunnel, socket, hub } = await openTunnel();
+  assert.equal(tunnel.closeReason, null, "no reason before the hub closes");
   socket.deliver(hub.toDevice.seal(KIND_CLOSE, new TextEncoder().encode("bye")));
   assert.equal(await tunnel.recv(), null);
+  assert.equal(tunnel.closeReason, "bye", "the hub's reason is kept");
   assert.equal(await tunnel.recv(), null);
 
   const second = await openTunnel();
@@ -430,4 +432,5 @@ test("a clean close reads as the end, and close() sends a clean reason", async (
   assert.ok(reason.startsWith("doneé"));
   assert.ok(opened.data.length <= 123);
   assert.equal(second.socket.closed?.code, 1000);
+  assert.equal(second.tunnel.closeReason, null, "a close from this side has no hub reason");
 });

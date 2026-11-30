@@ -9,32 +9,32 @@ function rotl(v: number, n: number): number {
 }
 
 function readU32(bytes: Uint8Array, at: number): number {
-  return (bytes[at] | (bytes[at + 1] << 8) | (bytes[at + 2] << 16) | (bytes[at + 3] << 24)) >>> 0;
+  return (bytes[at]! | (bytes[at + 1]! << 8) | (bytes[at + 2]! << 16) | (bytes[at + 3]! << 24)) >>> 0;
 }
 
 /** One 64-byte ChaCha20 block for `key` (32 bytes), `counter` and `nonce` (12 bytes). */
 function chachaBlock(key: Uint8Array, counter: number, nonce: Uint8Array, out: Uint8Array): void {
   const state = new Uint32Array(16);
-  state[0] = SIGMA[0];
-  state[1] = SIGMA[1];
-  state[2] = SIGMA[2];
-  state[3] = SIGMA[3];
+  state[0] = SIGMA[0]!;
+  state[1] = SIGMA[1]!;
+  state[2] = SIGMA[2]!;
+  state[3] = SIGMA[3]!;
   for (let i = 0; i < 8; i++) state[4 + i] = readU32(key, i * 4);
   state[12] = counter >>> 0;
   state[13] = readU32(nonce, 0);
   state[14] = readU32(nonce, 4);
   state[15] = readU32(nonce, 8);
   const x = new Int32Array(16);
-  for (let i = 0; i < 16; i++) x[i] = state[i] | 0;
+  for (let i = 0; i < 16; i++) x[i] = state[i]! | 0;
   const q = (a: number, b: number, c: number, d: number): void => {
-    x[a] = (x[a] + x[b]) | 0;
-    x[d] = rotl(x[d] ^ x[a], 16);
-    x[c] = (x[c] + x[d]) | 0;
-    x[b] = rotl(x[b] ^ x[c], 12);
-    x[a] = (x[a] + x[b]) | 0;
-    x[d] = rotl(x[d] ^ x[a], 8);
-    x[c] = (x[c] + x[d]) | 0;
-    x[b] = rotl(x[b] ^ x[c], 7);
+    x[a] = (x[a]! + x[b]!) | 0;
+    x[d] = rotl(x[d]! ^ x[a]!, 16);
+    x[c] = (x[c]! + x[d]!) | 0;
+    x[b] = rotl(x[b]! ^ x[c]!, 12);
+    x[a] = (x[a]! + x[b]!) | 0;
+    x[d] = rotl(x[d]! ^ x[a]!, 8);
+    x[c] = (x[c]! + x[d]!) | 0;
+    x[b] = rotl(x[b]! ^ x[c]!, 7);
   };
   for (let round = 0; round < 10; round++) {
     q(0, 4, 8, 12);
@@ -47,7 +47,7 @@ function chachaBlock(key: Uint8Array, counter: number, nonce: Uint8Array, out: U
     q(3, 4, 9, 14);
   }
   for (let i = 0; i < 16; i++) {
-    const v = (x[i] + state[i]) | 0;
+    const v = (x[i]! + state[i]!) | 0;
     out[i * 4] = v & 0xff;
     out[i * 4 + 1] = (v >>> 8) & 0xff;
     out[i * 4 + 2] = (v >>> 16) & 0xff;
@@ -63,7 +63,7 @@ export function chacha20(key: Uint8Array, counter: number, nonce: Uint8Array, da
   for (let at = 0; at < data.length; at += 64) {
     chachaBlock(key, counter++, nonce, block);
     const n = Math.min(64, data.length - at);
-    for (let i = 0; i < n; i++) out[at + i] = data[at + i] ^ block[i];
+    for (let i = 0; i < n; i++) out[at + i] = data[at + i]! ^ block[i]!;
   }
   return out;
 }
@@ -73,7 +73,7 @@ const MINUS_P = new Uint32Array([5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 function add1305(h: Uint32Array, c: Uint32Array): void {
   let u = 0;
   for (let j = 0; j < 17; j++) {
-    u = (u + ((h[j] + c[j]) | 0)) | 0;
+    u = (u + ((h[j]! + c[j]!) | 0)) | 0;
     h[j] = u & 255;
     u >>>= 8;
   }
@@ -86,20 +86,20 @@ export function poly1305(message: Uint8Array, key: Uint8Array): Uint8Array<Array
   const h = new Uint32Array(17);
   const c = new Uint32Array(17);
   const g = new Uint32Array(17);
-  for (let j = 0; j < 16; j++) r[j] = key[j];
-  r[3] &= 15;
-  r[4] &= 252;
-  r[7] &= 15;
-  r[8] &= 252;
-  r[11] &= 15;
-  r[12] &= 252;
-  r[15] &= 15;
+  for (let j = 0; j < 16; j++) r[j] = key[j]!;
+  r[3]! &= 15;
+  r[4]! &= 252;
+  r[7]! &= 15;
+  r[8]! &= 252;
+  r[11]! &= 15;
+  r[12]! &= 252;
+  r[15]! &= 15;
   let pos = 0;
   let left = message.length;
   while (left > 0) {
     c.fill(0);
     let j = 0;
-    for (; j < 16 && j < left; j++) c[j] = message[pos + j];
+    for (; j < 16 && j < left; j++) c[j] = message[pos + j]!;
     c[j] = 1;
     pos += j;
     left -= j;
@@ -107,36 +107,36 @@ export function poly1305(message: Uint8Array, key: Uint8Array): Uint8Array<Array
     for (let i = 0; i < 17; i++) {
       x[i] = 0;
       for (let k = 0; k < 17; k++) {
-        x[i] = (x[i] + ((h[k] * (k <= i ? r[i - k] : (320 * r[i + 17 - k]) | 0)) | 0)) | 0;
+        x[i] = (x[i]! + ((h[k]! * (k <= i ? r[i - k]! : (320 * r[i + 17 - k]!) | 0)) | 0)) | 0;
       }
     }
-    for (let i = 0; i < 17; i++) h[i] = x[i];
+    for (let i = 0; i < 17; i++) h[i] = x[i]!;
     let u = 0;
     for (let k = 0; k < 16; k++) {
-      u = (u + h[k]) | 0;
+      u = (u + h[k]!) | 0;
       h[k] = u & 255;
       u >>>= 8;
     }
-    u = (u + h[16]) | 0;
+    u = (u + h[16]!) | 0;
     h[16] = u & 3;
     u = (5 * (u >>> 2)) | 0;
     for (let k = 0; k < 16; k++) {
-      u = (u + h[k]) | 0;
+      u = (u + h[k]!) | 0;
       h[k] = u & 255;
       u >>>= 8;
     }
-    u = (u + h[16]) | 0;
+    u = (u + h[16]!) | 0;
     h[16] = u;
   }
-  for (let j = 0; j < 17; j++) g[j] = h[j];
+  for (let j = 0; j < 17; j++) g[j] = h[j]!;
   add1305(h, MINUS_P);
-  const s = -(h[16] >>> 7) | 0;
-  for (let j = 0; j < 17; j++) h[j] ^= s & (g[j] ^ h[j]);
-  for (let j = 0; j < 16; j++) c[j] = key[j + 16];
+  const s = -(h[16]! >>> 7) | 0;
+  for (let j = 0; j < 17; j++) h[j]! ^= s & (g[j]! ^ h[j]!);
+  for (let j = 0; j < 16; j++) c[j] = key[j + 16]!;
   c[16] = 0;
   add1305(h, c);
   const out = new Uint8Array(16);
-  for (let j = 0; j < 16; j++) out[j] = h[j];
+  for (let j = 0; j < 16; j++) out[j] = h[j]!;
   return out;
 }
 
@@ -186,7 +186,7 @@ export function open(key: Uint8Array, nonce: Uint8Array, sealed: Uint8Array, aad
   const tag = sealed.subarray(sealed.length - 16);
   const expected = poly1305(macData(aad, ciphertext), oneTimeKey(key, nonce));
   let diff = 0;
-  for (let i = 0; i < 16; i++) diff |= tag[i] ^ expected[i];
+  for (let i = 0; i < 16; i++) diff |= tag[i]! ^ expected[i]!;
   if (diff !== 0) return null;
   return chacha20(key, 1, nonce, ciphertext);
 }

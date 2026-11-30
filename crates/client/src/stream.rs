@@ -72,6 +72,12 @@ impl SecureStream {
         self.sender.close(reason).await
     }
 
+    /// Changes the largest message taken from the other end from here on
+    /// (see [`SecureReceiver::set_max_message`]).
+    pub fn set_max_message(&mut self, max_message: usize) {
+        self.receiver.set_max_message(max_message);
+    }
+
     /// The halves, to send and receive from different tasks.
     pub fn split(self) -> (SecureSender, SecureReceiver) {
         (self.sender, self.receiver)
@@ -97,6 +103,18 @@ impl SecureSender {
 }
 
 impl SecureReceiver {
+    /// Changes the largest message taken from here on. A hub can hold an
+    /// unauthenticated device to a small limit and raise it once the device
+    /// proves who it is; a message past the limit fails the stream.
+    pub fn set_max_message(&mut self, max_message: usize) {
+        self.opener.set_max_message(max_message);
+    }
+
+    /// The largest message currently taken.
+    pub fn max_message(&self) -> usize {
+        self.opener.max_message()
+    }
+
     /// The next message; `None` once the other end closed the stream.
     pub async fn recv(&mut self) -> Result<Option<Vec<u8>>, ClientError> {
         if self.ended {

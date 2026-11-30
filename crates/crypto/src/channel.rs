@@ -216,6 +216,19 @@ impl MessageOpener {
         }
     }
 
+    /// Changes the largest message taken from here on, such as a tight
+    /// limit before the other end has proved who it is and a larger one
+    /// after. A message already partly received is held to the new limit
+    /// as its next fragment arrives.
+    pub fn set_max_message(&mut self, max_message: usize) {
+        self.max_message = max_message;
+    }
+
+    /// The largest message currently taken.
+    pub fn max_message(&self) -> usize {
+        self.max_message
+    }
+
     /// Opens one frame. Answers an event when the frame completes a
     /// message or closes the stream, and nothing for a fragment.
     pub fn push(&mut self, sealed: &[u8]) -> Result<Option<Event>, CryptoError> {
@@ -423,5 +436,36 @@ mod tests {
             }
         }
         assert_eq!(result, Err(CryptoError::TooLarge));
+    }
+
+    /// Pushes every frame of one message, stopping at the first error.
+    fn push_all(opener: &mut MessageOpener, frames: &[Vec<u8>]) -> Result<Option<Event>, CryptoError> {
+        let mut result = Ok(None);
+        for frame in frames {
+            result = opener.push(frame);
+            if result.is_err() {
+                break;
+            }
+        }
+        result
+    }
+
+    #[test]
+    fn the_limit_can_be_raised_and_lowered() {
+        let (mut sealer, mut opener) = messages();
+        assert_eq!(opener.max_message(), 100_000);
+        // Raised: a message past the first limit now goes through.
+        opener.set_max_message(250_000);
+        let big = vec![7; 200_000];
+        let frames = sealer.seal_message(&big).unwrap();
+        assert_eq!(push_all(&mut opener, &frames), Ok(Some(Event::Message(big))));
+        // Lowered: the next large one is refused and the stream ends.
+        opener.set_max_message(10);
+        let frames = sealer.seal_message(&[1; 11]).unwrap();
+        assert_eq!(push_all(&mut opener, &frames), Err(CryptoError::TooLarge));
+        assert_eq!(
+            opener.push(&sealer.seal_message(b"x").unwrap()[0]),
+            Err(CryptoError::Closed)
+        );
     }
 }

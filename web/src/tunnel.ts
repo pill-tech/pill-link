@@ -118,7 +118,7 @@ const SMALL_ORDER_Y = [1n, P - 1n, 0n, Y_ORDER_8, P - Y_ORDER_8];
 export function isUsableHubKey(bytes: Uint8Array): boolean {
   if (bytes.length !== 32) return false;
   let y = 0n;
-  for (let i = 31; i >= 0; i--) y = (y << 8n) | BigInt(i === 31 ? bytes[i] & 0x7f : bytes[i]);
+  for (let i = 31; i >= 0; i--) y = (y << 8n) | BigInt(i === 31 ? bytes[i]! & 0x7f : bytes[i]!);
   return y < P && !SMALL_ORDER_Y.includes(y);
 }
 
@@ -253,7 +253,7 @@ export async function parsePairingLink(href: string): Promise<PairingLink> {
   if (path.endsWith("/")) path = path.slice(0, -1);
   const segments = path.split("/");
   if (segments.length < 2 || segments[segments.length - 2] !== "pair") throw new TunnelError("no /pair/<hub_id> path");
-  const hubId = segments[segments.length - 1];
+  const hubId = segments[segments.length - 1]!;
   if (!/^[a-z2-7]{32}$/.test(hubId)) throw new TunnelError("bad hub id");
   const prefix = segments.slice(0, -2);
   if (prefix.some((s) => s === "" || s === "." || s === ".." || !/^[A-Za-z0-9._~-]+$/.test(s))) {
@@ -341,12 +341,12 @@ export class Opener {
   open(sealed: Uint8Array): { kind: number; data: Uint8Array } {
     if (this.dead) throw new TunnelError("the session is closed");
     const plaintext = this.counter === MAX_COUNTER ? null : aeadOpen(this.key, nonce(this.counter), sealed, MAGIC);
-    if (plaintext === null || plaintext.length === 0 || plaintext[0] > KIND_CLOSE) {
+    if (plaintext === null || plaintext.length === 0 || plaintext[0]! > KIND_CLOSE) {
       this.dead = true;
       throw new TunnelError("frame failed authentication");
     }
     this.counter++;
-    return { kind: plaintext[0], data: plaintext.subarray(1) };
+    return { kind: plaintext[0]!, data: plaintext.subarray(1) };
   }
 }
 
@@ -485,7 +485,7 @@ export class MessageOpener {
     this.parts.push(data);
     this.size += data.length;
     if (kind === KIND_MORE) return null;
-    const message = this.parts.length === 1 ? this.parts[0] : concat(...this.parts);
+    const message = this.parts.length === 1 ? this.parts[0]! : concat(...this.parts);
     this.parts = [];
     this.size = 0;
     return { type: "message", data: message };
@@ -552,6 +552,8 @@ export class PillLinkTunnel {
   private ended = false;
   /** Set once the stream failed: every later `recv()` throws it. */
   private failure: TunnelError | null = null;
+  /** What the hub said when it closed the stream on purpose. */
+  private remoteReason: string | null = null;
 
   private constructor(ws: WebSocket, session: Session, inbox: Inbox, maxMessage: number) {
     this.ws = ws;
@@ -666,6 +668,15 @@ export class PillLinkTunnel {
     return tunnel;
   }
 
+  /**
+   * The reason the hub gave when it closed the stream on purpose, set once
+   * `recv()` has answered `null` for it; `null` before then, when the stream
+   * failed instead, or when this side closed it.
+   */
+  get closeReason(): string | null {
+    return this.remoteReason;
+  }
+
   private wakeUp(): void {
     const wake = this.wake;
     this.wake = null;
@@ -716,6 +727,7 @@ export class PillLinkTunnel {
         }
         if (event === null) continue;
         if (event.type === "close") {
+          this.remoteReason = event.reason;
           this.ended = true;
           this.ws.close(1000);
           return null;

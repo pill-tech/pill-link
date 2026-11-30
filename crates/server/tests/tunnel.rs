@@ -593,3 +593,46 @@ async fn a_proof_for_another_relay_is_refused() {
     strict.shutdown().await.unwrap();
     relay.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hub_raises_its_message_limit_once_a_device_proves_itself() {
+    // A hub holds a stream to a small limit until the device has said who it
+    // is, then takes messages up to the larger one.
+    let relay = relay(config()).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let options = HubOptions {
+        max_message: 64 * 1024,
+        ..HubOptions::default()
+    };
+    let mut hub = HubConnection::connect_with(&relay.url(), identity.clone(), options)
+        .await
+        .unwrap();
+    let hub_side = tokio::spawn(async move {
+        // The first stream sends too much before proving anything.
+        let mut early = hub.accept().await.unwrap().handshake().await.unwrap();
+        assert!(early.recv().await.is_err(), "past the small limit the stream fails");
+        // The second proves itself, then sends a large message.
+        let mut stream = hub.accept().await.unwrap().handshake().await.unwrap();
+        assert_eq!(stream.recv().await.unwrap(), Some(b"hello".to_vec()));
+        stream.set_max_message(4 * 1024 * 1024);
+        let big = stream.recv().await.unwrap().unwrap();
+        stream.send(&(big.len() as u64).to_be_bytes()).await.unwrap();
+        (hub, stream)
+    });
+    let mut early = connect_device(&relay.url(), &identity.hub_key()).await.unwrap();
+    early.send(&vec![1; 100 * 1024]).await.unwrap();
+    let mut device = connect_device(&relay.url(), &identity.hub_key()).await.unwrap();
+    device.send(b"hello").await.unwrap();
+    device.send(&vec![2; 3 * 1024 * 1024]).await.unwrap();
+    let answer = tokio::time::timeout(Duration::from_secs(20), device.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(answer, (3 * 1024 * 1024u64).to_be_bytes().to_vec());
+    let _ = tokio::time::timeout(Duration::from_secs(5), hub_side)
+        .await
+        .unwrap()
+        .unwrap();
+    relay.shutdown().await.unwrap();
+}
