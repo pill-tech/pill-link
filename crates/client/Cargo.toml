@@ -1,0 +1,31 @@
+[package]
+name = "pill-link-client"
+description = "Hub and device ends of a pill.link tunnel: end-to-end encrypted streams through a relay that cannot read them."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[features]
+default = ["tls"]
+# wss:// relays (rustls with the webpki roots). Without it only ws:// works.
+tls = ["tokio-tungstenite/rustls-tls-webpki-roots", "dep:rustls"]
+
+[dependencies]
+pill-link-protocol.workspace = true
+pill-link-crypto.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+rand_core.workspace = true
+rustls = { workspace = true, optional = true }
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

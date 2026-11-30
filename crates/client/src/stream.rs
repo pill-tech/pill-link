@@ -1,0 +1,125 @@
+use pill_link_crypto::{Event, MessageOpener, MessageSealer, Session};
+use pill_link_protocol::close;
+
+use crate::ClientError;
+use crate::transport::{FrameRx, FrameTx, Incoming};
+
+/// An end-to-end encrypted stream between a device and a hub.
+///
+/// Messages keep their boundaries: what one end sends in one
+/// [`send`](Self::send) the other receives in one [`recv`](Self::recv),
+/// however large (up to the receiver's limit, 16 MiB by default).
+pub struct SecureStream {
+    sender: SecureSender,
+    receiver: SecureReceiver,
+    session_id: [u8; 16],
+}
+
+/// The sending half of a [`SecureStream`].
+pub struct SecureSender {
+    sealer: MessageSealer,
+    tx: std::sync::Arc<FrameTx>,
+}
+
+/// The receiving half of a [`SecureStream`].
+pub struct SecureReceiver {
+    opener: MessageOpener,
+    rx: FrameRx,
+    ended: bool,
+    _tx: std::sync::Arc<FrameTx>,
+}
+
+impl SecureStream {
+    pub(crate) fn new(session: Session, tx: FrameTx, rx: FrameRx, max_message: usize) -> Self {
+        let session_id = session.session_id();
+        let (sealer, opener) = session.split();
+        let tx = std::sync::Arc::new(tx);
+        Self {
+            session_id,
+            sender: SecureSender {
+                sealer: MessageSealer::new(sealer),
+                tx: tx.clone(),
+            },
+            receiver: SecureReceiver {
+                opener: MessageOpener::new(opener, max_message),
+                rx,
+                ended: false,
+                _tx: tx,
+            },
+        }
+    }
+
+    /// 16 bytes the two ends share and the relay does not know, different
+    /// for every stream. A hub can bind what a device proves inside the
+    /// stream (its device token) to this stream with it.
+    pub fn session_id(&self) -> [u8; 16] {
+        self.session_id
+    }
+
+    /// Sends one message.
+    pub async fn send(&mut self, message: &[u8]) -> Result<(), ClientError> {
+        self.sender.send(message).await
+    }
+
+    /// The next message; `None` once the other end closed the stream on
+    /// purpose. An error when the stream was cut short or tampered with.
+    pub async fn recv(&mut self) -> Result<Option<Vec<u8>>, ClientError> {
+        self.receiver.recv().await
+    }
+
+    /// Closes the stream: the other end's `recv` answers `None`.
+    pub async fn close(self, reason: &str) -> Result<(), ClientError> {
+        self.sender.close(reason).await
+    }
+
+    /// The halves, to send and receive from different tasks.
+    pub fn split(self) -> (SecureSender, SecureReceiver) {
+        (self.sender, self.receiver)
+    }
+}
+
+impl SecureSender {
+    /// Sends one message.
+    pub async fn send(&mut self, message: &[u8]) -> Result<(), ClientError> {
+        for frame in self.sealer.seal_message(message)? {
+            self.tx.send(frame).await?;
+        }
+        Ok(())
+    }
+
+    /// Closes the stream with an end-to-end close, then the transport.
+    pub async fn close(mut self, reason: &str) -> Result<(), ClientError> {
+        let frame = self.sealer.seal_close(reason)?;
+        let sent = self.tx.send(frame).await;
+        self.tx.close(close::NORMAL, "").await;
+        sent
+    }
+}
+
+impl SecureReceiver {
+    /// The next message; `None` once the other end closed the stream.
+    pub async fn recv(&mut self) -> Result<Option<Vec<u8>>, ClientError> {
+        if self.ended {
+            return Ok(None);
+        }
+        loop {
+            match self.rx.recv().await {
+                Some(Incoming::Frame(bytes)) => match self.opener.push(&bytes)? {
+                    Some(Event::Message(message)) => return Ok(Some(message)),
+                    Some(Event::Close(_)) => {
+                        self.ended = true;
+                        return Ok(None);
+                    }
+                    None => continue,
+                },
+                Some(Incoming::Closed { code, reason }) => return Err(ClientError::Closed { code, reason }),
+                None => {
+                    return Err(ClientError::Closed {
+                        code: 1006,
+                        reason: "connection lost".into(),
+                    });
+                }
+            }
+        }
+    }
+}

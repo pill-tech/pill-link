@@ -1,0 +1,426 @@
+//! Sealing and opening frames once a handshake is done, and splitting
+//! messages into frames.
+
+use chacha20poly1305::aead::{Aead, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
+
+use crate::{CryptoError, KIND_CLOSE, KIND_FINAL, KIND_MORE, MAGIC, MAX_FRAGMENT, TAG_LEN};
+
+fn nonce(counter: u64) -> Nonce {
+    let mut bytes = [0u8; 12];
+    bytes[4..].copy_from_slice(&counter.to_be_bytes());
+    Nonce::from(bytes)
+}
+
+/// Seals frames in one direction.
+pub struct Sealer {
+    cipher: ChaCha20Poly1305,
+    counter: u64,
+}
+
+impl Sealer {
+    fn new(key: &[u8; 32]) -> Self {
+        Self {
+            cipher: ChaCha20Poly1305::new(key.into()),
+            counter: 0,
+        }
+    }
+
+    /// Seals one frame: `kind` and `data` (at most [`MAX_FRAGMENT`] bytes).
+    pub fn seal(&mut self, kind: u8, data: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        if data.len() > MAX_FRAGMENT {
+            return Err(CryptoError::TooLarge);
+        }
+        if self.counter == u64::MAX {
+            return Err(CryptoError::NonceExhausted);
+        }
+        let mut plaintext = Vec::with_capacity(1 + data.len() + TAG_LEN);
+        plaintext.push(kind);
+        plaintext.extend_from_slice(data);
+        let sealed = self
+            .cipher
+            .encrypt(
+                &nonce(self.counter),
+                Payload {
+                    msg: &plaintext,
+                    aad: MAGIC,
+                },
+            )
+            .map_err(|_| CryptoError::TooLarge)?;
+        self.counter += 1;
+        Ok(sealed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_counter(&mut self, counter: u64) {
+        self.counter = counter;
+    }
+}
+
+/// Opens frames in one direction. The first frame that fails to open ends
+/// it: every later frame is refused too.
+pub struct Opener {
+    cipher: ChaCha20Poly1305,
+    counter: u64,
+    dead: bool,
+}
+
+impl Opener {
+    fn new(key: &[u8; 32]) -> Self {
+        Self {
+            cipher: ChaCha20Poly1305::new(key.into()),
+            counter: 0,
+            dead: false,
+        }
+    }
+
+    /// Opens one frame, answering its kind and data.
+    pub fn open(&mut self, sealed: &[u8]) -> Result<(u8, Vec<u8>), CryptoError> {
+        if self.dead {
+            return Err(CryptoError::Closed);
+        }
+        if self.counter == u64::MAX {
+            self.dead = true;
+            return Err(CryptoError::NonceExhausted);
+        }
+        let Ok(mut plaintext) = self.cipher.decrypt(
+            &nonce(self.counter),
+            Payload {
+                msg: sealed,
+                aad: MAGIC,
+            },
+        ) else {
+            self.dead = true;
+            return Err(CryptoError::Decrypt);
+        };
+        self.counter += 1;
+        if plaintext.is_empty() {
+            self.dead = true;
+            return Err(CryptoError::BadKind);
+        }
+        let kind = plaintext.remove(0);
+        if !matches!(kind, KIND_FINAL | KIND_MORE | KIND_CLOSE) {
+            self.dead = true;
+            return Err(CryptoError::BadKind);
+        }
+        Ok((kind, plaintext))
+    }
+}
+
+/// Both directions of an end-to-end session.
+pub struct Session {
+    sealer: Sealer,
+    opener: Opener,
+    session_id: [u8; 16],
+}
+
+impl Session {
+    pub(crate) fn new(send_key: &[u8; 32], recv_key: &[u8; 32], session_id: [u8; 16]) -> Self {
+        Self {
+            sealer: Sealer::new(send_key),
+            opener: Opener::new(recv_key),
+            session_id,
+        }
+    }
+
+    /// 16 bytes both ends share and nobody else knows: the same on the
+    /// device and the hub, different for every stream.
+    pub fn session_id(&self) -> [u8; 16] {
+        self.session_id
+    }
+
+    /// Seals one frame to the other end.
+    pub fn seal(&mut self, kind: u8, data: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        self.sealer.seal(kind, data)
+    }
+
+    /// Opens one frame from the other end.
+    pub fn open(&mut self, sealed: &[u8]) -> Result<(u8, Vec<u8>), CryptoError> {
+        self.opener.open(sealed)
+    }
+
+    /// The two directions, to send and receive from different tasks.
+    pub fn split(self) -> (Sealer, Opener) {
+        (self.sealer, self.opener)
+    }
+}
+
+/// Splits messages into sealed frames.
+pub struct MessageSealer {
+    sealer: Sealer,
+    closed: bool,
+}
+
+impl MessageSealer {
+    /// Wraps a sealer.
+    pub fn new(sealer: Sealer) -> Self {
+        Self { sealer, closed: false }
+    }
+
+    /// The sealed frames for one message, in order. An empty message is
+    /// one empty frame.
+    pub fn seal_message(&mut self, message: &[u8]) -> Result<Vec<Vec<u8>>, CryptoError> {
+        if self.closed {
+            return Err(CryptoError::Closed);
+        }
+        if message.is_empty() {
+            return Ok(vec![self.sealer.seal(KIND_FINAL, &[])?]);
+        }
+        let mut frames = Vec::with_capacity(message.len().div_ceil(MAX_FRAGMENT));
+        let mut chunks = message.chunks(MAX_FRAGMENT).peekable();
+        while let Some(chunk) = chunks.next() {
+            let kind = if chunks.peek().is_some() { KIND_MORE } else { KIND_FINAL };
+            frames.push(self.sealer.seal(kind, chunk)?);
+        }
+        Ok(frames)
+    }
+
+    /// The sealed frame that ends the stream, with a reason (cut to 123
+    /// bytes). Nothing more can be sealed after it.
+    pub fn seal_close(&mut self, reason: &str) -> Result<Vec<u8>, CryptoError> {
+        if self.closed {
+            return Err(CryptoError::Closed);
+        }
+        self.closed = true;
+        let reason = pill_link_protocol::close::sanitize_reason(reason);
+        self.sealer.seal(KIND_CLOSE, reason.as_bytes())
+    }
+}
+
+/// What a frame completed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// A whole message.
+    Message(Vec<u8>),
+    /// The other end closed the stream, with this reason.
+    Close(String),
+}
+
+/// Opens frames and puts messages back together.
+pub struct MessageOpener {
+    opener: Opener,
+    partial: Vec<u8>,
+    max_message: usize,
+    closed: bool,
+}
+
+impl MessageOpener {
+    /// Wraps an opener; messages longer than `max_message` are refused.
+    pub fn new(opener: Opener, max_message: usize) -> Self {
+        Self {
+            opener,
+            partial: Vec::new(),
+            max_message,
+            closed: false,
+        }
+    }
+
+    /// Opens one frame. Answers an event when the frame completes a
+    /// message or closes the stream, and nothing for a fragment.
+    pub fn push(&mut self, sealed: &[u8]) -> Result<Option<Event>, CryptoError> {
+        if self.closed {
+            return Err(CryptoError::Closed);
+        }
+        let (kind, data) = self.opener.open(sealed)?;
+        match kind {
+            KIND_CLOSE => {
+                self.closed = true;
+                if !self.partial.is_empty() {
+                    // A close in the middle of a message: the sender was cut
+                    // off; the half message is dropped.
+                    self.partial.clear();
+                }
+                Ok(Some(Event::Close(String::from_utf8_lossy(&data).into_owned())))
+            }
+            _ => {
+                if self.partial.len() + data.len() > self.max_message {
+                    self.closed = true;
+                    return Err(CryptoError::TooLarge);
+                }
+                if kind == KIND_MORE {
+                    self.partial.extend_from_slice(&data);
+                    return Ok(None);
+                }
+                let message = if self.partial.is_empty() {
+                    data
+                } else {
+                    [std::mem::take(&mut self.partial), data].concat()
+                };
+                Ok(Some(Event::Message(message)))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pair() -> (Session, Session) {
+        let a = [1u8; 32];
+        let b = [2u8; 32];
+        (Session::new(&a, &b, [0; 16]), Session::new(&b, &a, [0; 16]))
+    }
+
+    #[test]
+    fn round_trip_both_ways() {
+        let (mut x, mut y) = pair();
+        for i in 0..100u32 {
+            let data = i.to_be_bytes();
+            let sealed = x.seal(KIND_FINAL, &data).unwrap();
+            assert_eq!(sealed.len(), 1 + 4 + TAG_LEN);
+            assert_eq!(y.open(&sealed).unwrap(), (KIND_FINAL, data.to_vec()));
+            let sealed = y.seal(KIND_MORE, &data).unwrap();
+            assert_eq!(x.open(&sealed).unwrap(), (KIND_MORE, data.to_vec()));
+        }
+    }
+
+    #[test]
+    fn same_plaintext_never_seals_the_same() {
+        let (mut x, _) = pair();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..1000 {
+            assert!(seen.insert(x.seal(KIND_FINAL, b"same").unwrap()));
+        }
+    }
+
+    #[test]
+    fn nonces_are_unique_per_counter() {
+        let nonces: std::collections::HashSet<_> = (0..10_000u64).map(|i| nonce(i).to_vec()).collect();
+        assert_eq!(nonces.len(), 10_000);
+        assert_eq!(nonce(1).as_slice(), &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn any_flipped_bit_is_caught() {
+        let (mut x, _) = pair();
+        let sealed = x.seal(KIND_FINAL, b"payload").unwrap();
+        for byte in 0..sealed.len() {
+            for bit in 0..8 {
+                let (_, mut y) = pair();
+                let mut tampered = sealed.clone();
+                tampered[byte] ^= 1 << bit;
+                assert_eq!(y.open(&tampered), Err(CryptoError::Decrypt), "byte {byte} bit {bit}");
+            }
+        }
+    }
+
+    #[test]
+    fn truncated_frames_are_caught() {
+        let (mut x, _) = pair();
+        let sealed = x.seal(KIND_FINAL, b"payload").unwrap();
+        for len in 0..sealed.len() {
+            let (_, mut y) = pair();
+            assert!(y.open(&sealed[..len]).is_err(), "len {len}");
+        }
+    }
+
+    #[test]
+    fn replayed_reordered_and_dropped_frames_are_caught() {
+        let (mut x, mut y) = pair();
+        let first = x.seal(KIND_FINAL, b"1").unwrap();
+        let second = x.seal(KIND_FINAL, b"2").unwrap();
+        let third = x.seal(KIND_FINAL, b"3").unwrap();
+        assert!(y.open(&first).is_ok());
+        // Replay.
+        assert_eq!(y.open(&first), Err(CryptoError::Decrypt));
+        // Once failed, the direction stays dead, even for the right frame.
+        assert_eq!(y.open(&second), Err(CryptoError::Closed));
+
+        let (_, mut y) = pair();
+        // Reordered.
+        assert_eq!(y.open(&second), Err(CryptoError::Decrypt));
+
+        let (_, mut y) = pair();
+        assert!(y.open(&first).is_ok());
+        // Dropped the second.
+        assert_eq!(y.open(&third), Err(CryptoError::Decrypt));
+    }
+
+    #[test]
+    fn a_frame_cannot_be_reflected_back() {
+        // The two directions use different keys: a frame sent back to its
+        // sender does not open.
+        let (mut x, _) = pair();
+        let sealed = x.seal(KIND_FINAL, b"echo").unwrap();
+        assert_eq!(x.open(&sealed), Err(CryptoError::Decrypt));
+    }
+
+    #[test]
+    fn counter_exhaustion_is_refused() {
+        let (mut x, _) = pair();
+        x.sealer.set_counter(u64::MAX - 1);
+        assert!(x.seal(KIND_FINAL, b"last").is_ok());
+        assert_eq!(x.seal(KIND_FINAL, b"one more"), Err(CryptoError::NonceExhausted));
+    }
+
+    #[test]
+    fn fragments_are_bounded() {
+        let (mut x, _) = pair();
+        assert!(x.seal(KIND_FINAL, &vec![0; MAX_FRAGMENT]).is_ok());
+        assert_eq!(
+            x.seal(KIND_FINAL, &vec![0; MAX_FRAGMENT + 1]),
+            Err(CryptoError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn unknown_kinds_are_refused() {
+        let (mut x, mut y) = pair();
+        let sealed = x.seal(9, b"?").unwrap();
+        assert_eq!(y.open(&sealed), Err(CryptoError::BadKind));
+    }
+
+    fn messages() -> (MessageSealer, MessageOpener) {
+        let (x, y) = pair();
+        (
+            MessageSealer::new(x.split().0),
+            MessageOpener::new(y.split().1, 100_000),
+        )
+    }
+
+    #[test]
+    fn messages_are_fragmented_and_reassembled() {
+        let (mut sealer, mut opener) = messages();
+        for size in [
+            0,
+            1,
+            MAX_FRAGMENT - 1,
+            MAX_FRAGMENT,
+            MAX_FRAGMENT + 1,
+            3 * MAX_FRAGMENT + 5,
+        ] {
+            let message: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            let frames = sealer.seal_message(&message).unwrap();
+            assert_eq!(frames.len(), size.div_ceil(MAX_FRAGMENT).max(1));
+            let mut events = Vec::new();
+            for frame in &frames {
+                events.extend(opener.push(frame).unwrap());
+            }
+            assert_eq!(events, vec![Event::Message(message)]);
+        }
+    }
+
+    #[test]
+    fn close_ends_the_stream() {
+        let (mut sealer, mut opener) = messages();
+        let close = sealer.seal_close("bye").unwrap();
+        assert_eq!(sealer.seal_message(b"late"), Err(CryptoError::Closed));
+        assert_eq!(opener.push(&close).unwrap(), Some(Event::Close("bye".into())));
+        assert_eq!(opener.push(&close), Err(CryptoError::Closed));
+    }
+
+    #[test]
+    fn oversized_messages_are_refused() {
+        let (mut sealer, mut opener) = messages();
+        let frames = sealer.seal_message(&vec![1; 100_001]).unwrap();
+        let mut result = Ok(None);
+        for frame in &frames {
+            result = opener.push(frame);
+            if result.is_err() {
+                break;
+            }
+        }
+        assert_eq!(result, Err(CryptoError::TooLarge));
+    }
+}

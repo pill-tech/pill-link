@@ -1,0 +1,21 @@
+{
+  "name": "@pill-tech/pill-link",
+  "version": "0.1.0",
+  "description": "Browser client for pill.link: end-to-end encrypted tunnels to a self-hosted Pill hub.",
+  "license": "MIT",
+  "type": "module",
+  "private": true,
+  "exports": {
+    ".": "./src/tunnel.ts"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "test": "node --experimental-strip-types --no-warnings --test test/chacha20poly1305.test.ts test/tunnel.test.ts",
+    "typecheck": "tsc -p ."
+  },
+  "devDependencies": {
+    "typescript": "7.0.2"
+  }
+}

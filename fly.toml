@@ -1,0 +1,40 @@
+# The hosted relay at pill.link runs on Fly.io: `fly deploy`.
+# Set the metrics token as a secret: `fly secrets set PILL_LINK_METRICS_TOKEN=…`.
+app = "pill-link"
+primary_region = "fra"
+kill_signal = "SIGTERM"
+kill_timeout = "15s"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  PILL_LINK_LISTEN = "0.0.0.0:8080"
+  PILL_LINK_PUBLIC_URL = "https://pill.link"
+  PILL_LINK_CLIENT_IP_HEADER = "fly-client-ip"
+  PILL_LINK_LOG_FORMAT = "json"
+  RUST_LOG = "info"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # Hubs hold long-lived WebSockets: never stop machines under them.
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [http_service.concurrency]
+    type = "connections"
+    soft_limit = 20000
+    hard_limit = 25000
+
+  [[http_service.checks]]
+    grace_period = "5s"
+    interval = "15s"
+    method = "GET"
+    path = "/healthz"
+    timeout = "3s"
+
+[[vm]]
+  size = "shared-cpu-2x"
+  memory = "1gb"

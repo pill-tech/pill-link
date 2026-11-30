@@ -1,0 +1,216 @@
+//! Plain HTTP: health, hub status, pairing links, metrics.
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::{ConnectInfo, Path, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use pill_link_protocol::HubId;
+use serde_json::json;
+use subtle::ConstantTimeEq;
+
+use crate::config::Config;
+use crate::metrics::Metrics;
+use crate::relay::Relay;
+
+/// The caller's address: the proxy's header when one is configured and
+/// holds an address, else the peer.
+pub(crate) fn client_ip(config: &Config, headers: &HeaderMap, peer: SocketAddr) -> IpAddr {
+    config
+        .client_ip_header
+        .as_ref()
+        .and_then(|name| headers.get(name))
+        .and_then(|value| value.to_str().ok())
+        // X-Forwarded-For style lists: the last hop is the one the trusted
+        // proxy added.
+        .and_then(|value| value.rsplit(',').next())
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or_else(|| peer.ip())
+}
+
+fn no_store(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+pub(crate) async fn root() -> impl IntoResponse {
+    "pill-link relay: end-to-end encrypted tunnels for self-hosted Pill hubs. https://github.com/pill-tech/pill-link\n"
+}
+
+pub(crate) async fn healthz(State(relay): State<Arc<Relay>>) -> Response {
+    no_store(
+        Json(json!({
+            "ok": !relay.shutting_down(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "protocol": pill_link_protocol::PROTOCOL_VERSION,
+            "hubs": relay.hubs_online(),
+            "tunnels": relay.tunnels_open(),
+        }))
+        .into_response(),
+    )
+}
+
+pub(crate) async fn status(
+    State(relay): State<Arc<Relay>>,
+    Path(raw): Path<String>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let mut response = status_inner(&relay, &raw, client_ip(&relay.config, &headers, peer));
+    // Readable from the Pill web app on any origin; carries no credentials.
+    response
+        .headers_mut()
+        .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    no_store(response)
+}
+
+fn status_inner(relay: &Relay, raw: &str, ip: IpAddr) -> Response {
+    if !relay.rate_status.check(&ip) {
+        Metrics::inc(&relay.metrics.rate_limited_total);
+        return (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": "rate limited" }))).into_response();
+    }
+    let Ok(hub_id) = HubId::parse(raw) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "bad hub id" }))).into_response();
+    };
+    Json(json!({ "online": relay.hub(&hub_id).is_some() })).into_response()
+}
+
+/// The relay's own origin, for links it hands out.
+fn origin(config: &Config, headers: &HeaderMap) -> String {
+    if let Some(url) = &config.public_url {
+        return url.clone();
+    }
+    let host = headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("localhost");
+    let host: String = host
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
+        .collect();
+    let local = host.starts_with("localhost") || host.starts_with("127.") || host.starts_with("[::1]");
+    format!("{}://{host}", if local { "http" } else { "https" })
+}
+
+fn percent_encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// `/pair/{hub_id}`: where a pairing link through the relay lands. The
+/// fragment (`#k=<hub_key>&t=<token>`) never reaches the relay. A browser
+/// keeps it across the redirect to the Pill app, which reads it there.
+pub(crate) async fn pair(State(relay): State<Arc<Relay>>, Path(raw): Path<String>, headers: HeaderMap) -> Response {
+    let Ok(hub_id) = HubId::parse(&raw) else {
+        return (StatusCode::BAD_REQUEST, "bad hub id").into_response();
+    };
+    let relay_origin = origin(&relay.config, &headers);
+    let mut response = match &relay.config.app_url {
+        Some(app) => {
+            let separator = if app.contains('?') { '&' } else { '?' };
+            let to = format!("{app}{separator}relay={}&hub={hub_id}", percent_encode(&relay_origin));
+            Redirect::to(&to).into_response()
+        }
+        None => Html(format!(
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+<title>Pair with Pill</title><style>body{{font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:15vh auto;padding:0 1.5rem;color:#1a1a1a}}\
+@media(prefers-color-scheme:dark){{body{{background:#111;color:#eee}}}}code{{word-break:break-all}}</style></head>\
+<body><h1>Open this link in Pill</h1><p>This is a pairing link for a Pill hub reached through <code>{origin}</code>. \
+Open it in the Pill app on the screen you want to pair.</p><p><small>Hub <code>{hub_id}</code></small></p></body></html>",
+            origin = relay_origin,
+        ))
+        .into_response(),
+    };
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
+    );
+    no_store(response)
+}
+
+pub(crate) async fn metrics(State(relay): State<Arc<Relay>>, headers: HeaderMap) -> Response {
+    let Some(token) = &relay.config.metrics_token else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let presented = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("");
+    if !bool::from(presented.as_bytes().ct_eq(token.as_bytes())) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let body = relay.metrics.render(relay.hubs_online(), relay.tunnels_open());
+    no_store(([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response())
+}
+
+/// Headers on every answer.
+pub(crate) async fn security_headers(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_ip_uses_the_configured_header_only() {
+        let peer: SocketAddr = "10.1.1.1:5000".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("fly-client-ip", HeaderValue::from_static("203.0.113.9"));
+        headers.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.1, 203.0.113.7"));
+
+        let mut config = Config::default();
+        assert_eq!(client_ip(&config, &headers, peer), peer.ip());
+
+        config.client_ip_header = Some("fly-client-ip".parse().unwrap());
+        assert_eq!(
+            client_ip(&config, &headers, peer),
+            "203.0.113.9".parse::<IpAddr>().unwrap()
+        );
+
+        config.client_ip_header = Some("x-forwarded-for".parse().unwrap());
+        assert_eq!(
+            client_ip(&config, &headers, peer),
+            "203.0.113.7".parse::<IpAddr>().unwrap()
+        );
+
+        headers.insert("x-forwarded-for", HeaderValue::from_static("garbage"));
+        assert_eq!(client_ip(&config, &headers, peer), peer.ip());
+    }
+
+    #[test]
+    fn origin_prefers_the_configured_url() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("relay.example.com"));
+        let mut config = Config::default();
+        assert_eq!(origin(&config, &headers), "https://relay.example.com");
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+        assert_eq!(origin(&config, &headers), "http://127.0.0.1:8080");
+        headers.insert(header::HOST, HeaderValue::from_static("evil.com\"><script>"));
+        assert_eq!(origin(&config, &headers), "https://evil.comscript");
+        config.public_url = Some("https://pill.link".into());
+        assert_eq!(origin(&config, &headers), "https://pill.link");
+    }
+
+    #[test]
+    fn percent_encoding() {
+        assert_eq!(percent_encode("https://pill.link:443"), "https%3A%2F%2Fpill.link%3A443");
+    }
+}

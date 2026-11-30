@@ -1,0 +1,322 @@
+# pill.link protocol, version 1
+
+pill.link is a relay between a self-hosted Pill hub and the screens (devices)
+and nodes paired to it. Nobody has to open a port or join a tailnet: the hub
+dials out to the relay, devices dial in to it, and the relay joins them.
+
+The relay is **zero-knowledge**. Everything a device and a hub say to each
+other is encrypted end to end with keys the relay never sees, and the device
+checks the hub's identity itself. A relay that is compromised, or run by
+someone hostile, can refuse service, but it cannot read, change, reorder,
+replay or forge a byte, and it cannot pose as the hub.
+
+This document is the full specification. `web/test/vectors.json` pins every
+byte of it: the Rust crates and the TypeScript client are both tested
+against it.
+
+- [Identity](#identity)
+- [Hub connection](#hub-connection-v1hubconnect)
+- [Device tunnel](#device-tunnel-v1tunnelhub_id)
+- [End-to-end encryption](#end-to-end-encryption)
+- [Pairing links](#pairing-links)
+- [HTTP endpoints](#http-endpoints)
+- [Close codes](#close-codes)
+- [Limits](#limits)
+- [Threat model](#threat-model)
+- [Moving Pill to relay hub keys](#moving-pill-to-relay-hub-keys)
+
+All byte strings in JSON are **unpadded base64url**. Integers on the wire
+are big-endian unless stated otherwise.
+
+## Identity
+
+A hub is its **Ed25519 key pair**. The private half never leaves the hub.
+
+| Name | What it is | Form |
+| --- | --- | --- |
+| `hub_key` | The hub's Ed25519 public key | 32 bytes, as 43 characters of unpadded base64url |
+| `hub_id` | What the relay routes by | `base32(SHA-256("pill-link/v1/hub-id" ‖ hub_key)[0..20])`: lower case, unpadded, 32 characters of `a-z2-7` |
+
+`hub_key` must decode canonically to a valid Ed25519 point that is not of
+small order. `hub_id` is public: knowing it lets someone ask the relay to
+open a stream to the hub, never to read one.
+
+## Hub connection (`/v1/hub/connect`)
+
+The hub opens one WebSocket to `wss://<relay>/v1/hub/connect` and keeps it
+open. All streams to the hub share it.
+
+### Authentication
+
+Text messages, JSON, tagged by `t`:
+
+```text
+relay → hub   {"t":"challenge","v":1,"challenge":"<32 random bytes>","ts":<relay ms>}
+hub → relay   {"t":"auth","v":1,"hub_key":"…","challenge":"<echoed>","nonce":"<16 random bytes>","ts":<hub ms>,"sig":"<64 bytes>"}
+relay → hub   {"t":"welcome","v":1,"hub_id":"…","replaced":false,
+               "limits":{"max_frame":65536,"window":262144,"max_streams":256,"ping_interval_ms":20000,"idle_timeout_ms":300000}}
+```
+
+`sig` is Ed25519 (strict verification) over:
+
+```text
+"pill-link/v1/hub-auth\0" ‖ challenge (32) ‖ nonce (16) ‖ ts (u64) ‖ hub_key (32)
+```
+
+The relay accepts the answer when all of these hold, and otherwise sends
+`{"t":"bye","code":4001,"reason":…}` and closes:
+
+- `v` is 1.
+- It is the first answer to this challenge. A challenge is spent by its
+  first answer, right or wrong.
+- It arrived within 30 s of the challenge (and within the relay's auth
+  timeout, 10 s by default).
+- `challenge` is the challenge the relay sent on this connection.
+- `ts` is within 120 s of the relay's clock.
+- `sig` verifies under `hub_key`.
+
+Because the challenge is fresh for every connection and covered by the
+signature, an answer recorded on one connection is useless on any other.
+
+### Takeover
+
+There is at most one connection per `hub_id`. When a second one
+authenticates, it **replaces** the first. The old connection gets
+`{"t":"bye","code":4013}`, its streams are closed with 4012, and `welcome`
+tells the new one `"replaced":true`. Only the holder of the private key can
+take over. A hub that sees 4013 should stop reconnecting, because another
+process holds its key. The Rust client's `serve()` returns
+`ServeEnd::Replaced`. A relay limits takeovers per `hub_id` (12 a minute by
+default), so two processes with one key cannot thrash.
+
+### Frames
+
+After `welcome`, every message is a binary frame:
+
+```text
+kind (u8) ‖ stream (u32) ‖ body
+```
+
+| kind | name | stream | body | sent by |
+| --- | --- | --- | --- | --- |
+| 1 | `Open` | ≠ 0 | `window` (u32): bytes the hub may send on the stream before more are granted | relay |
+| 2 | `Data` | ≠ 0 | opaque payload: the end-to-end ciphertext, unread by the relay | both |
+| 3 | `Close` | ≠ 0 | `code` (u16) ‖ UTF-8 reason (at most 123 bytes) | both |
+| 4 | `Window` | ≠ 0 | `credit` (u32, > 0): more bytes the receiver may now send | both |
+| 5 | `Ping` | 0 | `nonce` (u64) | both |
+| 6 | `Pong` | 0 | `nonce` (u64), echoed | both |
+
+The relay picks stream ids. A frame with the wrong length, an unknown kind,
+stream 0 on a stream frame, or any other stream on a ping is a protocol
+error (4000), and the relay drops the hub.
+
+**Flow control.** Credit counts `Data` payload bytes, per stream and per
+direction, and starts at `limits.window`:
+
+- *Device → hub*: the relay forwards a device's frame only once it holds
+  that much credit, and the hub grants more (`Window`) as it consumes
+  frames. While the hub grants nothing, the relay stops reading the
+  device's socket, which pushes back to the device over TCP. If the hub
+  grants nothing for a whole idle timeout, the stream is closed (4008).
+- *Hub → device*: the hub sends only within its credit (`Open.window`, then
+  `Window`s). The relay grants it more as each frame is written to the
+  device. A hub that sends beyond its credit, or grants beyond the window,
+  loses that stream (4000).
+
+The relay therefore buffers at most one window per stream and direction.
+
+**Heartbeat.** The relay pings every `ping_interval_ms` and drops a hub
+it has heard nothing from for three intervals (4014). Hubs should ping too
+and reconnect when the relay goes quiet. Any frame counts as hearing from
+the other side.
+
+## Device tunnel (`/v1/tunnel/{hub_id}`)
+
+A device (a screen or a node) opens `wss://<relay>/v1/tunnel/<hub_id>`. When
+the hub is connected and under its limits, the relay opens a stream to it
+(`Open`) and from then on:
+
+- each **binary** message from the device becomes one `Data` frame to the
+  hub, and each `Data` frame from the hub becomes one binary message to the
+  device;
+- the device closing its socket becomes `Close` to the hub, and the hub's
+  `Close` becomes the device's WebSocket close code and reason;
+- a text message from the device closes the tunnel with 1003.
+
+When the hub is not connected, the WebSocket is accepted and closed at once
+with 4004, so browsers can read the reason. Requests refused before the
+upgrade (rate limits, a full relay) answer HTTP 429 or 503. The relay pings
+devices every `ping_interval_ms` to keep NATs and proxies from dropping idle
+sockets.
+
+## End-to-end encryption
+
+Every stream runs its own handshake inside its first two data messages. The
+device is the initiator and knows `hub_key` from its pairing link.
+
+```text
+device → hub   HELLO = "PLK1" ‖ 0x01 ‖ e_c                (37 bytes)
+hub → device   REPLY = "PLK1" ‖ 0x02 ‖ e_h ‖ sig           (101 bytes)
+```
+
+- `e_c` and `e_h` are fresh X25519 public keys, one pair per stream.
+- `th = SHA-256("pill-link/v1/e2e-transcript" ‖ hub_key ‖ e_c ‖ e_h)`
+- `sig = Ed25519(hub's private key, "pill-link/v1/e2e-signature" ‖ th)`. The
+  device verifies it strictly against the `hub_key` *it was given*, not one
+  the relay supplies.
+- `dh = X25519(e_c, e_h)`. An all-zero result (a small-order point) is
+  refused.
+- With HKDF-SHA256, `salt = th` and `ikm = dh`:
+  - `c2h = HKDF(info = "pill-link/v1 c2h", 32 bytes)` seals device → hub.
+  - `h2c = HKDF(info = "pill-link/v1 h2c", 32 bytes)` seals hub → device.
+  - `session_id = HKDF(info = "pill-link/v1 sid", 16 bytes)` is known to
+    both ends and not to the relay. A hub can use it to bind credentials
+    shown inside the stream to this stream.
+
+### Frames
+
+Every later message in either direction is one sealed frame:
+
+```text
+sealed = ChaCha20-Poly1305(key, nonce, aad = "PLK1", kind ‖ data)
+nonce  = 0x00000000 ‖ counter (u64)
+```
+
+The counter starts at 0 in each direction and goes up by one per frame. It
+is **not sent**: the transport is reliable and ordered, so a frame that is
+dropped, repeated, reordered or altered fails to open. The first failure
+kills that direction for good.
+
+| kind | meaning |
+| --- | --- |
+| 0 `FINAL` | the last (or only) fragment of a message |
+| 1 `MORE` | a fragment; more of the same message follow |
+| 2 `CLOSE` | the sender is done; `data` is a UTF-8 reason (at most 123 bytes) |
+
+`data` is at most 16 KiB (`MAX_FRAGMENT`), so a sealed frame is at most
+16,401 bytes, well under any relay's `max_frame`. Longer messages are split
+into `MORE` fragments and a `FINAL`; receivers cap reassembly (16 MiB by
+default). A stream whose transport ends without a `CLOSE` was **cut**, and
+the receiver reports it as an error, never as a clean end. A sender stops at
+2^64 − 1 frames.
+
+### What the relay sees
+
+The two ephemeral public keys, the signature, the `hub_id`, and the sizes
+and timing of frames. Nothing else.
+
+## Pairing links
+
+```text
+https://<relay>/pair/<hub_id>#k=<hub_key>&t=<token>
+```
+
+- The fragment (`k`, `t`) never reaches the relay: browsers do not send it,
+  and they keep it across redirects.
+- A client checks `hub_id(k) == <hub_id>` before using the link, and refuses
+  a link whose key belongs to another hub before its token is spent.
+- `t` is Pill's own one-time pairing token. It travels only inside the
+  encrypted stream (Pill's `{"t":"pair","token":…}` message), so the relay
+  never sees it.
+- `GET /pair/{hub_id}` on the relay redirects (303) to
+  `PILL_LINK_APP_URL?relay=<relay origin>&hub=<hub_id>`, and the browser
+  carries the fragment along. Without an app URL it shows a short page.
+
+## HTTP endpoints
+
+| Endpoint | Answer |
+| --- | --- |
+| `GET /healthz` | `{"hubs":N,"ok":true,"protocol":1,"tunnels":M,"version":"0.1.0"}`: counts only, never an id |
+| `GET /v1/hub/{hub_id}/status` | `{"online":true\|false}`, rate-limited per address, `Access-Control-Allow-Origin: *`, `no-store` |
+| `GET /pair/{hub_id}` | redirect or page, as above |
+| `GET /metrics` | Prometheus text, only with `Authorization: Bearer $PILL_LINK_METRICS_TOKEN`; 404 when no token is configured |
+
+Every answer carries `X-Content-Type-Options: nosniff`,
+`Referrer-Policy: no-referrer` and `X-Frame-Options: DENY`.
+
+## Close codes
+
+| Code | Meaning |
+| --- | --- |
+| 1000 | closed on purpose |
+| 1001 | the relay is shutting down |
+| 1003 | text frame where only binary is taken |
+| 1009 | frame larger than `max_frame` |
+| 4000 | protocol error (bad frame, window exceeded, handshake failed) |
+| 4001 | the hub could not prove its key |
+| 4004 | no hub with that id is connected |
+| 4008 | the stream was idle too long (or the hub stopped reading) |
+| 4012 | the hub's connection ended, taking its streams with it |
+| 4013 | a newer connection of the same hub took over |
+| 4014 | the hub missed its heartbeats |
+| 4029 | a limit was reached (streams, connections, attempts) |
+
+## Limits
+
+All configurable (see the README). The defaults:
+
+| Limit | Default |
+| --- | --- |
+| `max_frame` | 64 KiB (at least 17 KiB) |
+| `window` | 256 KiB per stream and direction |
+| streams per hub | 256 |
+| hubs | 10,000 |
+| tunnels | 100,000 in all, 128 per address |
+| stream idle timeout | 300 s |
+| ping interval | 20 s (hubs dropped after 60 s of silence) |
+| tunnel opens | 120 a minute per address, bursts of 60 |
+| hub connections | 30 a minute per address, bursts of 10 |
+| hub takeovers | 12 a minute per hub, bursts of 6 |
+| status lookups | 60 a minute per address, bursts of 20 |
+| new streams | 600 a minute per hub, bursts of 120 |
+
+## Threat model
+
+**Protected against a malicious or compromised relay (or anyone on the
+network):**
+
+- *Confidentiality*: every message between device and hub is ChaCha20-Poly1305
+  encrypted under keys from an X25519 exchange the relay is not party to.
+- *Integrity and order*: frames are authenticated with implicit counters,
+  so tampering, truncation without `CLOSE`, replay, reordering and
+  reflection all fail.
+- *Hub authenticity*: the device verifies the hub's Ed25519 signature over
+  the transcript against the key from its pairing link. A relay that swaps
+  either ephemeral key, or routes the device to a different hub, fails the
+  handshake.
+- *Forward secrecy*: ephemeral keys per stream. Stealing the hub's long-term
+  key later does not open recorded streams. It does let the thief pose as
+  the hub from then on, so keep it like any server key.
+- *Hub registration*: only the holder of a hub's private key can register
+  as that `hub_id`; challenges are single-use and time-bounded.
+
+**Not protected (by design or out of scope):**
+
+- *Availability*: the relay can refuse, delay or drop traffic. Pill keeps
+  Tailscale and direct addresses as other ways in.
+- *Metadata*: the relay sees which `hub_id`s are online, when devices
+  connect to them, from which addresses, and how much they send. It logs
+  only short id prefixes, and it stores nothing on disk.
+- *Device authentication*: the handshake authenticates the hub only. The hub
+  authenticates devices inside the stream with Pill's own pairing and device
+  tokens (bound to `session_id` if it wishes), exactly as it does on any
+  other connection.
+- *A leaked pairing link*: anyone holding an unspent link can try to pair.
+  Pill's member approval step still applies.
+
+## Moving Pill to relay hub keys
+
+Pill's current pairing links carry `k=hpk_<20 hex>`: a short digest of the
+hub's local secret, used only to tell hubs apart. That cannot be verified
+cryptographically, so relay links carry the hub's Ed25519 public key instead:
+
+1. The hub makes an Ed25519 key once (`HubIdentity::generate()`), keeps
+   its 32-byte seed in its data folder (mode 600) and never moves it with a
+   snapshot unless the hub itself moves.
+2. `device.pair_link` with `via: "relay"` answers
+   `https://pill.link/pair/<hub_id>#k=<hub_key>&t=<token>`, with `hub_key`
+   the Ed25519 key above.
+3. Clients treat a 43-character `k` as a relay hub key (verified end to
+   end) and `hpk_…` as the old form (direct connections only).
+4. Inside the tunnel the feed is unchanged: `pair`, `hello`, `get`, and the
+   rest, one JSON message per tunnel message.

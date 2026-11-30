@@ -1,0 +1,299 @@
+//! Binary frames on a hub's rendezvous connection.
+//!
+//! Each WebSocket binary message is one frame:
+//!
+//! ```text
+//! kind (u8) || stream (u32, big-endian) || body
+//! ```
+//!
+//! | kind | name   | stream | body | sent by |
+//! | ---- | ------ | ------ | ---- | ------- |
+//! | 1    | Open   | ≠ 0    | window (u32): credit the hub starts with toward the device | relay |
+//! | 2    | Data   | ≠ 0    | opaque payload (end-to-end ciphertext) | both |
+//! | 3    | Close  | ≠ 0    | code (u16) and a UTF-8 reason of at most 123 bytes | both |
+//! | 4    | Window | ≠ 0    | credit (u32, > 0): more bytes the sender may send | both |
+//! | 5    | Ping   | 0      | nonce (u64) | both |
+//! | 6    | Pong   | 0      | nonce (u64), echoed | both |
+//!
+//! A stream's ids are picked by the relay. Credit counts `Data` payload
+//! bytes: a side may have at most the credit it was granted in flight, and
+//! grants more (`Window`) as it consumes what it received.
+
+use bytes::{BufMut, Bytes, BytesMut};
+
+use crate::close::MAX_REASON;
+
+/// Bytes before a frame's body.
+pub const HEADER_LEN: usize = 5;
+
+const OPEN: u8 = 1;
+const DATA: u8 = 2;
+const CLOSE: u8 = 3;
+const WINDOW: u8 = 4;
+const PING: u8 = 5;
+const PONG: u8 = 6;
+
+/// A frame on a hub's connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Frame {
+    /// A device opened a stream to the hub.
+    Open {
+        /// The stream's id.
+        stream: u32,
+        /// Bytes the hub may send on it before the relay grants more.
+        window: u32,
+    },
+    /// Opaque bytes on a stream.
+    Data {
+        /// The stream's id.
+        stream: u32,
+        /// The bytes, never read by the relay.
+        payload: Bytes,
+    },
+    /// A stream ended.
+    Close {
+        /// The stream's id.
+        stream: u32,
+        /// A code from [`crate::close`].
+        code: u16,
+        /// A short reason, for people.
+        reason: String,
+    },
+    /// More credit on a stream.
+    Window {
+        /// The stream's id.
+        stream: u32,
+        /// Bytes added to the receiver's credit.
+        credit: u32,
+    },
+    /// Are you there?
+    Ping {
+        /// Echoed in the answer.
+        nonce: u64,
+    },
+    /// Yes.
+    Pong {
+        /// The ping's nonce.
+        nonce: u64,
+    },
+}
+
+/// A frame that could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum FrameError {
+    /// Shorter than its header, or its body has the wrong length.
+    #[error("frame has the wrong length")]
+    Length,
+    /// An unknown kind.
+    #[error("unknown frame kind {0}")]
+    Kind(u8),
+    /// Stream 0 on a stream frame, or another stream on a ping.
+    #[error("frame names the wrong stream")]
+    Stream,
+    /// A close reason that is not UTF-8 or too long.
+    #[error("bad close reason")]
+    Reason,
+    /// A window frame granting nothing.
+    #[error("window frame grants no credit")]
+    ZeroCredit,
+}
+
+impl Frame {
+    /// The stream a frame is on (0 for ping and pong).
+    pub fn stream(&self) -> u32 {
+        match self {
+            Frame::Open { stream, .. }
+            | Frame::Data { stream, .. }
+            | Frame::Close { stream, .. }
+            | Frame::Window { stream, .. } => *stream,
+            Frame::Ping { .. } | Frame::Pong { .. } => 0,
+        }
+    }
+
+    /// The frame's bytes.
+    pub fn encode(&self) -> Bytes {
+        let mut out;
+        match self {
+            Frame::Open { stream, window } => {
+                out = header(OPEN, *stream, 4);
+                out.put_u32(*window);
+            }
+            Frame::Data { stream, payload } => {
+                out = header(DATA, *stream, payload.len());
+                out.put_slice(payload);
+            }
+            Frame::Close { stream, code, reason } => {
+                let reason = crate::close::sanitize_reason(reason);
+                out = header(CLOSE, *stream, 2 + reason.len());
+                out.put_u16(*code);
+                out.put_slice(reason.as_bytes());
+            }
+            Frame::Window { stream, credit } => {
+                out = header(WINDOW, *stream, 4);
+                out.put_u32(*credit);
+            }
+            Frame::Ping { nonce } => {
+                out = header(PING, 0, 8);
+                out.put_u64(*nonce);
+            }
+            Frame::Pong { nonce } => {
+                out = header(PONG, 0, 8);
+                out.put_u64(*nonce);
+            }
+        }
+        out.freeze()
+    }
+
+    /// Reads a frame. A data frame's payload shares `bytes`, uncopied.
+    pub fn decode(bytes: &Bytes) -> Result<Frame, FrameError> {
+        if bytes.len() < HEADER_LEN {
+            return Err(FrameError::Length);
+        }
+        let kind = bytes[0];
+        let stream = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+        let body = &bytes[HEADER_LEN..];
+        let on_stream = |frame: Frame| {
+            if stream == 0 {
+                Err(FrameError::Stream)
+            } else {
+                Ok(frame)
+            }
+        };
+        let on_zero = |frame: Frame| {
+            if stream != 0 {
+                Err(FrameError::Stream)
+            } else {
+                Ok(frame)
+            }
+        };
+        match kind {
+            OPEN => on_stream(Frame::Open {
+                stream,
+                window: u32_body(body)?,
+            }),
+            DATA => on_stream(Frame::Data {
+                stream,
+                payload: bytes.slice(HEADER_LEN..),
+            }),
+            CLOSE => {
+                if body.len() < 2 || body.len() - 2 > MAX_REASON {
+                    return Err(FrameError::Length);
+                }
+                let code = u16::from_be_bytes([body[0], body[1]]);
+                let reason = std::str::from_utf8(&body[2..])
+                    .map_err(|_| FrameError::Reason)?
+                    .to_owned();
+                on_stream(Frame::Close { stream, code, reason })
+            }
+            WINDOW => {
+                let credit = u32_body(body)?;
+                if credit == 0 {
+                    return Err(FrameError::ZeroCredit);
+                }
+                on_stream(Frame::Window { stream, credit })
+            }
+            PING => on_zero(Frame::Ping { nonce: u64_body(body)? }),
+            PONG => on_zero(Frame::Pong { nonce: u64_body(body)? }),
+            other => Err(FrameError::Kind(other)),
+        }
+    }
+}
+
+fn header(kind: u8, stream: u32, body: usize) -> BytesMut {
+    let mut out = BytesMut::with_capacity(HEADER_LEN + body);
+    out.put_u8(kind);
+    out.put_u32(stream);
+    out
+}
+
+fn u32_body(body: &[u8]) -> Result<u32, FrameError> {
+    let body: [u8; 4] = body.try_into().map_err(|_| FrameError::Length)?;
+    Ok(u32::from_be_bytes(body))
+}
+
+fn u64_body(body: &[u8]) -> Result<u64, FrameError> {
+    let body: [u8; 8] = body.try_into().map_err(|_| FrameError::Length)?;
+    Ok(u64::from_be_bytes(body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn round_trip(frame: Frame) {
+        let bytes = frame.encode();
+        assert_eq!(Frame::decode(&bytes).unwrap(), frame);
+    }
+
+    #[test]
+    fn every_kind_round_trips() {
+        round_trip(Frame::Open {
+            stream: 1,
+            window: 262_144,
+        });
+        round_trip(Frame::Data {
+            stream: u32::MAX,
+            payload: Bytes::from_static(b"\x00\x01ciphertext"),
+        });
+        round_trip(Frame::Data {
+            stream: 7,
+            payload: Bytes::new(),
+        });
+        round_trip(Frame::Close {
+            stream: 3,
+            code: 4004,
+            reason: "hub offline".into(),
+        });
+        round_trip(Frame::Close {
+            stream: 3,
+            code: 1000,
+            reason: String::new(),
+        });
+        round_trip(Frame::Window { stream: 9, credit: 1 });
+        round_trip(Frame::Ping { nonce: 42 });
+        round_trip(Frame::Pong { nonce: u64::MAX });
+    }
+
+    #[test]
+    fn data_layout_is_kind_stream_payload() {
+        let bytes = Frame::Data {
+            stream: 0x0102_0304,
+            payload: Bytes::from_static(b"xy"),
+        }
+        .encode();
+        assert_eq!(&bytes[..], &[2, 1, 2, 3, 4, b'x', b'y']);
+    }
+
+    #[test]
+    fn bad_frames_are_refused() {
+        let decode = |b: &[u8]| Frame::decode(&Bytes::copy_from_slice(b));
+        assert_eq!(decode(&[]), Err(FrameError::Length));
+        assert_eq!(decode(&[2, 0, 0, 0]), Err(FrameError::Length));
+        assert_eq!(decode(&[9, 0, 0, 0, 1]), Err(FrameError::Kind(9)));
+        assert_eq!(decode(&[2, 0, 0, 0, 0, 1]), Err(FrameError::Stream));
+        assert_eq!(
+            decode(&[5, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1]),
+            Err(FrameError::Stream)
+        );
+        assert_eq!(decode(&[1, 0, 0, 0, 1, 0, 0]), Err(FrameError::Length));
+        assert_eq!(decode(&[4, 0, 0, 0, 1, 0, 0, 0, 0]), Err(FrameError::ZeroCredit));
+        assert_eq!(decode(&[3, 0, 0, 0, 1, 3]), Err(FrameError::Length));
+        assert_eq!(decode(&[3, 0, 0, 0, 1, 3, 232, 0xff]), Err(FrameError::Reason));
+        let mut long = vec![3, 0, 0, 0, 1, 3, 232];
+        long.extend(std::iter::repeat_n(b'a', MAX_REASON + 1));
+        assert_eq!(decode(&long), Err(FrameError::Length));
+    }
+
+    #[test]
+    fn long_reasons_are_cut_when_sent() {
+        let frame = Frame::Close {
+            stream: 1,
+            code: 1000,
+            reason: "x".repeat(500),
+        };
+        let Frame::Close { reason, .. } = Frame::decode(&frame.encode()).unwrap() else {
+            panic!()
+        };
+        assert_eq!(reason.len(), MAX_REASON);
+    }
+}

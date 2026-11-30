@@ -1,0 +1,116 @@
+//! The JSON text messages on a hub's rendezvous connection.
+//!
+//! ```text
+//! relay → hub   {"t":"challenge","v":1,"challenge":"<b64u 32>","ts":<ms>}
+//! hub → relay   {"t":"auth","v":1,"hub_key":"…","challenge":"…","nonce":"…","ts":<ms>,"sig":"…"}
+//! relay → hub   {"t":"welcome","v":1,"hub_id":"…","replaced":false,"limits":{…}}
+//! relay → hub   {"t":"bye","code":4013,"reason":"replaced by a newer connection"}
+//! ```
+//!
+//! After `welcome` everything else on the connection is binary
+//! [`Frame`](crate::Frame)s.
+
+use serde::{Deserialize, Serialize};
+
+use crate::auth::HubAuth;
+use crate::ids::HubId;
+
+/// A text message from the relay to a hub.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum RelayMessage {
+    /// Prove you hold your key.
+    Challenge {
+        /// Protocol version.
+        v: u8,
+        /// 32 random bytes, base64url.
+        challenge: String,
+        /// The relay's clock, milliseconds since the Unix epoch.
+        ts: u64,
+    },
+    /// The hub is registered; frames may flow.
+    Welcome {
+        /// Protocol version.
+        v: u8,
+        /// The id the relay routes this hub by.
+        hub_id: HubId,
+        /// Whether this connection replaced an older one for the same hub.
+        replaced: bool,
+        /// The limits the relay enforces on this connection.
+        limits: Limits,
+    },
+    /// The relay is closing the connection, and why.
+    Bye {
+        /// A close code from [`crate::close`].
+        code: u16,
+        /// A short reason, for people.
+        reason: String,
+    },
+}
+
+/// A text message from a hub to the relay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum HubMessage {
+    /// The answer to a challenge.
+    Auth(HubAuth),
+}
+
+/// The limits a relay enforces on a hub's connection, sent in `welcome`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Limits {
+    /// The largest payload of one data frame, in bytes.
+    pub max_frame: u32,
+    /// Bytes either side may have in flight on one stream before more are
+    /// granted.
+    pub window: u32,
+    /// How many streams may be open to the hub at once.
+    pub max_streams: u32,
+    /// How often the relay pings, in milliseconds. Silence for three of
+    /// these ends the connection.
+    pub ping_interval_ms: u64,
+    /// How long a stream may carry nothing before the relay closes it, in
+    /// milliseconds.
+    pub idle_timeout_ms: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_messages_are_tagged() {
+        let bye = RelayMessage::Bye {
+            code: 4013,
+            reason: "replaced".into(),
+        };
+        let json = serde_json::to_string(&bye).unwrap();
+        assert_eq!(json, r#"{"t":"bye","code":4013,"reason":"replaced"}"#);
+        assert_eq!(serde_json::from_str::<RelayMessage>(&json).unwrap(), bye);
+    }
+
+    #[test]
+    fn welcome_round_trips() {
+        let welcome = RelayMessage::Welcome {
+            v: 1,
+            hub_id: HubId::parse(&"a".repeat(32)).unwrap(),
+            replaced: true,
+            limits: Limits {
+                max_frame: 1,
+                window: 2,
+                max_streams: 3,
+                ping_interval_ms: 4,
+                idle_timeout_ms: 5,
+            },
+        };
+        let json = serde_json::to_string(&welcome).unwrap();
+        assert!(json.starts_with(r#"{"t":"welcome""#));
+        assert_eq!(serde_json::from_str::<RelayMessage>(&json).unwrap(), welcome);
+    }
+
+    #[test]
+    fn a_bad_hub_id_in_welcome_is_refused() {
+        let json = r#"{"t":"welcome","v":1,"hub_id":"NOPE","replaced":false,"limits":{"max_frame":1,"window":1,"max_streams":1,"ping_interval_ms":1,"idle_timeout_ms":1}}"#;
+        assert!(serde_json::from_str::<RelayMessage>(json).is_err());
+    }
+}
