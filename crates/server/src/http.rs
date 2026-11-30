@@ -175,6 +175,16 @@ fn over_https(config: &Config, headers: &HeaderMap) -> bool {
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("https"))
 }
 
+/// The `Strict-Transport-Security` value: a year, and subdomains only when
+/// asked for (it would bind every subdomain of the relay's host to HTTPS).
+fn hsts(config: &Config) -> HeaderValue {
+    if config.hsts_include_subdomains {
+        HeaderValue::from_static("max-age=31536000; includeSubDomains")
+    } else {
+        HeaderValue::from_static("max-age=31536000")
+    }
+}
+
 /// Headers on every answer.
 pub(crate) async fn security_headers(State(relay): State<Arc<Relay>>, request: Request, next: Next) -> Response {
     let https = over_https(&relay.config, request.headers());
@@ -184,10 +194,7 @@ pub(crate) async fn security_headers(State(relay): State<Arc<Relay>>, request: R
     headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     if https {
-        headers.insert(
-            header::STRICT_TRANSPORT_SECURITY,
-            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
-        );
+        headers.insert(header::STRICT_TRANSPORT_SECURITY, hsts(&relay.config));
     }
     response
 }
@@ -242,6 +249,14 @@ mod tests {
         assert!(!over_https(&config, &headers));
         config.public_url = Some("https://pill.link".into());
         assert!(over_https(&config, &headers));
+    }
+
+    #[test]
+    fn hsts_leaves_subdomains_alone_unless_asked() {
+        let mut config = Config::default();
+        assert_eq!(hsts(&config), "max-age=31536000");
+        config.hsts_include_subdomains = true;
+        assert_eq!(hsts(&config), "max-age=31536000; includeSubDomains");
     }
 
     #[test]

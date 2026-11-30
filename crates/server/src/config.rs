@@ -43,8 +43,8 @@ pub struct Config {
     /// The largest opaque payload in one frame, in bytes.
     pub max_frame: u32,
     /// Credit in flight per stream and direction before the receiver grants
-    /// more. A data frame costs its payload and its 5-byte header, so this
-    /// is at least `max_frame + 5`.
+    /// more. A data frame costs its payload and a flat 128 bytes
+    /// ([`data_cost`]), so this is at least `max_frame + 128`.
     pub window: u32,
     /// Streams open to one hub at once.
     pub max_streams_per_hub: u32,
@@ -61,10 +61,21 @@ pub struct Config {
     /// TCP connections open at once, of every kind. The relay stops
     /// accepting while at this limit.
     pub max_connections: usize,
+    /// TCP connections open at once from one peer address (IPv6 by /64,
+    /// with twice that per /56 and four times per /48), checked as soon as
+    /// a connection is accepted, before any request. 0 turns it off. Only
+    /// applies without `client_ip_header`: behind a proxy every connection
+    /// comes from the proxy, and the per-address tunnel and hub caps (which
+    /// read the header) do the job instead.
+    pub max_connections_per_ip: usize,
     /// Bytes the relay may hold queued for hubs and devices at once, over
     /// every connection. Flow control keeps each stream to its window; this
     /// keeps the sum of them within the machine's memory.
     pub buffer_budget: usize,
+    /// Bytes one hub's streams may hold queued at once, in both directions,
+    /// out of `buffer_budget`. A hub over it has its streams closed (4029)
+    /// without touching the budget everyone else shares.
+    pub max_buffer_per_hub: usize,
     /// How long one write to a hub or device may take before the peer is
     /// dropped as not reading.
     pub write_timeout: Duration,
@@ -109,6 +120,9 @@ pub struct Config {
     pub public_url: Option<String>,
     /// How long open connections get to close at shutdown.
     pub shutdown_grace: Duration,
+    /// Adds `includeSubDomains` to `Strict-Transport-Security`. Off by
+    /// default: it binds every subdomain of the relay's host to HTTPS.
+    pub hsts_include_subdomains: bool,
 }
 
 impl Default for Config {
@@ -118,14 +132,17 @@ impl Default for Config {
             max_frame: DEFAULT_MAX_FRAME,
             window: DEFAULT_WINDOW,
             max_streams_per_hub: 256,
-            // Sized for a 1 GB machine: see "Memory" in the README.
-            max_hubs: 2_000,
-            max_tunnels: 8_000,
+            // Sized for a 1 GB machine with no swap: see "Memory" in the
+            // README.
+            max_hubs: 1_000,
+            max_tunnels: 4_000,
             max_tunnels_per_ip: 128,
             max_hubs_per_ip: 8,
             max_pending_auth: 256,
-            max_connections: 10_500,
-            buffer_budget: 256 * 1024 * 1024,
+            max_connections: 5_500,
+            max_connections_per_ip: 256,
+            buffer_budget: 160 * 1024 * 1024,
+            max_buffer_per_hub: 4 * 1024 * 1024,
             write_timeout: Duration::from_secs(20),
             header_read_timeout: Duration::from_secs(10),
             idle_timeout: Duration::from_secs(300),
@@ -142,6 +159,7 @@ impl Default for Config {
             app_url: None,
             public_url: None,
             shutdown_grace: Duration::from_secs(10),
+            hsts_include_subdomains: false,
         }
     }
 }
@@ -159,7 +177,9 @@ impl fmt::Debug for Config {
             .field("max_hubs_per_ip", &self.max_hubs_per_ip)
             .field("max_pending_auth", &self.max_pending_auth)
             .field("max_connections", &self.max_connections)
+            .field("max_connections_per_ip", &self.max_connections_per_ip)
             .field("buffer_budget", &self.buffer_budget)
+            .field("max_buffer_per_hub", &self.max_buffer_per_hub)
             .field("write_timeout", &self.write_timeout)
             .field("header_read_timeout", &self.header_read_timeout)
             .field("idle_timeout", &self.idle_timeout)
@@ -170,6 +190,7 @@ impl fmt::Debug for Config {
             .field("metrics", &self.metrics_token.as_ref().map(|_| "<token set>"))
             .field("app_url", &self.app_url)
             .field("public_url", &self.public_url)
+            .field("hsts_include_subdomains", &self.hsts_include_subdomains)
             .finish_non_exhaustive()
     }
 }
@@ -266,10 +287,20 @@ impl Config {
             &mut c.max_connections,
         )?;
         num(
+            "PILL_LINK_MAX_CONNECTIONS_PER_IP",
+            get("PILL_LINK_MAX_CONNECTIONS_PER_IP"),
+            &mut c.max_connections_per_ip,
+        )?;
+        num(
             "PILL_LINK_BUFFER_BUDGET",
             get("PILL_LINK_BUFFER_BUDGET"),
             &mut c.buffer_budget,
         )?;
+        match get("PILL_LINK_MAX_BUFFER_PER_HUB") {
+            Some(value) => num("PILL_LINK_MAX_BUFFER_PER_HUB", Some(value), &mut c.max_buffer_per_hub)?,
+            // Unset: the default, but never more than the whole budget.
+            None => c.max_buffer_per_hub = c.max_buffer_per_hub.min(c.buffer_budget),
+        }
         secs(
             "PILL_LINK_WRITE_TIMEOUT_SECS",
             get("PILL_LINK_WRITE_TIMEOUT_SECS"),
@@ -339,6 +370,17 @@ impl Config {
         c.metrics_token = get("PILL_LINK_METRICS_TOKEN");
         c.app_url = get("PILL_LINK_APP_URL").map(|u| u.trim_end_matches('/').to_owned());
         c.public_url = get("PILL_LINK_PUBLIC_URL").map(|u| u.trim_end_matches('/').to_owned());
+        if let Some(value) = get("PILL_LINK_HSTS_INCLUDE_SUBDOMAINS") {
+            c.hsts_include_subdomains = match value.to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => true,
+                "0" | "false" | "no" | "off" => false,
+                _ => {
+                    return Err(format!(
+                        "PILL_LINK_HSTS_INCLUDE_SUBDOMAINS: expected 1 or 0, got {value:?}"
+                    ));
+                }
+            };
+        }
         c.validate()?;
         Ok(c)
     }
@@ -351,7 +393,10 @@ impl Config {
         // A frame costs its payload and its header: the largest one must fit
         // in an empty window, or a stream could stall for good.
         if u64::from(self.window) < data_cost(self.max_frame as usize) {
-            return Err("window must be at least max_frame + 5".into());
+            return Err(format!(
+                "window must be at least max_frame + {}",
+                pill_link_protocol::frame::FRAME_OVERHEAD
+            ));
         }
         if self.window > MAX_WINDOW {
             return Err(format!("window must be at most {MAX_WINDOW}"));
@@ -373,6 +418,14 @@ impl Config {
         }
         if self.buffer_budget > usize::MAX >> 4 {
             return Err("buffer_budget is too large".into());
+        }
+        // A hub's share must hold a frame each way, and cannot be more
+        // than there is.
+        let two_frames = 2 * data_cost(self.max_frame as usize);
+        if (self.max_buffer_per_hub as u64) < two_frames || self.max_buffer_per_hub > self.buffer_budget {
+            return Err(format!(
+                "max_buffer_per_hub must be between {two_frames} (two of the largest frames) and buffer_budget"
+            ));
         }
         for (name, value) in [
             ("idle_timeout", self.idle_timeout),
@@ -480,10 +533,23 @@ mod tests {
     #[test]
     fn defaults_fit_a_one_gigabyte_machine() {
         let c = Config::default();
+        assert_eq!(c.max_frame, pill_link_protocol::MIN_MAX_FRAME);
         assert_eq!(c.window, 64 * 1024);
         assert!(u64::from(c.window) >= data_cost(c.max_frame as usize));
-        assert_eq!(c.buffer_budget, 256 * 1024 * 1024);
+        assert_eq!(c.buffer_budget, 160 * 1024 * 1024);
+        assert_eq!(c.max_buffer_per_hub, 4 * 1024 * 1024);
         assert!(c.max_hubs + c.max_tunnels + c.max_pending_auth <= c.max_connections);
+        assert!(!c.hsts_include_subdomains);
+        // The worst case the README's "Memory" section works through: every
+        // connection's WebSocket buffers full at once, plus the whole
+        // budget, within 70% of 1 GiB before the runtime and kernel.
+        let frame = c.max_frame as usize;
+        // Read buffer, one message being assembled, the write buffer's cap,
+        // and one frame read but not yet queued.
+        let per_socket = 8 * 1024 + frame + (2 * (frame + 5) + 4096) + frame;
+        let sockets = (c.max_tunnels + c.max_hubs + c.max_pending_auth) * per_socket;
+        let worst = sockets + c.buffer_budget;
+        assert!(worst < 700 * 1024 * 1024, "{} MiB", worst >> 20);
     }
 
     #[test]
@@ -514,6 +580,20 @@ mod tests {
         assert_eq!(c.buffer_budget, 1_048_576);
         assert_eq!(c.write_timeout, Duration::from_millis(2500));
         assert_eq!(c.auth_origin(c.listen), "https://relay.example.com");
+        // The hub share follows a smaller budget when it is not set itself.
+        assert_eq!(c.max_buffer_per_hub, 1_048_576);
+        assert!(!c.hsts_include_subdomains);
+
+        let c = from(&[
+            ("PILL_LINK_LISTEN", "127.0.0.1:0"),
+            ("PILL_LINK_MAX_BUFFER_PER_HUB", "2097152"),
+            ("PILL_LINK_MAX_CONNECTIONS_PER_IP", "0"),
+            ("PILL_LINK_HSTS_INCLUDE_SUBDOMAINS", "1"),
+        ])
+        .unwrap();
+        assert_eq!(c.max_buffer_per_hub, 2_097_152);
+        assert_eq!(c.max_connections_per_ip, 0);
+        assert!(c.hsts_include_subdomains);
     }
 
     #[test]
@@ -532,9 +612,9 @@ mod tests {
         }
         assert!(local(("PILL_LINK_PING_INTERVAL_SECS", "0.001")).is_err());
         assert!(local(("PILL_LINK_RATE_TUNNEL", "99999999")).is_err());
-        // A window that cannot hold a full frame with its header.
-        assert!(local(("PILL_LINK_WINDOW", "32768")).is_err());
-        assert!(local(("PILL_LINK_WINDOW", "32773")).is_ok());
+        // A window that cannot hold a full frame with its overhead.
+        assert!(local(("PILL_LINK_WINDOW", "17535")).is_err());
+        assert!(local(("PILL_LINK_WINDOW", "17536")).is_ok());
         assert!(local(("PILL_LINK_WINDOW", "999999999")).is_err());
         assert!(local(("PILL_LINK_APP_URL", "https://app.example.com/#frag")).is_err());
         assert!(local(("PILL_LINK_APP_URL", "https://app.example.com/a b")).is_err());
@@ -542,6 +622,11 @@ mod tests {
         assert!(local(("PILL_LINK_PUBLIC_URL", "https://user@pill.link")).is_err());
         assert!(local(("PILL_LINK_MAX_HUBS_PER_IP", "0")).is_err());
         assert!(local(("PILL_LINK_BUFFER_BUDGET", "1000")).is_err());
+        // A hub's share must hold two frames and fit in the budget.
+        assert!(local(("PILL_LINK_MAX_BUFFER_PER_HUB", "35071")).is_err());
+        assert!(local(("PILL_LINK_MAX_BUFFER_PER_HUB", "35072")).is_ok());
+        assert!(local(("PILL_LINK_MAX_BUFFER_PER_HUB", "999999999")).is_err());
+        assert!(local(("PILL_LINK_HSTS_INCLUDE_SUBDOMAINS", "maybe")).is_err());
         assert!(from(&[("PILL_LINK_MAX_FRAME", "100")]).is_err());
         assert!(from(&[("PILL_LINK_MAX_FRAME", "x")]).is_err());
         assert!(from(&[("PILL_LINK_WINDOW", "20000")]).is_err());

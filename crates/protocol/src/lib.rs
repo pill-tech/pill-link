@@ -41,8 +41,9 @@ pub const HUB_CONNECT_PATH: &str = "/v1/hub/connect";
 /// The prefix of the path a device opens its tunnel on, followed by the hub id.
 pub const TUNNEL_PATH_PREFIX: &str = "/v1/tunnel/";
 
-/// The largest opaque payload the relay forwards in one frame, by default.
-pub const DEFAULT_MAX_FRAME: u32 = 32 * 1024;
+/// The largest opaque payload the relay forwards in one frame, by default:
+/// one sealed fragment, which keeps per-connection buffers small.
+pub const DEFAULT_MAX_FRAME: u32 = MIN_MAX_FRAME;
 
 /// The smallest `max_frame` a relay may announce: one sealed fragment of
 /// `pill-link-crypto` (16 KiB of plaintext plus its overhead) must fit.
@@ -50,8 +51,8 @@ pub const MIN_MAX_FRAME: u32 = 17 * 1024;
 
 /// The credit either side may have in flight on one stream before the
 /// other grants more, by default. Credit counts each `Data` frame's payload
-/// and its header ([`frame::data_cost`]), so a window must be at least
-/// `max_frame + frame::HEADER_LEN`.
+/// and a flat overhead ([`frame::data_cost`]), so a window must be at least
+/// `max_frame + frame::FRAME_OVERHEAD`.
 pub const DEFAULT_WINDOW: u32 = 64 * 1024;
 
 /// The path a device opens its tunnel to `hub_id` on.

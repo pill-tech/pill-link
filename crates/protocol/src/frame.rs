@@ -16,10 +16,13 @@
 //! | 6    | Pong   | 0      | nonce (u64), echoed | both |
 //!
 //! A stream's ids are picked by the relay. A `Data` frame costs its payload
-//! plus its header ([`data_cost`]) in credit: a side may have at most the
-//! credit it was granted in flight, and grants more (`Window`) as it
-//! consumes what it received. A `Data` frame with no payload is a protocol
-//! error: it would cost almost nothing and carry nothing.
+//! plus a flat [`FRAME_OVERHEAD`] ([`data_cost`]) in credit: a side may have
+//! at most the credit it was granted in flight, and grants more (`Window`)
+//! as it consumes what it received. The flat overhead covers what holding a
+//! frame really costs the relay (its header, its allocation and its queue
+//! entry), so credit and the relay's buffer budget count the same bytes and
+//! a stream of one-byte frames holds no more memory than its window. A
+//! `Data` frame with no payload is a protocol error: it would carry nothing.
 
 use bytes::{BufMut, Bytes, BytesMut};
 
@@ -28,11 +31,21 @@ use crate::close::MAX_REASON;
 /// Bytes before a frame's body.
 pub const HEADER_LEN: usize = 5;
 
+/// What a `Data` frame costs on top of its payload, in credit and in the
+/// relay's buffer budget alike: the 5-byte header, the frame's own
+/// allocation and its queue entry, rounded up generously so the budget
+/// never undercounts the memory a queued frame really holds.
+pub const FRAME_OVERHEAD: usize = 128;
+
 /// The flow-control credit a `Data` frame with `payload_len` bytes of
-/// payload costs: the payload and the frame's header.
+/// payload costs: the payload and [`FRAME_OVERHEAD`]. The relay charges its
+/// buffer budget exactly this much for the frame too.
 pub const fn data_cost(payload_len: usize) -> u64 {
-    payload_len as u64 + HEADER_LEN as u64
+    payload_len as u64 + FRAME_OVERHEAD as u64
 }
+
+// At least the header, so credit never undercounts the wire.
+const _: () = assert!(FRAME_OVERHEAD >= HEADER_LEN);
 
 const OPEN: u8 = 1;
 const DATA: u8 = 2;
@@ -299,9 +312,9 @@ mod tests {
     }
 
     #[test]
-    fn data_costs_its_header_too() {
-        assert_eq!(data_cost(1), 6);
-        assert_eq!(data_cost(16_401), 16_406);
+    fn data_costs_a_flat_overhead_too() {
+        assert_eq!(data_cost(1), 129);
+        assert_eq!(data_cost(16_401), 16_529);
     }
 
     #[test]

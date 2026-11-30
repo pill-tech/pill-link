@@ -157,6 +157,7 @@ async fn run(relay: Arc<Relay>, mut socket: WebSocket, ip: IpAddr, pending: Pend
         generation,
         relay.config.max_streams_per_hub,
         relay.config.rate_stream_open,
+        relay.config.max_buffer_per_hub,
     );
     let replaced = match relay.register(handle.clone()) {
         Ok(replaced) => replaced,
@@ -198,8 +199,10 @@ async fn run(relay: Arc<Relay>, mut socket: WebSocket, ip: IpAddr, pending: Pend
     let (code, reason) = read_loop(&relay, &handle, stream).await;
 
     relay.unregister(&hub_id, generation);
-    // Devices waiting for a place in this hub's queue stop waiting.
+    // Devices waiting for a place in this hub's queue, or for room in its
+    // buffer share, stop waiting.
     handle.data_slots.close();
+    handle.budget.close();
     if handle.overflowed.load(Ordering::SeqCst) {
         Metrics::inc(&relay.metrics.queue_overflows_total);
     }
@@ -423,9 +426,11 @@ fn data_to_device(relay: &Relay, handle: &HubHandle, stream: u32, payload: Bytes
         stream_violation(relay, handle, stream, close::PROTOCOL, "data beyond the window");
         return;
     }
-    let Ok(charge) = relay.budget.clone().try_acquire_many_owned(budget_cost(payload.len())) else {
+    // Never waits: the hub's reader must not stall. The hub's own share is
+    // tried first, so a hub over it never touches the relay-wide budget.
+    let Some(charge) = relay.try_charge(handle, budget_cost(payload.len())) else {
         // Every stream is within its window, but together they hold all
-        // the relay may buffer: shed this one rather than grow.
+        // this hub (or the relay) may buffer: shed this one rather than grow.
         drop(streams);
         Metrics::inc(&relay.metrics.buffer_full_total);
         stream_violation(relay, handle, stream, close::LIMIT, "relay buffer full");
@@ -466,7 +471,7 @@ mod tests {
         };
         let relay = Relay::new(config);
         let window = u64::from(relay.config.window);
-        let (hub, _out) = HubHandle::new(HubId::parse(&"c".repeat(32)).unwrap(), 1, 16, Rate::UNLIMITED);
+        let (hub, _out) = HubHandle::new(HubId::parse(&"c".repeat(32)).unwrap(), 1, 16, Rate::UNLIMITED, 1 << 20);
         let mut streams: Vec<_> = (0..4)
             .map(|_| match hub.open_stream(16, relay.config.window, 0) {
                 Ok(parts) => parts,
@@ -480,7 +485,7 @@ mod tests {
                 assert!(relay.buffered_bytes() <= 100_000);
             }
         }
-        // Two frames each for the first two streams fit (4 x 20,069 bytes);
+        // Two frames each for the first two streams fit (4 x 20,128 bytes);
         // the next two streams were shed.
         assert_eq!(relay.buffered_bytes(), 4 * budget_cost(20_000) as usize);
         assert_eq!(relay.metrics.buffer_full_total.load(Ordering::Relaxed), 2);
@@ -510,15 +515,15 @@ mod tests {
 
     #[test]
     fn data_past_the_window_is_a_violation_even_in_small_frames() {
-        // Credit counts headers too: a hub sending one-byte frames runs out
-        // after window / 6 of them, not window.
+        // Credit counts a flat overhead too: a hub sending one-byte frames
+        // runs out after window / 129 of them, not window.
         let config = Config {
             listen: "127.0.0.1:0".parse().unwrap(),
             ..Config::default()
         };
         let relay = Relay::new(config);
         let window = u64::from(relay.config.window);
-        let (hub, _out) = HubHandle::new(HubId::parse(&"d".repeat(32)).unwrap(), 1, 16, Rate::UNLIMITED);
+        let (hub, _out) = HubHandle::new(HubId::parse(&"d".repeat(32)).unwrap(), 1, 16, Rate::UNLIMITED, 1 << 20);
         let Ok(mut parts) = hub.open_stream(16, relay.config.window, 0) else {
             panic!("stream opens")
         };
@@ -536,5 +541,83 @@ mod tests {
         }
         assert_eq!(frames, fits);
         assert_eq!(closed, Some(close::PROTOCOL));
+    }
+
+    /// Takes whatever is queued to a device, keeping the frames (and their
+    /// charges) alive: (frames, close code).
+    fn take(parts: &mut crate::relay::StreamParts) -> (Vec<DeviceOut>, Option<u16>) {
+        let mut frames = Vec::new();
+        let mut closed = None;
+        while let Ok(item) = parts.to_device_rx.try_recv() {
+            match item {
+                DeviceOut::Close(code, _) => closed = Some(code),
+                data => frames.push(data),
+            }
+        }
+        (frames, closed)
+    }
+
+    #[test]
+    fn a_hub_flooding_tiny_frames_is_capped_by_its_share_and_others_are_untouched() {
+        // R2-P1-1. An attacker hub floods one-byte frames into devices that
+        // never read. Each frame costs the budget exactly its credit (129
+        // bytes), so a stream holds at most a window, and the hub as a whole
+        // at most its share: its streams past that are shed (4029) while
+        // the relay-wide budget keeps all the room another hub needs.
+        let share = 4 * 64 * 1024;
+        let config = Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            max_buffer_per_hub: share,
+            buffer_budget: 16 * share,
+            ..Config::default()
+        };
+        let relay = Relay::new(config);
+        let window = u64::from(relay.config.window);
+        let rate = Rate::UNLIMITED;
+        let (attacker, _a) = HubHandle::new(HubId::parse(&"f".repeat(32)).unwrap(), 1, 64, rate, share);
+        let (victim, _v) = HubHandle::new(HubId::parse(&"g".repeat(32)).unwrap(), 2, 64, rate, share);
+        let open = |hub: &HubHandle| match hub.open_stream(64, relay.config.window, 0) {
+            Ok(parts) => parts,
+            Err(_) => panic!("stream opens"),
+        };
+        let mut attack: Vec<_> = (0..16).map(|_| open(&attacker)).collect();
+        let per_window = window / data_cost(1);
+        for parts in &attack {
+            for _ in 0..per_window {
+                data_to_device(&relay, &attacker, parts.id, Bytes::from_static(b"x"), window);
+                // Never more than its share, however tiny the frames.
+                assert!(relay.buffered_bytes() <= share);
+            }
+        }
+        // Four windows of tiny frames fill the share exactly; the other
+        // twelve streams were shed at their first frame. Nothing is drained:
+        // the attacker's devices still read nothing.
+        let held: Vec<_> = attack.iter_mut().map(take).collect();
+        for (n, (frames, closed)) in held.iter().enumerate() {
+            if n < 4 {
+                assert_eq!((frames.len() as u64, *closed), (per_window, None), "stream {n}");
+            } else {
+                assert_eq!((frames.len(), *closed), (0, Some(close::LIMIT)), "stream {n}");
+            }
+        }
+        assert_eq!(relay.metrics.buffer_full_total.load(Ordering::Relaxed), 12);
+        assert_eq!(relay.buffered_bytes() as u64, 4 * per_window * data_cost(1));
+
+        // Meanwhile another hub's stream carries a full window, every frame
+        // of it, with nothing shed.
+        let mut parts = open(&victim);
+        let payload = Bytes::from(vec![9u8; 1000]);
+        let fits = window / data_cost(1000);
+        for _ in 0..fits {
+            data_to_device(&relay, &victim, parts.id, payload.clone(), window);
+        }
+        let (frames, closed) = take(&mut parts);
+        assert_eq!((frames.len() as u64, closed), (fits, None));
+        assert_eq!(relay.metrics.buffer_full_total.load(Ordering::Relaxed), 12);
+        // Written out, every share goes back.
+        drop((held, frames));
+        assert_eq!(relay.buffered_bytes(), 0);
+        assert_eq!(attacker.budget.available_permits(), share);
+        assert_eq!(victim.budget.available_permits(), share);
     }
 }

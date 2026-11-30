@@ -2,7 +2,7 @@
 //! binary message is one opaque frame, passed on unread.
 
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -23,6 +23,18 @@ use crate::hub::{PING_BURST, PING_EVERY, tune};
 use crate::limit::{ConcurrencyGuard, PingBudget};
 use crate::metrics::Metrics;
 use crate::relay::{DeviceOut, Grant, HubHandle, HubOut, OpenError, Relay, StreamParts, TunnelGuard, budget_cost};
+
+/// How long a device that sent an oversized frame keeps its socket after
+/// the relay's close, so the close is read before the connection resets.
+const OVERSIZED_LINGER: Duration = Duration::from_secs(1);
+
+/// Whether a socket error is the WebSocket layer refusing a message over
+/// `max_frame` (it stops at the frame's header, before reading the rest).
+fn is_oversized(err: &axum::Error) -> bool {
+    std::error::Error::source(err)
+        .and_then(|inner| inner.downcast_ref::<tungstenite::Error>())
+        .is_some_and(|e| matches!(e, tungstenite::Error::Capacity(_)))
+}
 
 pub(crate) async fn tunnel(
     State(relay): State<Arc<Relay>>,
@@ -56,13 +68,15 @@ pub(crate) async fn tunnel(
         Metrics::inc(&relay.metrics.rate_limited_total);
         return (StatusCode::TOO_MANY_REQUESTS, "too many open tunnels from this address").into_response();
     };
-    // Room for a frame somewhat over the limit, so it can be refused with a
-    // proper close code rather than a broken connection.
-    let max = relay.config.max_frame as usize * 2 + 1024;
+    // No message, whole or in fragments, may be larger than max_frame: the
+    // WebSocket layer refuses one at its header, and the relay answers 1009
+    // (see `is_oversized`). So a device socket never buffers more than one
+    // frame however many there are.
+    let max = relay.config.max_frame as usize;
     tune(ws, relay.config.max_frame as usize)
         .max_message_size(max)
         .max_frame_size(max)
-        .on_upgrade(move |socket| run(relay, hub_id, socket, ip_guard, tunnel_guard))
+        .on_upgrade(move |socket| run(relay, hub_id, ip, socket, ip_guard, tunnel_guard))
 }
 
 fn close_message(code: u16, reason: &str) -> Message {
@@ -72,13 +86,30 @@ fn close_message(code: u16, reason: &str) -> Message {
     }))
 }
 
-async fn run(relay: Arc<Relay>, hub_id: HubId, socket: WebSocket, _ip_guard: ConcurrencyGuard, _tunnel: TunnelGuard) {
+async fn run(
+    relay: Arc<Relay>,
+    hub_id: HubId,
+    ip: IpAddr,
+    socket: WebSocket,
+    _ip_guard: ConcurrencyGuard,
+    _tunnel: TunnelGuard,
+) {
     let _connection = relay.connection_guard();
     let limit = relay.config.write_timeout;
-    let (mut sink, stream) = socket.split();
+    let (mut sink, mut stream) = socket.split();
     let refuse = |code: u16, reason: &'static str| (code, reason);
     let opened = match relay.hub(&hub_id) {
         None => Err(refuse(close::HUB_OFFLINE, "hub offline")),
+        // Per address first, so one address flooding a hub's id uses up
+        // its own opens and not the hub's for everyone else; then a
+        // ceiling over every address, so the hub is not churned without end.
+        Some(_) if !relay.rate_stream_open.check(&(hub_id.clone(), ip)) => {
+            Metrics::inc(&relay.metrics.rate_limited_total);
+            Err(refuse(
+                close::LIMIT,
+                "too many new streams to this hub from this address",
+            ))
+        }
         Some(hub) if !hub.open_rate.check(&()) => {
             Metrics::inc(&relay.metrics.rate_limited_total);
             Err(refuse(close::LIMIT, "too many new streams to this hub"))
@@ -128,7 +159,7 @@ async fn run(relay: Arc<Relay>, hub_id: HubId, socket: WebSocket, _ip_guard: Con
         activity,
     };
     let ended = tokio::select! {
-        end = tunnel.read_loop(stream) => Ok(end),
+        end = tunnel.read_loop(&mut stream) => Ok(end),
         written = &mut writer => Err(written.unwrap_or(WriteEnd::Gone)),
     };
     match ended {
@@ -150,6 +181,20 @@ async fn run(relay: Arc<Relay>, hub_id: HubId, socket: WebSocket, _ip_guard: Con
                 writer.abort();
             }
         }
+        Ok(ReadEnd::Oversized) => {
+            if tokio::time::timeout(Duration::from_secs(5), &mut writer).await.is_err() {
+                writer.abort();
+            }
+            // The rest of the oversized frame is unread, so closing now
+            // would reset the connection, and a reset can lose the close the
+            // device has not read yet. Hold the socket a moment, reading
+            // nothing more (another read would buffer the frame after all).
+            let mut shutdown = relay.shutdown_signal();
+            tokio::select! {
+                _ = tokio::time::sleep(OVERSIZED_LINGER) => {}
+                _ = shutdown.changed() => {}
+            }
+        }
         // The writer ended first: it closed the device, lost it, or the
         // device stopped reading.
         Err(WriteEnd::Closed) => {}
@@ -166,6 +211,9 @@ enum ReadEnd {
     DeviceGone { code: u16 },
     /// The relay is closing the stream; the writer sends the close.
     Closing,
+    /// As `Closing`, for a frame over `max_frame` the WebSocket layer
+    /// stopped reading partway.
+    Oversized,
 }
 
 /// Why a device's writer stopped.
@@ -213,7 +261,7 @@ impl Tunnel<'_> {
         quiet > u64::try_from(self.relay.config.idle_timeout.as_millis()).unwrap_or(u64::MAX)
     }
 
-    async fn read_loop(&self, mut stream: SplitStream<WebSocket>) -> ReadEnd {
+    async fn read_loop(&self, stream: &mut SplitStream<WebSocket>) -> ReadEnd {
         let config = &self.relay.config;
         let mut shutdown = self.relay.shutdown_signal();
         let mut idle_check = tokio::time::interval((config.idle_timeout / 4).max(Duration::from_millis(50)));
@@ -265,6 +313,11 @@ impl Tunnel<'_> {
                     self.touch();
                     continue;
                 }
+                Some(Err(err)) if is_oversized(&err) => {
+                    Metrics::inc(&self.relay.metrics.oversized_frames_total);
+                    self.close_both(close::TOO_BIG, "frame larger than max_frame");
+                    return ReadEnd::Oversized;
+                }
                 Some(Err(_)) | None => {
                     return ReadEnd::DeviceGone {
                         code: close::GOING_AWAY,
@@ -315,7 +368,17 @@ impl Tunnel<'_> {
     /// ended while waiting.
     async fn forward(&self, bytes: Bytes, shutdown: &mut watch::Receiver<bool>) -> bool {
         let deadline = tokio::time::Instant::now() + self.relay.config.idle_timeout;
-        // The hub's credit: a frame costs its payload and its header.
+        // The frame is already in memory: charge it to the hub's share and
+        // to what the relay may buffer before anything else, so a frame
+        // waiting for the hub's credit is counted too. Waiting here holds
+        // the device back over TCP. The charge is held through the waits
+        // below and into the hub's queue, and goes back if any of them
+        // ends the stream.
+        let charge = self.relay.charge(self.hub, budget_cost(bytes.len()));
+        let Some(charge) = self.wait(charge, deadline, "the relay is busy", shutdown).await else {
+            return false;
+        };
+        // The hub's credit: a frame costs its payload and a flat overhead.
         let cost = u32::try_from(data_cost(bytes.len())).expect("bounded by max_frame");
         let credit = self.credit.acquire_many(cost);
         let Some(permit) = self
@@ -331,15 +394,7 @@ impl Tunnel<'_> {
             return false;
         };
         permit.forget();
-        // Then its share of what the relay may buffer, and a place in the
-        // hub's queue. Waiting here holds the device back over TCP.
-        let charge = self.relay.budget.clone().acquire_many_owned(budget_cost(bytes.len()));
-        let Some(charge) = self
-            .wait(async { charge.await.ok() }, deadline, "the relay is busy", shutdown)
-            .await
-        else {
-            return false;
-        };
+        // Then a place in the hub's queue.
         let slot = self.hub.data_slots.clone().acquire_owned();
         let Some(slot) = self
             .wait(async { slot.await.ok() }, deadline, "the hub is not reading", shutdown)

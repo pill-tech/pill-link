@@ -104,20 +104,48 @@ impl<K: Hash + Eq + Clone> RateLimiter<K> {
     }
 }
 
-/// How many things are open at once per address.
-pub struct ConcurrencyLimiter {
-    max: usize,
-    open: Mutex<HashMap<IpAddr, usize>>,
+/// The prefix an IPv6 address is cut to, keeping its first `len` bits.
+fn ipv6_prefix(v6: Ipv6Addr, len: u8) -> Ipv6Addr {
+    let bits = u128::from(v6);
+    let mask = if len == 0 {
+        0
+    } else {
+        u128::MAX << (128 - u32::from(len))
+    };
+    Ipv6Addr::from(bits & mask)
 }
 
-/// One open thing; let go when dropped.
+/// The keys an address is counted under, each with the multiple of the
+/// base limit it may hold: an IPv4 address on its own; an IPv6 address by
+/// its /64 (the base limit), its /56 (twice) and its /48 (four times), so
+/// rotating through the /64s of one allocation buys at most four times the
+/// limit, not one per /64.
+fn tiers(ip: IpAddr) -> Vec<((IpAddr, u8), usize)> {
+    match ip_key(ip) {
+        IpAddr::V4(v4) => vec![((IpAddr::V4(v4), 32), 1)],
+        IpAddr::V6(v6) => [(64u8, 1usize), (56, 2), (48, 4)]
+            .into_iter()
+            .map(|(len, times)| ((IpAddr::V6(ipv6_prefix(v6, len)), len), times))
+            .collect(),
+    }
+}
+
+/// How many things are open at once per address: IPv4 addresses each on
+/// their own, IPv6 addresses by /64, /56 and /48 together (see [`tiers`]).
+pub struct ConcurrencyLimiter {
+    max: usize,
+    open: Mutex<HashMap<(IpAddr, u8), usize>>,
+}
+
+/// One open thing; let go of every prefix it counted under when dropped.
 pub struct ConcurrencyGuard {
     limiter: Arc<ConcurrencyLimiter>,
-    ip: IpAddr,
+    keys: Vec<(IpAddr, u8)>,
 }
 
 impl ConcurrencyLimiter {
-    /// At most `max` at once per address.
+    /// At most `max` at once per address (and, for IPv6, twice that per /56
+    /// and four times per /48).
     pub fn new(max: usize) -> Arc<Self> {
         Arc::new(Self {
             max,
@@ -125,41 +153,57 @@ impl ConcurrencyLimiter {
         })
     }
 
-    /// Counts one more for `ip` (by its [`ip_key`]), unless it is at its
-    /// limit.
+    /// Counts one more for `ip` under every prefix it belongs to, unless
+    /// any of them is at its limit, in which case nothing is counted.
     pub fn acquire(self: &Arc<Self>, ip: IpAddr) -> Option<ConcurrencyGuard> {
-        let ip = ip_key(ip);
+        let tiers = tiers(ip);
         let mut open = self.open.lock().expect("concurrency lock");
-        let count = open.entry(ip).or_insert(0);
-        if *count >= self.max {
+        // Checked first, all under one lock: either every prefix is
+        // counted or none is.
+        let full = tiers
+            .iter()
+            .any(|(key, times)| open.get(key).copied().unwrap_or(0) >= self.max.saturating_mul(*times));
+        if full {
             return None;
         }
-        *count += 1;
+        let keys: Vec<(IpAddr, u8)> = tiers.into_iter().map(|(key, _)| key).collect();
+        for key in &keys {
+            *open.entry(*key).or_insert(0) += 1;
+        }
         Some(ConcurrencyGuard {
             limiter: self.clone(),
-            ip,
+            keys,
         })
     }
 
-    /// How many are open for `ip`.
+    /// How many are open for `ip` (by its own key: the address, or its /64).
     #[cfg(test)]
     pub fn count(&self, ip: IpAddr) -> usize {
+        let key = tiers(ip)[0].0;
         self.open
             .lock()
             .expect("concurrency lock")
-            .get(&ip_key(ip))
+            .get(&key)
             .copied()
             .unwrap_or(0)
+    }
+
+    /// Prefixes with anything open now.
+    #[cfg(test)]
+    pub fn keys(&self) -> usize {
+        self.open.lock().expect("concurrency lock").len()
     }
 }
 
 impl Drop for ConcurrencyGuard {
     fn drop(&mut self) {
         let mut open = self.limiter.open.lock().expect("concurrency lock");
-        if let Some(count) = open.get_mut(&self.ip) {
-            *count -= 1;
-            if *count == 0 {
-                open.remove(&self.ip);
+        for key in &self.keys {
+            if let Some(count) = open.get_mut(key) {
+                *count -= 1;
+                if *count == 0 {
+                    open.remove(key);
+                }
             }
         }
     }
@@ -294,6 +338,56 @@ mod tests {
         assert!(!budget.allow(t0));
         assert!(budget.allow(t0 + Duration::from_millis(1100)));
         assert!(!budget.allow(t0 + Duration::from_millis(1200)));
+    }
+
+    #[test]
+    fn ipv6_is_also_capped_per_56_and_48() {
+        // An attacker rotating /64s inside one /48: each /64 may hold the
+        // base limit, but the /56 holds twice and the /48 four times that.
+        let limiter = ConcurrencyLimiter::new(2);
+        let in_56 = |n: u16| -> IpAddr { format!("2001:db8:7:{n:x}::1").parse().unwrap() };
+        let mut held = Vec::new();
+        // Two /64s inside 2001:db8:7:0::/56 fill that /56 (2 x 2).
+        for n in 0..2 {
+            for _ in 0..2 {
+                held.push(limiter.acquire(in_56(n)).expect("within the /64 and /56"));
+            }
+            assert!(limiter.acquire(in_56(n)).is_none(), "the /64 is full");
+        }
+        assert!(limiter.acquire(in_56(2)).is_none(), "a fresh /64, but the /56 is full");
+        // Another /56 of the same /48 has room until the /48 (4 x 2) is full.
+        let other_56 = |n: u16| -> IpAddr { format!("2001:db8:7:{:x}::1", 0x100 + n).parse().unwrap() };
+        for n in 0..2 {
+            for _ in 0..2 {
+                held.push(limiter.acquire(other_56(n)).expect("within the /48"));
+            }
+        }
+        assert_eq!(held.len(), 8);
+        let third_56: IpAddr = "2001:db8:7:200::1".parse().unwrap();
+        assert!(limiter.acquire(third_56).is_none(), "the /48 is full");
+        // A refused attempt counted nothing anywhere.
+        assert_eq!(limiter.count(third_56), 0);
+        assert_eq!(limiter.count(in_56(2)), 0);
+        // Another /48 is untouched.
+        assert!(limiter.acquire("2001:db8:8::1".parse().unwrap()).is_some());
+        // Dropping guards gives back every prefix they counted under.
+        held.pop();
+        assert!(limiter.acquire(third_56).is_some(), "room in the /48 again");
+        held.clear();
+        assert_eq!(limiter.keys(), 0, "nothing left behind");
+        assert!(limiter.acquire(in_56(2)).is_some());
+    }
+
+    #[test]
+    fn prefix_keys_do_not_collide_across_lengths() {
+        // 2001:db8:1:100::/64 and 2001:db8:1:100::/56 are written alike; they
+        // must still count apart.
+        let limiter = ConcurrencyLimiter::new(1);
+        let a: IpAddr = "2001:db8:1:100::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:101::1".parse().unwrap();
+        let _a = limiter.acquire(a).unwrap();
+        let _b = limiter.acquire(b).expect("another /64 in the same /56 (limit 2)");
+        assert!(limiter.acquire("2001:db8:1:102::1".parse().unwrap()).is_none());
     }
 
     #[test]

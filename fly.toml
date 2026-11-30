@@ -30,14 +30,19 @@ kill_timeout = "15s"
   PILL_LINK_LOG_FORMAT = "json"
   RUST_LOG = "info"
   # Sized for the 1 GB machine below (these are the defaults, set here so
-  # they are visible): at most 256 MiB of relayed data queued at once, and
-  # 10,500 connections of every kind.
-  PILL_LINK_BUFFER_BUDGET = "268435456"
+  # they are visible; README.md, "Memory", works through the worst case): at
+  # most 160 MiB of relayed data queued at once, 4 MiB of it per hub, and
+  # 5,500 connections of every kind. Behind Fly's proxy every peer is the
+  # proxy, so the per-address TCP cap does not apply; the per-address tunnel
+  # and hub caps read fly-client-ip instead.
+  PILL_LINK_MAX_FRAME = "17408"
+  PILL_LINK_BUFFER_BUDGET = "167772160"
+  PILL_LINK_MAX_BUFFER_PER_HUB = "4194304"
   PILL_LINK_WINDOW = "65536"
-  PILL_LINK_MAX_HUBS = "2000"
-  PILL_LINK_MAX_TUNNELS = "8000"
+  PILL_LINK_MAX_HUBS = "1000"
+  PILL_LINK_MAX_TUNNELS = "4000"
   PILL_LINK_MAX_PENDING_AUTH = "256"
-  PILL_LINK_MAX_CONNECTIONS = "10500"
+  PILL_LINK_MAX_CONNECTIONS = "5500"
 
 [http_service]
   internal_port = 8080
@@ -52,8 +57,8 @@ kill_timeout = "15s"
   # (PILL_LINK_MAX_CONNECTIONS) is reached.
   [http_service.concurrency]
     type = "connections"
-    soft_limit = 9000
-    hard_limit = 10000
+    soft_limit = 5000
+    hard_limit = 5400
 
   [[http_service.checks]]
     grace_period = "5s"

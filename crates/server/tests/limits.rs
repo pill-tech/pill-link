@@ -10,7 +10,7 @@ use bytes::Bytes;
 use common::*;
 use futures_util::SinkExt;
 use pill_link_client::{ClientError, HubIdentity, connect_device};
-use pill_link_protocol::frame::{HEADER_LEN, data_cost};
+use pill_link_protocol::frame::data_cost;
 use pill_link_protocol::{Frame, close};
 use pill_link_server::Rate;
 use tokio_tungstenite::tungstenite::Message;
@@ -22,13 +22,20 @@ async fn raw_device(relay_url: &str, identity: &HubIdentity) -> Ws {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_oversized_device_frame_is_refused() {
+    // Refused at the frame's header, without the relay buffering the rest:
+    // just over max_frame, and far over it.
     let relay = relay(config()).await;
     let identity = Arc::new(HubIdentity::generate());
     let _hub = echo_hub(&relay, &identity, b"").await;
-    let mut device = raw_device(&relay.url(), &identity).await;
-    let too_big = vec![0u8; pill_link_protocol::DEFAULT_MAX_FRAME as usize + 1];
-    device.send(Message::Binary(Bytes::from(too_big))).await.unwrap();
-    assert_eq!(close_code(&mut device).await, close::TOO_BIG);
+    for size in [pill_link_protocol::DEFAULT_MAX_FRAME as usize + 1, 1024 * 1024] {
+        let mut device = raw_device(&relay.url(), &identity).await;
+        device
+            .send(Message::Binary(Bytes::from(vec![0u8; size])))
+            .await
+            .unwrap();
+        assert_eq!(close_code(&mut device).await, close::TOO_BIG, "{size} bytes");
+    }
+    eventually("tunnels closed", || relay.relay().tunnels_open() == 0).await;
     relay.shutdown().await.unwrap();
 }
 
@@ -170,7 +177,7 @@ async fn data_from_the_hub_reaches_the_device_unchanged() {
     match next_frame(&mut hub, Duration::from_secs(5)).await {
         Some(Frame::Window { stream: s, credit }) => {
             assert_eq!(s, stream);
-            assert_eq!(credit as usize, payload.len() + HEADER_LEN);
+            assert_eq!(u64::from(credit), data_cost(payload.len()));
         }
         other => panic!("expected a window, got {other:?}"),
     }
@@ -448,9 +455,9 @@ async fn a_stalled_hub_does_not_grow_the_relay() {
             }
         }));
     }
-    // Per stream at most a window of credit is queued, each frame charged a
-    // little more for its queue entry.
-    let bound = DEVICES * (window + (window / FRAME + 1) * 128);
+    // Per stream at most a window of credit is queued (credit and budget
+    // count the same bytes), plus the one frame read and waiting for credit.
+    let bound = DEVICES * (window + data_cost(FRAME) as usize);
     for _ in 0..40 {
         let buffered = relay.relay().buffered_bytes();
         assert!(buffered <= bound, "relay buffered {buffered} bytes, bound {bound}");
@@ -557,6 +564,17 @@ async fn hsts_is_sent_over_https_only() {
     assert!(!head.contains("strict-transport-security"));
     let (_, head, _) = get(relay.addr(), "/healthz", &[("X-Forwarded-Proto", "https")]).await;
     assert!(
+        head.contains("strict-transport-security: max-age=31536000\r\n"),
+        "{head}"
+    );
+    assert!(!head.contains("includesubdomains"), "{head}");
+    relay.shutdown().await.unwrap();
+
+    let mut config = common::config();
+    config.hsts_include_subdomains = true;
+    let relay = common::relay(config).await;
+    let (_, head, _) = get(relay.addr(), "/healthz", &[("X-Forwarded-Proto", "https")]).await;
+    assert!(
         head.contains("strict-transport-security: max-age=31536000; includesubdomains"),
         "{head}"
     );
@@ -601,4 +619,242 @@ async fn a_hub_refuses_a_relay_whose_window_is_too_small() {
         Err(ClientError::Protocol(why)) => assert!(why.contains("too small"), "{why}"),
         other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
     }
+}
+
+/// A raw device tunnel to `identity`'s hub that says it comes from `ip`
+/// (through a relay that trusts `x-forwarded-for`).
+async fn raw_device_from(relay_url: &str, identity: &HubIdentity, ip: &str) -> Ws {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let url = format!("{}/v1/tunnel/{}", ws_base(relay_url), identity.hub_id());
+    let mut request = url.into_client_request().unwrap();
+    request.headers_mut().insert("x-forwarded-for", ip.parse().unwrap());
+    tokio_tungstenite::connect_async(request).await.unwrap().0
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flood_of_stream_opens_from_one_address_does_not_lock_out_another() {
+    // R2-P2-2. Someone who knows a hub's id opens streams to it as fast as
+    // they may: they use up their own address's opens, not the hub's.
+    let mut config = config();
+    config.client_ip_header = Some("x-forwarded-for".parse().unwrap());
+    config.rate_stream_open = Rate::new(1, 2);
+    let relay = relay(config).await;
+    let identity = HubIdentity::generate();
+    let (mut hub, _) = raw_hub(&relay.url(), &identity).await;
+    let mut attacker = Vec::new();
+    for _ in 0..2 {
+        attacker.push(raw_device_from(&relay.url(), &identity, "203.0.113.1").await);
+        assert!(matches!(
+            next_frame(&mut hub, Duration::from_secs(5)).await,
+            Some(Frame::Open { .. })
+        ));
+    }
+    let mut refused = raw_device_from(&relay.url(), &identity, "203.0.113.1").await;
+    assert_eq!(close_code(&mut refused).await, close::LIMIT);
+    // Another address still opens a stream to the same hub.
+    let _device = raw_device_from(&relay.url(), &identity, "198.51.100.7").await;
+    match next_frame(&mut hub, Duration::from_secs(5)).await {
+        Some(Frame::Open { .. }) => {}
+        other => panic!("expected an open, got {other:?}"),
+    }
+    relay.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connections_are_capped_per_address_before_any_request() {
+    // R2-P2-4. Sockets that never send a request count against their
+    // address as soon as they are accepted.
+    use tokio::io::AsyncReadExt;
+    let mut config = config();
+    config.max_connections_per_ip = 2;
+    let relay = relay(config).await;
+    let first = tokio::net::TcpStream::connect(relay.addr()).await.unwrap();
+    let _second = tokio::net::TcpStream::connect(relay.addr()).await.unwrap();
+    // A third from the same address is dropped at once, unread.
+    let mut third = tokio::net::TcpStream::connect(relay.addr()).await.unwrap();
+    let mut buf = [0u8; 16];
+    let read = tokio::time::timeout(Duration::from_secs(5), third.read(&mut buf))
+        .await
+        .expect("dropped promptly");
+    assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+    // Once one closes, the address may connect again.
+    drop(first);
+    let mut served = false;
+    for _ in 0..100 {
+        let probe = tokio::spawn({
+            let addr = relay.addr();
+            async move { get(addr, "/healthz", &[]).await.0 }
+        });
+        if let Ok(Ok(200)) = tokio::time::timeout(Duration::from_secs(5), probe).await {
+            served = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(served, "the address is served again");
+    relay.shutdown().await.unwrap();
+
+    // Behind a proxy every connection comes from the proxy: not capped.
+    let mut config = common::config();
+    config.max_connections_per_ip = 1;
+    config.client_ip_header = Some("fly-client-ip".parse().unwrap());
+    let relay = common::relay(config).await;
+    let _held = tokio::net::TcpStream::connect(relay.addr()).await.unwrap();
+    assert_eq!(get(relay.addr(), "/healthz", &[]).await.0, 200);
+    relay.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hub_flooding_its_devices_cannot_starve_another_hub() {
+    // R2-P1-1. An attacker hub floods frames, big and one-byte, into
+    // devices that never read. Its streams are shed (4029) once its own
+    // share is spent, and another hub and its device keep talking with
+    // nothing dropped, though the relay-wide budget holds only a few
+    // windows.
+    use futures_util::StreamExt;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    let mut config = config();
+    let window = config.window as usize;
+    config.buffer_budget = 6 * window;
+    config.max_buffer_per_hub = 2 * window;
+    config.write_timeout = Duration::from_secs(2);
+    let share = config.max_buffer_per_hub;
+    let relay = relay(config).await;
+
+    let attacker = HubIdentity::generate();
+    let (hub, _) = raw_hub(&relay.url(), &attacker).await;
+    let (sink, mut frames) = hub.split();
+    let sink = Arc::new(tokio::sync::Mutex::new(sink));
+    const DEVICES: usize = 6;
+    let mut devices = Vec::new();
+    for _ in 0..DEVICES {
+        // Devices that never read, with small socket buffers so they fill
+        // quickly.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        let tcp = socket.connect(relay.addr()).await.unwrap();
+        let url = format!("{}/v1/tunnel/{}", ws_base(&relay.url()), attacker.hub_id());
+        devices.push(tokio_tungstenite::client_async(url, tcp).await.unwrap().0);
+    }
+    // Credit per stream with when the relay last granted any, and how each
+    // stream was closed.
+    type Credit = HashMap<u32, (u64, std::time::Instant)>;
+    let credit: Arc<Mutex<Credit>> = Arc::default();
+    let closed: Arc<Mutex<HashMap<u32, u16>>> = Arc::default();
+    let reader = tokio::spawn({
+        let (credit, closed, sink) = (credit.clone(), closed.clone(), sink.clone());
+        async move {
+            while let Some(Ok(message)) = frames.next().await {
+                let Message::Binary(bytes) = message else { continue };
+                let now = std::time::Instant::now();
+                match Frame::decode(&bytes).unwrap() {
+                    Frame::Open { stream, window } => {
+                        credit.lock().unwrap().insert(stream, (u64::from(window), now));
+                    }
+                    Frame::Window { stream, credit: more } => {
+                        let mut credit = credit.lock().unwrap();
+                        let entry = credit.entry(stream).or_insert((0, now));
+                        *entry = (entry.0 + u64::from(more), now);
+                    }
+                    Frame::Close { stream, code, .. } => {
+                        closed.lock().unwrap().insert(stream, code);
+                    }
+                    Frame::Ping { nonce } => {
+                        let pong = Message::Binary(Frame::Pong { nonce }.encode());
+                        let _ = sink.lock().await.send(pong).await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+    let big = Bytes::from(vec![1u8; pill_link_protocol::DEFAULT_MAX_FRAME as usize]);
+    let tiny = Bytes::from_static(b"x");
+    let flood = tokio::spawn({
+        let (credit, closed, sink) = (credit.clone(), closed.clone(), sink.clone());
+        async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            while tokio::time::Instant::now() < deadline {
+                let mut batch = Vec::new();
+                {
+                    let mut credit = credit.lock().unwrap();
+                    let closed = closed.lock().unwrap();
+                    for (stream, (left, granted)) in credit.iter_mut() {
+                        if closed.contains_key(stream) {
+                            continue;
+                        }
+                        // Big frames while they fit; once the device has
+                        // stopped draining (no grant for a while), one-byte
+                        // frames for every last bit of the credit.
+                        while *left >= data_cost(big.len()) {
+                            *left -= data_cost(big.len());
+                            batch.push(Frame::Data {
+                                stream: *stream,
+                                payload: big.clone(),
+                            });
+                        }
+                        if granted.elapsed() > Duration::from_millis(100) {
+                            while *left >= data_cost(1) {
+                                *left -= data_cost(1);
+                                batch.push(Frame::Data {
+                                    stream: *stream,
+                                    payload: tiny.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+                if batch.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    continue;
+                }
+                let mut sink = sink.lock().await;
+                for frame in batch {
+                    if sink.send(Message::Binary(frame.encode())).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    // The attacker's share fills, and its streams start being shed.
+    let shed = || closed.lock().unwrap().values().filter(|c| **c == close::LIMIT).count();
+    for _ in 0..2000 {
+        if shed() > 0 {
+            break;
+        }
+        assert!(
+            relay.relay().buffered_bytes() <= share,
+            "{}",
+            relay.relay().buffered_bytes()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(shed() > 0, "the attacker's streams are shed");
+
+    // Meanwhile another hub and its device carry every message, both ways.
+    let victim = Arc::new(HubIdentity::generate());
+    let _hub = echo_hub(&relay, &victim, b"echo:").await;
+    let mut device = connect_device(&relay.url(), &victim.hub_key()).await.unwrap();
+    for i in 0..50u32 {
+        let message = vec![(i % 251) as u8; 4000];
+        device.send(&message).await.unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(5), device.recv())
+            .await
+            .expect("answered in time")
+            .unwrap()
+            .unwrap();
+        assert_eq!(&answer[..5], b"echo:");
+        assert_eq!(&answer[5..], &message[..]);
+        // The attacker never holds more than its share; the victim at most
+        // a window each way on top.
+        assert!(relay.relay().buffered_bytes() <= share + 2 * window);
+    }
+    device.close("").await.unwrap();
+    flood.abort();
+    reader.abort();
+    drop(devices);
+    relay.shutdown().await.unwrap();
 }

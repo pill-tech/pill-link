@@ -126,7 +126,8 @@ themselves (`serve()` backs off from 250 ms up to 30 s). When another process wi
 takes over, `serve()` waits (`HubOptions::replaced_backoff`, 15 s) and tries again, and stops with
 `ServeEnd::Replaced` only after `HubOptions::stop_after_replaced` (3) takeovers in a row, so a
 rolling upgrade where the old process reconnects for a moment cannot take the new one down for
-good. Set it to 1 to stop at the first takeover.
+good. Set it to 1 to stop at the first takeover. A connection that stayed up for
+`HubOptions::replaced_reset_after` (5 minutes) starts the count again.
 
 ### One machine per relay
 
@@ -140,15 +141,47 @@ Scaling past one machine needs routing by hub id first, for example a `fly-repla
 sends `/v1/tunnel/{hub_id}` to the machine holding that hub's connection. Until then, scale up
 (a bigger machine and the limits below), not out.
 
+### One origin per relay
+
+Hubs sign the relay's origin (scheme, host and port) into their proof of key, never a path. Give
+every relay instance an origin of its own, and never serve two relays under one origin at different
+paths (`https://example.com/a` and `https://example.com/b`): each would accept the other's hub
+proofs. `PILL_LINK_PUBLIC_URL` refuses a path for this reason.
+
 ### Memory
 
-Every byte the relay queues for a peer is charged to one budget, `PILL_LINK_BUFFER_BUDGET`
-(256 MiB by default). Flow control keeps each stream to one window (64 KiB by default) in each
-direction; the budget keeps the sum of all of them in bounds, so many streams buffering at once
-cannot exhaust memory. The defaults fit a 1 GB machine: 256 MiB of queued data, plus at most
-10,500 connections (2,000 hubs, 8,000 tunnels, 256 hubs still authenticating, the rest plain
-HTTP) at a few tens of KiB of socket buffers each. Scale the connection limits and the budget
-together with the machine's memory.
+Every frame the relay queues for a peer is charged to one budget, `PILL_LINK_BUFFER_BUDGET`
+(160 MiB by default), and to its hub's own share of it, `PILL_LINK_MAX_BUFFER_PER_HUB` (4 MiB). A
+frame is charged exactly its flow-control cost, its payload plus 128 bytes for its header,
+allocation and queue entry, so a stream of one-byte frames holds no more than its window (64 KiB)
+in each direction, and all of one hub's streams no more than its share. When a hub's share or the
+budget is spent, the stream that would go over is closed (4029) rather than the relay growing.
+
+Outside the budget, each WebSocket holds at most (defaults, `max_frame` 17,408 bytes):
+
+| | bytes |
+| --- | ---: |
+| read buffer | 8,192 |
+| one message being assembled (whole or in fragments, at most `max_frame` + 5) | 17,413 |
+| write buffer cap, 2 × (`max_frame` + 5) + 4,096 | 38,922 |
+| one frame read from a device, waiting for room | 17,408 |
+| **per WebSocket** | **81,935 (80 KiB)** |
+
+The worst case, with every limit reached at once, on a 1 GB machine with no swap:
+
+| | |
+| --- | ---: |
+| 4,000 tunnels + 1,000 hubs + 256 hubs authenticating: 5,256 WebSockets × 80 KiB | 411 MiB |
+| 244 other connections × 16 KiB request buffer | 4 MiB |
+| queued data (the buffer budget) | 160 MiB |
+| runtime: binary, tasks, routing and rate-limit tables | ~60 MiB |
+| **relay process** | **~635 MiB (62%)** |
+| kernel socket buffers, capped system-wide by `net.ipv4.tcp_mem` (about 9% of RAM by default) | ~90 MiB |
+
+So the machine stays within about 70% of 1 GiB however hard the limits are pushed. Scale
+`PILL_LINK_MAX_TUNNELS`, `PILL_LINK_MAX_HUBS`, `PILL_LINK_MAX_CONNECTIONS` and the budget together
+with the machine's memory: each tunnel or hub costs about 80 KiB plus what it queues, and raising
+`PILL_LINK_MAX_FRAME` grows every WebSocket's buffers by about four times as much.
 
 ### Settings
 
@@ -161,14 +194,16 @@ All settings come from environment variables; `pill-link --help` lists them.
 | `PILL_LINK_APP_URL` | unset (shows a short page) | where `/pair/{hub_id}` sends browsers (no `#` fragment) |
 | `PILL_LINK_CLIENT_IP_HEADER` | unset (peer address) | client address header from a trusted proxy, such as `fly-client-ip` |
 | `PILL_LINK_METRICS_TOKEN` | unset (`/metrics` off) | bearer token for Prometheus `/metrics` (16+ characters) |
-| `PILL_LINK_MAX_FRAME` | `32768` | largest frame payload, in bytes |
-| `PILL_LINK_WINDOW` | `65536` | per-stream flow-control credit, in bytes (at least max frame + 5) |
-| `PILL_LINK_BUFFER_BUDGET` | `268435456` | bytes queued for all peers at once |
+| `PILL_LINK_MAX_FRAME` | `17408` | largest frame payload, in bytes (17408 to 1048576) |
+| `PILL_LINK_WINDOW` | `65536` | per-stream flow-control credit, in bytes (at least max frame + 128) |
+| `PILL_LINK_BUFFER_BUDGET` | `167772160` | bytes queued for all peers at once |
+| `PILL_LINK_MAX_BUFFER_PER_HUB` | `4194304` | bytes one hub's streams may queue at once (at most the budget, at least two max frames + 256) |
 | `PILL_LINK_MAX_STREAMS_PER_HUB` | `256` | |
-| `PILL_LINK_MAX_HUBS` / `_MAX_HUBS_PER_IP` | `2000` / `8` | addresses count by IPv4 address or IPv6 /64 |
-| `PILL_LINK_MAX_TUNNELS` / `_MAX_TUNNELS_PER_IP` | `8000` / `128` | |
+| `PILL_LINK_MAX_HUBS` / `_MAX_HUBS_PER_IP` | `1000` / `8` | addresses count by IPv4 address or IPv6 /64, with twice the limit per /56 and four times per /48 |
+| `PILL_LINK_MAX_TUNNELS` / `_MAX_TUNNELS_PER_IP` | `4000` / `128` | |
 | `PILL_LINK_MAX_PENDING_AUTH` | `256` | hub sockets that have not proved their key yet |
-| `PILL_LINK_MAX_CONNECTIONS` | `10500` | TCP connections of every kind; the relay stops accepting at the cap |
+| `PILL_LINK_MAX_CONNECTIONS` | `5500` | TCP connections of every kind; the relay stops accepting at the cap |
+| `PILL_LINK_MAX_CONNECTIONS_PER_IP` | `256` | TCP connections per address, counted at accept before any request; `0` turns it off. Not applied with `PILL_LINK_CLIENT_IP_HEADER` set (every peer is the proxy; the tunnel and hub caps apply) |
 | `PILL_LINK_WRITE_TIMEOUT_SECS` | `20` | a peer that takes longer to take one write is dropped |
 | `PILL_LINK_HEADER_TIMEOUT_SECS` | `10` | time a client has to send a request's headers |
 | `PILL_LINK_IDLE_TIMEOUT_SECS` | `300` | close streams whose device neither sends nor answers pings |
@@ -177,7 +212,8 @@ All settings come from environment variables; `pill-link --help` lists them.
 | `PILL_LINK_RATE_HUB_CONNECT` | `30/10` | hub connections per minute per address |
 | `PILL_LINK_RATE_HUB_TAKEOVER` | `12/6` | reconnects per minute per hub |
 | `PILL_LINK_RATE_STATUS` | `60/20` | status lookups per minute per address |
-| `PILL_LINK_RATE_STREAM_OPEN` | `600/120` | new streams per minute per hub |
+| `PILL_LINK_RATE_STREAM_OPEN` | `600/120` | new streams per minute per address per hub; a hub takes ten times that from all addresses |
+| `PILL_LINK_HSTS_INCLUDE_SUBDOMAINS` | `0` | `1` adds `includeSubDomains` to `Strict-Transport-Security` |
 | `PILL_LINK_SHUTDOWN_GRACE_SECS` | `10` | time connections get to close on SIGTERM |
 | `PILL_LINK_LOG_FORMAT` / `RUST_LOG` | `text` / `info` | `json` for structured logs |
 

@@ -6,21 +6,24 @@
 //! Every byte the relay holds for a peer is in one of two queues, and both
 //! are bounded:
 //!
-//! - **To a hub** (one queue per hub): data from devices, which the relay
-//!   only forwards within the hub's credit for that stream, and only after
-//!   taking a slot ([`HUB_DATA_SLOTS`] per hub) and its size from the
-//!   relay-wide buffer budget. Control frames (opens, closes, window grants,
-//!   the pong) ride on top; window grants and the pong are coalesced, so
-//!   there are at most a few per stream. A hub that lets that queue fill is
-//!   dropped (4029).
+//! - **To a hub** (one queue per hub): data from devices. A frame read from
+//!   a device is charged to the hub's own buffer share and the relay-wide
+//!   budget first, then waits for the hub's credit on that stream and a
+//!   slot ([`HUB_DATA_SLOTS`] per hub). Control frames (opens, closes,
+//!   window grants, the pong) ride on top; window grants and the pong are
+//!   coalesced, so there are at most a few per stream. A hub that lets that
+//!   queue fill is dropped (4029).
 //! - **To a device** (one queue per stream): data from the hub, which the
 //!   hub may only send within the credit the relay granted it (the window),
-//!   each frame charged to the buffer budget. When the budget is spent the
-//!   stream is closed (4029) rather than the relay growing.
+//!   each frame charged to the hub's share and the relay-wide budget. When
+//!   either is spent the stream is closed (4029) rather than the relay
+//!   growing.
 //!
-//! The budget charges each frame its payload, its header and
-//! [`ITEM_OVERHEAD`] for the queue entry, so the sum of all queues stays
-//! under `Config::buffer_budget` however small the frames.
+//! Both charge each frame exactly its credit cost ([`data_cost`]: the
+//! payload and a flat 128 bytes for its header, allocation and queue
+//! entry), so a stream holds no more memory than its window however small
+//! its frames, and one hub can never hold more than `max_buffer_per_hub`
+//! of the relay's `buffer_budget`.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -29,7 +32,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use pill_link_protocol::frame::HEADER_LEN;
+use pill_link_protocol::frame::data_cost;
 use pill_link_protocol::{AuthPolicy, Frame, HubId, close};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
@@ -40,12 +43,30 @@ use crate::metrics::Metrics;
 
 /// Data frames queued to one hub at once; device readers wait beyond this.
 pub(crate) const HUB_DATA_SLOTS: usize = 1024;
-/// Bytes the buffer budget charges per queued frame on top of its size.
-pub(crate) const ITEM_OVERHEAD: usize = 64;
+/// How many times the per-address stream-open rate one hub takes from all
+/// addresses together.
+pub(crate) const HUB_OPEN_CEILING: u32 = 10;
 
-/// What the budget charges for a data frame with `payload_len` bytes.
+/// What the budget charges for a data frame with `payload_len` bytes: its
+/// credit cost, so credit and budget count the same bytes.
 pub(crate) fn budget_cost(payload_len: usize) -> u32 {
-    u32::try_from(payload_len + HEADER_LEN + ITEM_OVERHEAD).unwrap_or(u32::MAX)
+    u32::try_from(data_cost(payload_len)).unwrap_or(u32::MAX)
+}
+
+/// The stream-open rate one hub takes from every address together.
+pub(crate) fn hub_open_ceiling(rate: Rate) -> Rate {
+    Rate::new(
+        rate.per_minute.saturating_mul(HUB_OPEN_CEILING),
+        rate.burst.saturating_mul(HUB_OPEN_CEILING),
+    )
+}
+
+/// A queued frame's share of what the relay may buffer: from its hub's own
+/// share and from the relay-wide budget. Both go back when it is dropped
+/// (written, or thrown away with its queue).
+pub(crate) struct BudgetCharge {
+    _hub: OwnedSemaphorePermit,
+    _relay: OwnedSemaphorePermit,
 }
 
 /// Credit owed to a peer, sent as one `Window` however many frames it
@@ -71,7 +92,7 @@ pub(crate) enum HubOut {
     /// slot in the hub's queue until written.
     Data {
         frame: Bytes,
-        _charge: OwnedSemaphorePermit,
+        _charge: BudgetCharge,
         _slot: OwnedSemaphorePermit,
     },
     /// Whatever credit the stream owes the hub by the time it is written.
@@ -83,7 +104,7 @@ pub(crate) enum HubOut {
 /// What the relay queues for a device's writer.
 pub(crate) enum DeviceOut {
     /// Data from the hub, holding its share of the buffer budget.
-    Data(Bytes, OwnedSemaphorePermit),
+    Data(Bytes, BudgetCharge),
     Close(u16, String),
 }
 
@@ -105,10 +126,14 @@ pub(crate) struct HubHandle {
     pub generation: u64,
     out: mpsc::Sender<HubOut>,
     pub data_slots: Arc<Semaphore>,
+    /// This hub's share of the relay's buffer budget, in both directions.
+    pub budget: Arc<Semaphore>,
     pub pong: Arc<PongSlot>,
     pub streams: Mutex<HashMap<u32, StreamSlot>>,
     next_stream: AtomicU32,
     pub kill: watch::Sender<Option<(u16, String)>>,
+    /// New streams to this hub from every address together (the
+    /// per-address rate is [`Relay::rate_stream_open`]).
     pub open_rate: RateLimiter<()>,
     /// Set when the hub let its queue fill up.
     pub overflowed: AtomicBool,
@@ -133,12 +158,15 @@ pub(crate) struct StreamParts {
 }
 
 impl HubHandle {
-    /// A hub handle and the receiving end of its queue.
+    /// A hub handle and the receiving end of its queue. `stream_rate` is
+    /// the per-address stream-open rate; the hub takes
+    /// [`HUB_OPEN_CEILING`] times that from all addresses together.
     pub fn new(
         hub_id: HubId,
         generation: u64,
         max_streams: u32,
         stream_rate: Rate,
+        max_buffer: usize,
     ) -> (Arc<Self>, mpsc::Receiver<HubOut>) {
         // Room for every data slot, plus an open, a close and a window for
         // each stream and the pong: control frames never have to wait.
@@ -149,11 +177,12 @@ impl HubHandle {
             generation,
             out,
             data_slots: Arc::new(Semaphore::new(HUB_DATA_SLOTS)),
+            budget: Arc::new(Semaphore::new(max_buffer)),
             pong: Arc::new(PongSlot::default()),
             streams: Mutex::new(HashMap::new()),
             next_stream: AtomicU32::new(1),
             kill: watch::channel(None).0,
-            open_rate: RateLimiter::new(stream_rate, 1),
+            open_rate: RateLimiter::new(hub_open_ceiling(stream_rate), 1),
             overflowed: AtomicBool::new(false),
         });
         (handle, rx)
@@ -221,10 +250,10 @@ impl HubHandle {
                 break id;
             }
         };
-        // Every frame the hub may have in flight costs at least a header
-        // and a byte, so this many entries hold a whole window, and a close
-        // always fits on top.
-        let capacity = window as usize / (HEADER_LEN + 1) + 4;
+        // Every frame the hub may have in flight costs at least
+        // data_cost(1), so this many entries hold a whole window, and a
+        // close always fits on top.
+        let capacity = (u64::from(window) / data_cost(1)) as usize + 4;
         let (to_device_tx, to_device_rx) = mpsc::channel(capacity);
         let parts = StreamParts {
             id,
@@ -303,8 +332,15 @@ pub struct Relay {
     pub(crate) rate_hub_connect: RateLimiter<IpAddr>,
     pub(crate) rate_hub_takeover: RateLimiter<HubId>,
     pub(crate) rate_status: RateLimiter<IpAddr>,
+    /// New streams to one hub from one address (its [`ip_key`]), so a
+    /// flood from one address cannot use up a hub's opens for everyone.
+    ///
+    /// [`ip_key`]: crate::limit::ip_key
+    pub(crate) rate_stream_open: RateLimiter<(HubId, IpAddr)>,
     pub(crate) tunnels_per_ip: Arc<ConcurrencyLimiter>,
     pub(crate) hubs_per_ip: Arc<ConcurrencyLimiter>,
+    /// TCP connections per peer address, counted at accept.
+    pub(crate) connections_per_ip: Arc<ConcurrencyLimiter>,
     shutdown: watch::Sender<bool>,
     connections: AtomicUsize,
     drained: Notify,
@@ -382,8 +418,10 @@ impl Relay {
             rate_hub_connect: RateLimiter::new(config.rate_hub_connect, KEYS),
             rate_hub_takeover: RateLimiter::new(config.rate_hub_takeover, KEYS),
             rate_status: RateLimiter::new(config.rate_status, KEYS),
+            rate_stream_open: RateLimiter::new(config.rate_stream_open, KEYS),
             tunnels_per_ip: ConcurrencyLimiter::new(config.max_tunnels_per_ip),
             hubs_per_ip: ConcurrencyLimiter::new(config.max_hubs_per_ip),
+            connections_per_ip: ConcurrencyLimiter::new(config.max_connections_per_ip),
             shutdown: watch::channel(false).0,
             connections: AtomicUsize::new(0),
             drained: Notify::new(),
@@ -455,6 +493,32 @@ impl Relay {
         self.config
             .buffer_budget
             .saturating_sub(self.budget.available_permits())
+    }
+
+    /// Charges a frame of `cost` to `hub`'s share and then to the
+    /// relay-wide budget, without waiting. `None` (and nothing charged)
+    /// when either is spent. The hub's share is tried first, so a hub over
+    /// its own share never touches the relay-wide budget.
+    pub(crate) fn try_charge(&self, hub: &HubHandle, cost: u32) -> Option<BudgetCharge> {
+        let hub_share = hub.budget.clone().try_acquire_many_owned(cost).ok()?;
+        let relay = self.budget.clone().try_acquire_many_owned(cost).ok()?;
+        Some(BudgetCharge {
+            _hub: hub_share,
+            _relay: relay,
+        })
+    }
+
+    /// Charges a frame of `cost` to `hub`'s share and then to the
+    /// relay-wide budget, waiting for room. `None` when the hub has gone.
+    /// Nothing that frees either waits on this, so it cannot deadlock:
+    /// both are given back as queues drain, and window grants never wait.
+    pub(crate) async fn charge(&self, hub: &HubHandle, cost: u32) -> Option<BudgetCharge> {
+        let hub_share = hub.budget.clone().acquire_many_owned(cost).await.ok()?;
+        let relay = self.budget.clone().acquire_many_owned(cost).await.ok()?;
+        Some(BudgetCharge {
+            _hub: hub_share,
+            _relay: relay,
+        })
     }
 
     /// Counts a new tunnel, unless `max_tunnels` are open.
@@ -553,7 +617,7 @@ mod tests {
         // A hub that reads nothing: control frames fill the queue, and the
         // first one that does not fit drops the hub instead of growing.
         let id = HubId::parse(&"a".repeat(32)).unwrap();
-        let (hub, _rx) = HubHandle::new(id, 1, 4, Rate::UNLIMITED);
+        let (hub, _rx) = HubHandle::new(id, 1, 4, Rate::UNLIMITED, 1 << 20);
         let mut kill = hub.kill.subscribe();
         for n in 0..(HUB_DATA_SLOTS + 3 * 4 + 16) {
             hub.send(Frame::Close {
@@ -575,7 +639,7 @@ mod tests {
     #[test]
     fn pongs_and_grants_are_coalesced() {
         let id = HubId::parse(&"b".repeat(32)).unwrap();
-        let (hub, mut rx) = HubHandle::new(id, 1, 4, Rate::UNLIMITED);
+        let (hub, mut rx) = HubHandle::new(id, 1, 4, Rate::UNLIMITED, 1 << 20);
         for nonce in 0..10_000 {
             hub.pong(nonce);
         }
@@ -591,5 +655,43 @@ mod tests {
         assert_eq!(hub.pong.nonce.load(Ordering::SeqCst), 9_999);
         assert_eq!(grant.owed.load(Ordering::SeqCst), 60_000);
         assert!(hub.kill.borrow().is_none());
+    }
+
+    #[test]
+    fn credit_and_budget_count_the_same_bytes() {
+        // No amplification: a one-byte frame costs the budget exactly what
+        // it costs in credit, so a window of tiny frames holds a window of
+        // budget, not twelve.
+        for len in [1usize, 17, 1000, 17_408] {
+            assert_eq!(u64::from(budget_cost(len)), data_cost(len));
+        }
+    }
+
+    #[test]
+    fn a_charge_takes_the_hubs_share_and_the_relays_and_gives_both_back() {
+        let config = Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            ..Config::default()
+        };
+        let relay = Relay::new(config);
+        let id = HubId::parse(&"e".repeat(32)).unwrap();
+        let (hub, _rx) = HubHandle::new(id, 1, 4, Rate::UNLIMITED, 1000);
+        let a = relay.try_charge(&hub, 600).unwrap();
+        assert_eq!(relay.buffered_bytes(), 600);
+        assert_eq!(hub.budget.available_permits(), 400);
+        // Over the hub's share: refused, and the relay-wide budget is not
+        // touched.
+        assert!(relay.try_charge(&hub, 600).is_none());
+        assert_eq!(relay.buffered_bytes(), 600);
+        assert_eq!(hub.budget.available_permits(), 400);
+        drop(a);
+        assert_eq!(relay.buffered_bytes(), 0);
+        assert_eq!(hub.budget.available_permits(), 1000);
+    }
+
+    #[test]
+    fn a_hubs_opens_have_a_ceiling_over_every_address() {
+        assert_eq!(hub_open_ceiling(Rate::new(600, 120)), Rate::new(6000, 1200));
+        assert_eq!(hub_open_ceiling(Rate::UNLIMITED), Rate::UNLIMITED);
     }
 }

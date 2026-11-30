@@ -55,7 +55,7 @@ relay → hub   {"t":"challenge","v":1,"challenge":"<32 random bytes>","ts":<rel
 hub → relay   {"t":"auth","v":1,"origin":"https://pill.link","hub_key":"…","challenge":"<echoed>",
                "nonce":"<16 random bytes>","ts":<hub ms>,"sig":"<64 bytes>"}
 relay → hub   {"t":"welcome","v":1,"hub_id":"…","replaced":false,
-               "limits":{"max_frame":32768,"window":65536,"max_streams":256,"ping_interval_ms":20000,"idle_timeout_ms":300000}}
+               "limits":{"max_frame":17408,"window":65536,"max_streams":256,"ping_interval_ms":20000,"idle_timeout_ms":300000}}
 ```
 
 `origin` is the **canonical origin of the relay the hub dialed**, never one
@@ -97,6 +97,12 @@ relay's challenge on to a hub that dialed it gets an answer signed for
 itself, which the other relay refuses: it cannot register as the hub
 elsewhere.
 
+**Each relay needs an origin of its own.** The proof binds the scheme, host
+and port, never a path. Two relays sharing one origin under different
+paths (`https://example.com/a` and `https://example.com/b`) would accept
+each other's proofs, so `PILL_LINK_PUBLIC_URL` refuses a path, and two
+relays must never be served under one origin.
+
 ### Takeover
 
 There is at most one connection per `hub_id`. When a second one
@@ -107,7 +113,9 @@ take over. A hub that is taken over again and again should stop
 reconnecting, because another process holds its key. The Rust client's
 `serve()` waits 15 s after a takeover and connects again, and returns
 `ServeEnd::Replaced` after three takeovers in a row
-(`HubOptions::stop_after_replaced`; 1 stops at the first), so a rolling
+(`HubOptions::stop_after_replaced`; 1 stops at the first; a connection that
+stayed up 5 minutes, `HubOptions::replaced_reset_after`, starts the count
+again), so a rolling
 upgrade where the old process reconnects for a moment does not take the new
 one down for good. A relay limits takeovers per `hub_id` (12 a minute by
 default), so two processes with one key cannot thrash.
@@ -135,12 +143,14 @@ with an empty payload is a protocol error (4000), and the relay drops the
 hub.
 
 **Flow control.** Credit is counted per stream and per direction and
-starts at `limits.window`. A `Data` frame costs its payload **plus its
-5-byte header**: `cost = len(payload) + 5`. Counting the header means a
-side can never send unbounded numbers of tiny frames for free, and every
-`Window` grant hands back exactly what the frames it covers cost. A
-window is therefore at least `max_frame + 5`, so the largest frame always
-fits.
+starts at `limits.window`. A `Data` frame costs its payload **plus a flat
+128 bytes**: `cost = len(payload) + 128`. The 128 bytes cover what holding a
+frame really costs the relay (its 5-byte header, its allocation and its
+queue entry), so a side can never send unbounded numbers of tiny frames for
+free, the relay charges its buffers exactly the credit a frame costs (a
+stream of one-byte frames holds no more memory than its window), and every
+`Window` grant hands back exactly what the frames it covers cost. A window
+is therefore at least `max_frame + 128`, so the largest frame always fits.
 
 - *Device → hub*: the relay forwards a device's frame only once it holds
   that much credit, and the hub grants more (`Window`) as it consumes
@@ -154,25 +164,33 @@ fits.
 
 Both sides may coalesce grants: one `Window` can cover many frames.
 
-**What the relay buffers.** Every byte the relay holds for a peer is
-charged, with 64 bytes more per frame for its queue entry, to one budget
-for the whole relay (`PILL_LINK_BUFFER_BUDGET`, 256 MiB by default):
+**What the relay buffers.** Every frame the relay holds for a peer is
+charged its flow-control cost twice over: to its hub's share
+(`PILL_LINK_MAX_BUFFER_PER_HUB`, 4 MiB by default, both directions of all
+the hub's streams together) and to one budget for the whole relay
+(`PILL_LINK_BUFFER_BUDGET`, 160 MiB by default). The hub's share is taken
+first, so a hub over it never touches the budget the others share:
 
-- *Toward a hub*, a stream holds at most one window of credit, and its
-  device's frames wait (the relay stops reading the device's socket) until
-  there is credit, budget, and one of the hub's 1,024 queue slots free.
+- *Toward a hub*, a stream holds at most one window of credit. A device's
+  frame is charged as soon as it is read, then waits (the relay stops
+  reading the device's socket) until there is credit and one of the hub's
+  1,024 queue slots free. The charge goes back when the frame is written to
+  the hub, or when the stream ends.
   Control frames toward a hub are bounded by count: at most an `Open`, a
   `Close` and one coalesced `Window` per stream, and one coalesced `Pong`. A
   hub that lets its queue fill anyway is dropped (4029).
 - *Toward a device*, a stream holds at most one window of credit. If taking
-  a frame would spend more than the relay's budget, the stream is closed
-  (4029) instead.
+  a frame would spend more than the hub's share or the relay's budget, the
+  stream is closed (4029) instead.
 - Every write to a hub or a device must finish within the write timeout
   (20 s): a hub that stops reading is dropped (4014); a device that stops
   reading loses its stream (4008).
 
-So the relay holds at most one window per stream and direction, and never
-more than its budget in all.
+So the relay holds at most one window per stream and direction (and one
+frame read from a device and waiting for credit), never more than a hub's
+share for one hub, and never more than its budget in all. A device message
+larger than `max_frame`, whole or in fragments, is refused at its frame
+header with 1009, so no socket buffers more than one frame.
 
 **Heartbeat.** The relay pings every `ping_interval_ms` and drops a hub
 it has heard nothing from for three intervals (4014). Hubs should ping too
@@ -195,6 +213,13 @@ the hub is connected and under its limits, the relay opens a stream to it
   `Close` becomes the device's WebSocket close code and reason;
 - a text message from the device closes the tunnel with 1003, and an empty
   binary message with 4000.
+
+**Hubs must time out unauthenticated tunnels.** Anyone who knows a
+`hub_id` can open streams to it, within the per-address and per-hub limits.
+A hub should close a stream whose device has not finished the end-to-end
+handshake, and then the hub's own pairing or device-token check, within a
+short timeout (the Rust client's `HubOptions::handshake_timeout`, 15 s,
+covers the handshake), so strangers cannot sit on its stream slots.
 
 When the hub is not connected, the WebSocket is accepted and closed at once
 with 4004, so browsers can read the reason. Requests refused before the
@@ -332,14 +357,15 @@ All configurable (see the README). The defaults:
 
 | Limit | Default |
 | --- | --- |
-| `max_frame` | 32 KiB (at least 17 KiB) |
-| `window` | 64 KiB of credit per stream and direction (at least `max_frame` + 5) |
-| buffered, relay-wide | 256 MiB |
+| `max_frame` | 17 KiB (17,408 bytes; at least that, at most 1 MiB) |
+| `window` | 64 KiB of credit per stream and direction (at least `max_frame` + 128) |
+| buffered, relay-wide | 160 MiB |
+| buffered, per hub | 4 MiB |
 | streams per hub | 256 |
-| hubs | 2,000 in all, 8 per address |
+| hubs | 1,000 in all, 8 per address |
 | hubs still authenticating | 256 |
-| tunnels | 8,000 in all, 128 per address |
-| TCP connections | 10,500 |
+| tunnels | 4,000 in all, 128 per address |
+| TCP connections | 5,500 in all; 256 per address, counted before any request (off behind a proxy that names the client) |
 | stream idle timeout | 300 s (answered pings count as activity) |
 | ping interval | 20 s (hubs dropped after 60 s of silence) |
 | write timeout | 20 s |
@@ -348,11 +374,13 @@ All configurable (see the README). The defaults:
 | hub connections | 30 a minute per address, bursts of 10 |
 | hub takeovers | 12 a minute per hub, bursts of 6 |
 | status lookups | 60 a minute per address, bursts of 20 |
-| new streams | 600 a minute per hub, bursts of 120 |
+| new streams | 600 a minute per address per hub, bursts of 120; ten times that per hub from every address |
 | pings | 10 at once per connection, then one a second |
 
-"Per address" means per IPv4 address, or per IPv6 /64. The defaults fit a
-relay on a machine with 1 GB of memory; the README explains how to scale
+"Per address" means per IPv4 address, or per IPv6 /64. Concurrency caps on
+IPv6 also count each /56 (twice the limit) and /48 (four times), so rotating
+through the /64s of one allocation buys little. The defaults fit a relay on
+a machine with 1 GB of memory; the README explains how to scale
 them. A relay is **one machine**: its routing table lives in memory, so two
 instances behind one name would each see only their own hubs.
 

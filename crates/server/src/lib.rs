@@ -79,11 +79,13 @@ pub async fn serve(
     serve_relay(listener, Relay::bound(config, bound), shutdown).await
 }
 
-/// A TCP connection that holds one of the relay's connection permits for
-/// as long as it is open, including after a WebSocket upgrade.
+/// A TCP connection that holds one of the relay's connection permits (and
+/// its peer address's, when counted) for as long as it is open, including
+/// after a WebSocket upgrade.
 struct Counted {
     stream: TcpStream,
     _permit: OwnedSemaphorePermit,
+    _per_ip: Option<limit::ConcurrencyGuard>,
 }
 
 impl AsyncRead for Counted {
@@ -160,10 +162,27 @@ async fn serve_relay(
             },
             _ = stopped(&mut stopping) => break,
         };
+        // Per peer address, before reading a byte: one address cannot hold
+        // every connection slot with sockets that never send a request. Not
+        // behind a proxy, where every peer is the proxy (the tunnel and hub
+        // caps, which read the proxy's header, apply there).
+        let per_ip = if relay.config.client_ip_header.is_none() && relay.config.max_connections_per_ip > 0 {
+            match relay.connections_per_ip.acquire(peer.ip()) {
+                Some(guard) => Some(guard),
+                None => {
+                    metrics::Metrics::inc(&relay.metrics.connections_refused_total);
+                    drop(stream);
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
         let _ = stream.set_nodelay(true);
         let io = TokioIo::new(Counted {
             stream,
             _permit: permit,
+            _per_ip: per_ip,
         });
         let app = app.clone();
         let header_timeout = relay.config.header_read_timeout;
@@ -174,7 +193,12 @@ async fn serve_relay(
                 app.clone().oneshot(request)
             });
             let mut builder = hyper::server::conn::http1::Builder::new();
-            builder.timer(TokioTimer::new()).header_read_timeout(header_timeout);
+            // A request's headers are small: cap what one connection may
+            // buffer before it is upgraded or answered.
+            builder
+                .timer(TokioTimer::new())
+                .header_read_timeout(header_timeout)
+                .max_buf_size(16 * 1024);
             let connection = builder.serve_connection(io, service).with_upgrades();
             tokio::pin!(connection);
             tokio::select! {

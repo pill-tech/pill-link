@@ -41,6 +41,7 @@ counters! {
     queue_overflows_total: "Hubs dropped for leaving more queued than the relay allows.",
     write_timeouts_total: "Hubs or streams dropped because a write to them timed out.",
     ping_floods_total: "Connections or streams closed for pinging too often.",
+    connections_refused_total: "TCP connections dropped at accept by the per-address cap.",
 }
 
 impl Metrics {

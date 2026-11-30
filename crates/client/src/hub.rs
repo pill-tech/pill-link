@@ -56,8 +56,15 @@ pub struct HubOptions {
     /// [`replaced_backoff`](Self::replaced_backoff) and connects again, so
     /// a rolling upgrade where the old process briefly reconnects does not
     /// take the new one down for good. Two processes sharing a key still
-    /// settle: each takeover counts against the one taken over.
+    /// settle: each takeover counts against the one taken over. A
+    /// connection that stayed up for
+    /// [`replaced_reset_after`](Self::replaced_reset_after) before being
+    /// taken over starts the count again, so takeovers months apart never
+    /// add up.
     pub stop_after_replaced: u32,
+    /// How long a connection must stay up for a takeover that ends it to
+    /// count as the first in a row.
+    pub replaced_reset_after: Duration,
     /// How long [`serve`] waits after being taken over before trying again.
     pub replaced_backoff: Duration,
 }
@@ -72,6 +79,7 @@ impl Default for HubOptions {
             write_timeout: Duration::from_secs(30),
             credit_timeout: Duration::from_secs(300),
             stop_after_replaced: 3,
+            replaced_reset_after: Duration::from_secs(300),
             replaced_backoff: Duration::from_secs(15),
         }
     }
@@ -741,6 +749,14 @@ impl PendingStream {
     }
 }
 
+/// The takeovers in a row after one more ended a connection that had been
+/// up for `up_for`: one that stayed up `reset_after` or longer starts the
+/// count again.
+fn takeovers_in_a_row(before: u32, up_for: Duration, reset_after: Duration) -> u32 {
+    let before = if up_for >= reset_after { 0 } else { before };
+    before.saturating_add(1)
+}
+
 /// Why [`serve`] returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServeEnd {
@@ -808,7 +824,7 @@ where
                 let why = connection.disconnect();
                 tracing::info!(code = why.as_ref().map(|d| d.code), "hub's relay connection ended");
                 if why.is_some_and(|d| d.code == close::REPLACED) {
-                    replaced += 1;
+                    replaced = takeovers_in_a_row(replaced, since.elapsed(), options.replaced_reset_after);
                     if replaced >= stop_after_replaced {
                         return ServeEnd::Replaced;
                     }
@@ -838,5 +854,28 @@ where
             _ = shutdown.changed() => return ServeEnd::Shutdown,
         }
         backoff = (backoff * 2).min(MAX);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn takeovers_months_apart_do_not_add_up() {
+        let reset = Duration::from_secs(300);
+        let quick = Duration::from_secs(5);
+        // Quick takeovers in a row add up...
+        let mut n = 0;
+        for expected in 1..=3 {
+            n = takeovers_in_a_row(n, quick, reset);
+            assert_eq!(n, expected);
+        }
+        // ...but one after a connection that stayed up starts again.
+        assert_eq!(takeovers_in_a_row(2, reset, reset), 1);
+        assert_eq!(takeovers_in_a_row(2, Duration::from_secs(90 * 24 * 3600), reset), 1);
+        assert_eq!(takeovers_in_a_row(2, reset - Duration::from_millis(1), reset), 3);
+        assert_eq!(takeovers_in_a_row(u32::MAX, quick, reset), u32::MAX);
+        assert_eq!(HubOptions::default().replaced_reset_after, reset);
     }
 }
