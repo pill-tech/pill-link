@@ -1,4 +1,5 @@
-//! `/v1/hub/connect`: a hub proves its key and carries its streams.
+//! `/v1/hub/connect/{hub_id}` (and the legacy `/v1/hub/connect`): a hub
+//! proves its key and carries its streams.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -6,14 +7,14 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, State};
+use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use pill_link_protocol::frame::{HEADER_LEN, data_cost};
-use pill_link_protocol::{Challenge, Frame, HubKey, HubMessage, PROTOCOL_VERSION, RelayMessage, close, unix_ms};
+use pill_link_protocol::{Challenge, Frame, HubId, HubKey, HubMessage, PROTOCOL_VERSION, RelayMessage, close, unix_ms};
 use rand_core::{OsRng, RngCore};
 use tokio::sync::{mpsc, oneshot};
 
@@ -36,13 +37,40 @@ pub(crate) fn tune(ws: WebSocketUpgrade, max_frame: usize) -> WebSocketUpgrade {
         .max_write_buffer_size(2 * (max_frame + HEADER_LEN) + 4096)
 }
 
+/// `/v1/hub/connect`: the legacy path, for hubs that do not name their id.
 pub(crate) async fn connect(
     State(relay): State<Arc<Relay>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let ip = client_ip(&relay.config, &headers, peer);
+    upgrade(relay, peer, &headers, ws, None)
+}
+
+/// `/v1/hub/connect/{hub_id}`: the hub names its id up front (so a relay
+/// can route it before reading a byte), and must then prove the key that id
+/// is derived from.
+pub(crate) async fn connect_as(
+    State(relay): State<Arc<Relay>>,
+    Path(raw): Path<String>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let Ok(hub_id) = HubId::parse(&raw) else {
+        return (StatusCode::BAD_REQUEST, "bad hub id").into_response();
+    };
+    upgrade(relay, peer, &headers, ws, Some(hub_id))
+}
+
+fn upgrade(
+    relay: Arc<Relay>,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    ws: WebSocketUpgrade,
+    expected: Option<HubId>,
+) -> Response {
+    let ip = client_ip(&relay.config, headers, peer);
     if !relay.rate_hub_connect.check(&ip) {
         Metrics::inc(&relay.metrics.rate_limited_total);
         return (StatusCode::TOO_MANY_REQUESTS, "too many hub connection attempts").into_response();
@@ -62,7 +90,7 @@ pub(crate) async fn connect(
     tune(ws, relay.config.max_frame as usize)
         .max_message_size(max)
         .max_frame_size(max)
-        .on_upgrade(move |socket| run(relay, socket, ip, pending))
+        .on_upgrade(move |socket| run(relay, socket, ip, pending, expected))
 }
 
 async fn bye(socket: &mut WebSocket, limit: Duration, code: u16, reason: &str) {
@@ -79,7 +107,11 @@ async fn bye(socket: &mut WebSocket, limit: Duration, code: u16, reason: &str) {
     let _ = tokio::time::timeout(limit, socket.send(close)).await;
 }
 
-async fn authenticate(relay: &Relay, socket: &mut WebSocket) -> Result<HubKey, (u16, String)> {
+async fn authenticate(
+    relay: &Relay,
+    socket: &mut WebSocket,
+    expected: Option<&HubId>,
+) -> Result<HubKey, (u16, String)> {
     let mut challenge = Challenge::random(unix_ms());
     let text = serde_json::to_string(&challenge.message()).map_err(|e| (close::INTERNAL, e.to_string()))?;
     socket
@@ -99,16 +131,22 @@ async fn authenticate(relay: &Relay, socket: &mut WebSocket) -> Result<HubKey, (
     }
     let HubMessage::Auth(auth) =
         serde_json::from_str::<HubMessage>(answer.as_str()).map_err(|_| (close::PROTOCOL, "expected auth".into()))?;
-    challenge
+    let key = challenge
         .verify(&auth, &relay.origin, unix_ms(), &relay.auth_policy)
-        .map_err(|err| (close::AUTH_FAILED, err.to_string()))
+        .map_err(|err| (close::AUTH_FAILED, err.to_string()))?;
+    // A proof for one key cannot register under another hub's id.
+    if expected.is_some_and(|id| key.hub_id() != *id) {
+        return Err((close::AUTH_FAILED, "the key is not the hub id in the path".into()));
+    }
+    Ok(key)
 }
 
-async fn run(relay: Arc<Relay>, mut socket: WebSocket, ip: IpAddr, pending: PendingAuthGuard) {
+async fn run(relay: Arc<Relay>, mut socket: WebSocket, ip: IpAddr, pending: PendingAuthGuard, expected: Option<HubId>) {
     let _connection = relay.connection_guard();
     let limit = relay.config.write_timeout;
     // The whole exchange, writes included, is bounded by the auth timeout.
-    let key = match tokio::time::timeout(relay.config.auth_timeout, authenticate(&relay, &mut socket)).await {
+    let auth = authenticate(&relay, &mut socket, expected.as_ref());
+    let key = match tokio::time::timeout(relay.config.auth_timeout, auth).await {
         Ok(Ok(key)) => key,
         Ok(Err((code, reason))) => {
             drop(pending);
@@ -349,7 +387,10 @@ async fn read_loop(
                 return (close::PROTOCOL, "unexpected text frame".into());
             }
             // The WebSocket layer answers these itself, one pong at a time;
-            // they count against the same budget.
+            // they count against the same budget. A hub's heartbeat is one
+            // of these (an RFC 6455 ping, so a relay in a hibernating
+            // Durable Object is never woken by it): like any message it
+            // restarts the silence timeout above.
             Message::Ping(_) => {
                 if !pings.allow(Instant::now()) {
                     Metrics::inc(&relay.metrics.ping_floods_total);

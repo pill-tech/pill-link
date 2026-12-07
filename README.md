@@ -18,8 +18,8 @@ command (see [Self-hosting](#self-hosting)).
 
 ## How it works
 
-1. **The hub dials out.** `pill-hub` opens one WebSocket to `wss://pill.link/v1/hub/connect` and
-   proves it holds its Ed25519 key by signing a fresh challenge together with the relay origin it
+1. **The hub dials out.** `pill-hub` opens one WebSocket to
+   `wss://pill.link/v1/hub/connect/<hub_id>` and proves it holds its Ed25519 key by signing a fresh challenge together with the relay origin it
    dialed (`https://pill.link`), so the proof is no good at any other relay. The relay routes it by
    `hub_id`, a short digest of that key.
 2. **A screen opens a tunnel.** A paired screen (or a node) opens
@@ -225,7 +225,7 @@ All settings come from environment variables; `pill-link --help` lists them.
 | `GET /v1/hub/{hub_id}/status` | `{"online":bool}`, rate-limited |
 | `GET /pair/{hub_id}` | where pairing links land (the `#k=…&t=…` fragment never reaches the relay) |
 | `GET /metrics` | Prometheus text, with the bearer token only |
-| `WS /v1/hub/connect` | hubs |
+| `WS /v1/hub/connect/{hub_id}` | hubs (the legacy `/v1/hub/connect` still works here, for older hubs) |
 | `WS /v1/tunnel/{hub_id}` | screens and nodes |
 
 ## Development
@@ -235,7 +235,11 @@ cargo test --workspace                   # unit and end-to-end tests over loopba
 cargo clippy --workspace --all-targets -- -D warnings
 (cd web && npm ci && npm run typecheck && npm test)
 ./scripts/interop.sh                     # the TypeScript client through a real relay to a Rust hub
+./scripts/interop-cf.sh                  # the same, and more, through the Cloudflare relay in workerd
 ```
+
+`cf/` is the same relay on Cloudflare Workers + Durable Objects (WebSocket Hibernation), which
+hosts `pill.link`; this Rust relay stays the self-hosted one. See [`cf/README.md`](cf/README.md).
 
 The end-to-end tests run the real relay with real hubs and devices. They include one that records
 every byte on the wire through a TCP proxy, unmasks each WebSocket frame, and checks that no

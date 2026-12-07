@@ -1,4 +1,4 @@
-use pill_link_protocol::{HUB_CONNECT_PATH, HubId, canonical_origin, tunnel_path};
+use pill_link_protocol::{HubId, canonical_origin, hub_connect_path, tunnel_path};
 
 use crate::ClientError;
 
@@ -31,9 +31,12 @@ pub(crate) fn relay_origin(relay: &str) -> Result<String, ClientError> {
     canonical_origin(&ws_base(relay)?).map_err(|e| ClientError::BadUrl(e.to_string()))
 }
 
-/// Where a hub connects: `wss://<relay>/v1/hub/connect`.
-pub fn hub_connect_url(relay: &str) -> Result<String, ClientError> {
-    Ok(format!("{}{HUB_CONNECT_PATH}", ws_base(relay)?))
+/// Where the hub `hub_id` connects: `wss://<relay>/v1/hub/connect/<hub_id>`.
+/// The id routes the connection (a relay may hand it to the one place that
+/// holds that hub's state before reading a byte); the hub still proves its
+/// key, bound to the relay's origin, never to this path.
+pub fn hub_connect_url(relay: &str, hub_id: &HubId) -> Result<String, ClientError> {
+    Ok(format!("{}{}", ws_base(relay)?, hub_connect_path(hub_id)))
 }
 
 /// Where a device opens a tunnel to `hub_id`: `wss://<relay>/v1/tunnel/<hub_id>`.
@@ -54,9 +57,18 @@ mod tests {
             ws_base("wss://relay.example.com/base").unwrap(),
             "wss://relay.example.com/base"
         );
+        let id = HubId::parse(&"b".repeat(32)).unwrap();
         assert_eq!(
-            hub_connect_url("https://pill.link").unwrap(),
-            "wss://pill.link/v1/hub/connect"
+            hub_connect_url("https://pill.link", &id).unwrap(),
+            format!("wss://pill.link/v1/hub/connect/{id}")
+        );
+        assert_eq!(
+            hub_connect_url("http://127.0.0.1:8787/", &id).unwrap(),
+            format!("ws://127.0.0.1:8787/v1/hub/connect/{id}")
+        );
+        assert_eq!(
+            tunnel_url("https://pill.link", &id).unwrap(),
+            format!("wss://pill.link/v1/tunnel/{id}")
         );
     }
 

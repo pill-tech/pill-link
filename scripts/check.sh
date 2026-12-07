@@ -23,6 +23,12 @@ step "web: typecheck and tests"
 step "interop: TypeScript client through a real relay to a Rust hub"
 ./scripts/interop.sh
 
+step "cf: typecheck, tests, bundle"
+(cd cf && npm ci --no-audit --no-fund && npm run typecheck && npm test && npx wrangler deploy --dry-run --outdir dist)
+
+step "interop: through the Cloudflare relay in workerd"
+./scripts/interop-cf.sh
+
 if [ "${1:-}" = "--docker" ]; then
   step "docker image"
   docker build -q -t pill-link:check .
