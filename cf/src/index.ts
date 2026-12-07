@@ -82,8 +82,16 @@ async function route(request: Request, env: Env): Promise<Response> {
     if (!(await allowed(env.STATUS_LIMITER, request))) return json({ error: "rate limited" }, 429, cors);
     const hubId = parts[3] ?? "";
     if (!isHubId(hubId)) return json({ error: "bad hub id" }, 400, cors);
-    const answer = await stub(env, hubId).fetch(`https://do/v1/hub/${hubId}/status`);
-    return json(await answer.json(), 200, cors);
+    // A reset or overloaded object must still answer with CORS, or browsers
+    // report a CORS error instead of the outage.
+    try {
+      const answer = await stub(env, hubId).fetch(`https://do/v1/hub/${hubId}/status`);
+      if (!answer.ok) throw new Error(`status ${answer.status}`);
+      const body = (await answer.json()) as { online?: unknown };
+      return json({ online: body.online === true }, 200, cors);
+    } catch {
+      return json({ error: "relay unavailable" }, 503, cors);
+    }
   }
 
   // WS /v1/hub/connect/{hub_id}, and the legacy path without one.

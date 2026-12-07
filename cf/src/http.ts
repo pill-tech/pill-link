@@ -18,7 +18,7 @@ export function json(body: unknown, status = 200, headers: Record<string, string
 
 /** Headers on every plain HTTP answer (never on a 101, which has its own). */
 export function withSecurityHeaders(response: Response, https: boolean): Response {
-  if (response.status === 101 || response.webSocket) return response;
+  if (response.status === 101) return response;
   const out = new Response(response.body, response);
   out.headers.set("X-Content-Type-Options", "nosniff");
   out.headers.set("Referrer-Policy", "no-referrer");
