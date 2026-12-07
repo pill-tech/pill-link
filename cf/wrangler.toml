@@ -42,5 +42,11 @@ name = "STATUS_LIMITER"
 namespace_id = "7103"
 simple = { limit = 60, period = 60 }
 
+# Zero telemetry: no Workers Logs. Invocation logs would keep every request's
+# URL (full hub ids included) at Cloudflare for days.
 [observability]
-enabled = true
+enabled = false
+
+[observability.logs]
+enabled = false
+invocation_logs = false

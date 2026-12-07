@@ -5,6 +5,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export RUSTFLAGS="-D warnings"
+# Zero telemetry: wrangler's usage metrics are on unless turned off.
+export WRANGLER_SEND_METRICS=false
 
 step() { printf '\n== %s\n' "$*"; }
 
