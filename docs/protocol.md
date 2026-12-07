@@ -60,8 +60,10 @@ self-hosted Rust relay, so hubs from before this change keep working
 against it; there, the id is taken from the proof alone. A relay that
 routes by id before it reads anything (the Cloudflare relay in `cf/`)
 refuses the legacy path with HTTP 400 and a message saying to upgrade.
-Current clients (`pill-link-client` 0.1.0 and later in this repository)
-always dial the path with the id.
+Clients built from commit `81f7b3e` of this repository on always dial
+the path with the id (the crate version did not change with it). They
+have no fallback to the legacy path, so they cannot reach a self-hosted
+relay built before that commit (404).
 
 ### Authentication
 
@@ -209,7 +211,10 @@ So the relay holds at most one window per stream and direction (and one
 frame read from a device and waiting for credit), never more than a hub's
 share for one hub, and never more than its budget in all. A device message
 larger than `max_frame`, whole or in fragments, is refused at its frame
-header with 1009, so no socket buffers more than one frame.
+header with 1009, so no socket buffers more than one frame. (The Rust
+relay. On the Durable Objects relay the runtime takes a whole message, up
+to its own 32 MiB limit, before the object can refuse it: see
+[below](#relays-on-cloudflare-durable-objects).)
 
 **Heartbeat.** A hub sends an **RFC 6455 WebSocket ping** (opcode 0x9)
 carrying an 8-byte random nonce every `ping_interval_ms`, never a binary
@@ -233,8 +238,9 @@ frames stay part of the protocol in both directions: every relay and hub
 answers a `Ping` frame with a `Pong`.
 
 Hubs from before this change send binary `Ping` frames as their
-heartbeat. They keep working against both relays (each answers them), but
-on the Durable Objects relay every such frame wakes the hub's object.
+heartbeat, and dial the legacy path. They keep working against the Rust
+relay. They cannot reach the Durable Objects relay at all, which answers
+the legacy path with HTTP 400; upgrade them first.
 
 ## Device tunnel (`/v1/tunnel/{hub_id}`)
 
@@ -432,27 +438,45 @@ API**. What it changes for peers:
 
 - **The hub must dial `/v1/hub/connect/<hub_id>`**: the object is picked
   by the path. The legacy path answers HTTP 400.
-- **The relay never pings a hub, and never arms a recurring timer.** An
-  idle hub with idle tunnels lets its object hibernate: no wakes, no
-  duration billed. The hub's RFC 6455 pings are answered by the edge
-  without waking it (above). The only alarm is a one-shot auth timeout
-  (10 s) while a hub has not answered its challenge, cleared once it has.
+- **The relay never pings an idle hub, and never arms a recurring
+  timer.** An idle hub with idle tunnels lets its object hibernate: no
+  wakes, no duration billed. The hub's RFC 6455 pings are answered by the
+  edge without waking it (above). Alarms are one-shot: a hub's 10 s auth
+  timeout, a liveness probe, and the expiry of the hub's takeover bucket.
+- **A quiet hub is probed when someone needs it.** The edge answering
+  the heartbeat means the object cannot tell a live quiet hub from one
+  that vanished without closing. When a tunnel opens or the hub's status
+  is asked and the hub has sent nothing for `ping_interval_ms`, the relay
+  sends it a `Ping` frame; a hub that sends nothing within 10 s gets
+  `bye` 4014 ("no heartbeat") and its tunnels 4012. The status answer that
+  triggered the probe still says online.
 - **Browsers may keep a tunnel warm with the text message `ping`**: the
   edge answers `pong` without waking the object
   (`setWebSocketAutoResponse`). Any other text closes the tunnel (1003), as
   on the Rust relay. The Rust relay does not answer `ping` text (1003), so
   only send it to a relay known to be the Cloudflare one.
-- **Flow control is the same on the wire.** Device frames that arrive
-  without credit wait in the object's memory (at most 1 MiB per stream and
-  4 MiB per hub; past that the stream is closed with 4029) instead of
-  being held back over TCP, which a Worker cannot do; a pending stall timer
-  (the idle timeout, 4008) keeps the object from hibernating while any
-  wait. Credit for hub → device data is handed back once it has been
-  written to the device socket, coalesced into one `Window` per half
-  window.
+- **Flow control is the same on the wire, and so is backpressure.**
+  Credit for hub → device data comes back only as the bytes leave the
+  device socket's send buffer (`bufferedAmount`), coalesced into one
+  `Window` per half window, so a device that stops reading holds at most
+  one window, and loses its stream (4008, "the device is not reading")
+  when nothing drains for the write timeout (20 s). Device frames that
+  arrive without credit, or while the hub socket has 1 MiB unsent, wait
+  in the object's memory instead of being held back over TCP, which a
+  Worker cannot do: at most 1 MiB per stream, and 4 MiB for everything
+  held for one hub in both directions (past that, 4029). A hub that
+  grants nothing for the idle timeout loses the stream (4008); a hub
+  socket that drains nothing for the write timeout is dropped (4014).
+  While anything is in flight a short timer watches it, which also keeps
+  the object from hibernating with data in memory.
+- **Messages are taken whole first.** The runtime receives a WebSocket
+  message (up to its own limit, 32 MiB) before the object sees it, so a
+  device message over `max_frame` is refused with 1009 after it has been
+  read, not at its header. The object holds it only while it decides.
 - **What it cannot see:** RFC 6455 pings and pongs (the edge answers
-  them), and a peer that vanishes without closing its TCP connection
-  until the edge notices. It keeps no idle timeout for quiet tunnels.
+  them), and a device that vanishes without closing its TCP connection,
+  until the edge notices (a hub is probed, above). It keeps no idle
+  timeout for quiet tunnels.
 - `/healthz` answers `{"ok":true,"protocol":1,"version":"0.1.0"}` (no
   counts: no single place holds them), and there is no `/metrics`.
 
@@ -486,8 +510,15 @@ network):**
 - *Availability*: the relay can refuse, delay or drop traffic. Pill keeps
   Tailscale and direct addresses as other ways in.
 - *Metadata*: the relay sees which `hub_id`s are online, when devices
-  connect to them, from which addresses, and how much they send. It logs
-  only short id prefixes, and it stores nothing on disk.
+  connect to them, from which addresses, and how much they send. The Rust
+  relay logs only short id prefixes and stores nothing on disk. The
+  Cloudflare relay writes no logs of its own and has Workers Logs turned
+  off, but it does keep, per `hub_id`, a Durable Object (named by the
+  id) whose storage holds the hub's takeover rate-limit bucket (a count
+  and a time) until it is full again, about 30 s after the hub's last
+  connection, plus pending one-shot alarms. Cloudflare itself sees every
+  request (full hub ids in URLs) and may keep platform logs and analytics
+  outside the relay's control.
 - *Device authentication*: the handshake authenticates the hub only. The hub
   authenticates devices inside the stream with Pill's own pairing and device
   tokens (bound to `session_id` if it wishes), exactly as it does on any

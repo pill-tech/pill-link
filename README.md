@@ -45,8 +45,11 @@ The relay is treated as **hostile**. Even if it is compromised, it cannot:
 - open old recorded traffic later, because every stream has its own ephemeral keys.
 
 What it can do: refuse or delay service, and see metadata. That means which hub ids are online,
-when screens connect, from which addresses, and how much data moves. It stores nothing on disk and
-logs only short id prefixes, never payloads or tokens.
+when screens connect, from which addresses, and how much data moves. The self-hosted relay stores
+nothing on disk and logs only short id prefixes, never payloads or tokens. The Cloudflare relay that
+hosts `pill.link` (`cf/`) writes no logs and has Workers Logs off, but keeps a small per-hub rate
+limit record for about 30 s after a hub connects, and Cloudflare itself sees every request: see
+the [threat model](docs/protocol.md#threat-model).
 
 Screens are authenticated by the hub inside the tunnel, with Pill's own pairing and device
 tokens, exactly as on any other connection. See [docs/protocol.md](docs/protocol.md#threat-model)
