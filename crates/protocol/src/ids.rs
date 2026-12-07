@@ -236,4 +236,18 @@ mod tests {
         assert!(HubId::parse("../../../../../../etc/passwd/xx").is_err());
         assert!(HubId::parse(&"a".repeat(32)).is_ok());
     }
+
+    #[test]
+    fn off_curve_keys_are_refused_as_the_cf_relay_does() {
+        // The same table as cf/test/auth.test.ts: y = n (x sign 0) is a
+        // point on Ed25519 for exactly these n in 2..40.
+        const ON: [u8; 25] = [
+            3, 4, 5, 6, 9, 10, 14, 15, 16, 18, 19, 21, 23, 24, 25, 26, 27, 28, 29, 30, 32, 33, 35, 37, 39,
+        ];
+        for y in 2u8..40 {
+            let mut bytes = [0u8; 32];
+            bytes[0] = y;
+            assert_eq!(HubKey::from_bytes(&bytes).is_ok(), ON.contains(&y), "y = {y}");
+        }
+    }
 }

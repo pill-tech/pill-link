@@ -215,7 +215,7 @@ impl HubConnection {
         options: HubOptions,
     ) -> Result<Self, ClientError> {
         tls_init();
-        let url = hub_connect_url(relay)?;
+        let url = hub_connect_url(relay, &identity.hub_id())?;
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_WS_MESSAGE))
             .max_frame_size(Some(MAX_WS_MESSAGE));
@@ -423,7 +423,25 @@ async fn write<S>(sink: &mut S, frame: &Frame, limit: Duration) -> Result<(), (u
 where
     S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
 {
-    match tokio::time::timeout(limit, sink.send(Message::Binary(frame.encode()))).await {
+    send_message(sink, Message::Binary(frame.encode()), limit).await
+}
+
+/// The hub's heartbeat: an RFC 6455 WebSocket ping carrying an 8-byte
+/// nonce, never a binary `Frame::Ping`. The relay's WebSocket layer answers
+/// it with a pong on its own (tokio-tungstenite on a self-hosted relay, the
+/// edge itself on Cloudflare), so a relay that keeps its hubs in hibernating
+/// Durable Objects is never woken by an idle hub. The pong counts as hearing
+/// from the relay (`Reader::run`).
+fn heartbeat_ping() -> Message {
+    Message::Ping(OsRng.next_u64().to_be_bytes().to_vec().into())
+}
+
+/// Sends one message, giving up after `limit`.
+async fn send_message<S>(sink: &mut S, message: Message, limit: Duration) -> Result<(), (u16, String)>
+where
+    S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    match tokio::time::timeout(limit, sink.send(message)).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(err)) => Err((1006, err.to_string())),
         Err(_) => Err((close::HEARTBEAT_TIMEOUT, "writing to the relay timed out".into())),
@@ -500,8 +518,7 @@ async fn write_loop<S>(
                     end(&ended_tx, close::HEARTBEAT_TIMEOUT, "the relay stopped answering");
                     break;
                 }
-                let frame = Frame::Ping { nonce: OsRng.next_u64() };
-                if let Err((code, reason)) = write(&mut sink, &frame, write_timeout).await {
+                if let Err((code, reason)) = send_message(&mut sink, heartbeat_ping(), write_timeout).await {
                     end(&ended_tx, code, reason);
                     break;
                 }
@@ -561,6 +578,9 @@ impl Reader {
                     end(&self.ended, code, reason);
                     break;
                 }
+                // Pongs to the heartbeat (and the relay's own WebSocket
+                // pings, which the WebSocket layer answers) only show the
+                // relay is there: `last_seen` moved above.
                 Some(Ok(_)) => continue,
                 Some(Err(err)) => {
                     end(&self.ended, 1006, err.to_string());
@@ -860,6 +880,15 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_heartbeat_is_an_rfc6455_ping_with_a_fresh_nonce() {
+        let (Message::Ping(a), Message::Ping(b)) = (heartbeat_ping(), heartbeat_ping()) else {
+            panic!("the heartbeat must be a WebSocket ping, not a binary frame");
+        };
+        assert_eq!((a.len(), b.len()), (8, 8));
+        assert_ne!(a, b);
+    }
 
     #[test]
     fn takeovers_months_apart_do_not_add_up() {

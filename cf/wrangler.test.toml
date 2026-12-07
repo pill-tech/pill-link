@@ -1,0 +1,27 @@
+# Local tests only (scripts/interop-cf.sh): the production config with short
+# timeouts and a small stream cap, so stalls, probes and caps can be tested
+# in seconds, and without the edge rate limits (a test suite opens far more
+# connections a minute from one address than any real client).
+name = "pill-link-test"
+main = "src/index.ts"
+compatibility_date = "2026-11-20"
+workers_dev = false
+
+[vars]
+PILL_LINK_PUBLIC_URL = "http://127.0.0.1:18787"
+PILL_LINK_APP_URL = "https://app.pill.link"
+PILL_LINK_PING_INTERVAL_MS = "3000"
+PILL_LINK_IDLE_TIMEOUT_MS = "4000"
+PILL_LINK_WRITE_TIMEOUT_MS = "4000"
+PILL_LINK_MAX_STREAMS = "8"
+
+[[durable_objects.bindings]]
+name = "HUB_RELAY"
+class_name = "HubRelay"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["HubRelay"]
+
+[observability]
+enabled = false

@@ -18,8 +18,8 @@ command (see [Self-hosting](#self-hosting)).
 
 ## How it works
 
-1. **The hub dials out.** `pill-hub` opens one WebSocket to `wss://pill.link/v1/hub/connect` and
-   proves it holds its Ed25519 key by signing a fresh challenge together with the relay origin it
+1. **The hub dials out.** `pill-hub` opens one WebSocket to
+   `wss://pill.link/v1/hub/connect/<hub_id>` and proves it holds its Ed25519 key by signing a fresh challenge together with the relay origin it
    dialed (`https://pill.link`), so the proof is no good at any other relay. The relay routes it by
    `hub_id`, a short digest of that key.
 2. **A screen opens a tunnel.** A paired screen (or a node) opens
@@ -45,8 +45,11 @@ The relay is treated as **hostile**. Even if it is compromised, it cannot:
 - open old recorded traffic later, because every stream has its own ephemeral keys.
 
 What it can do: refuse or delay service, and see metadata. That means which hub ids are online,
-when screens connect, from which addresses, and how much data moves. It stores nothing on disk and
-logs only short id prefixes, never payloads or tokens.
+when screens connect, from which addresses, and how much data moves. The self-hosted relay stores
+nothing on disk and logs only short id prefixes, never payloads or tokens. The Cloudflare relay that
+hosts `pill.link` (`cf/`) writes no logs and has Workers Logs off, but keeps a small per-hub rate
+limit record for about 30 s after a hub connects, and Cloudflare itself sees every request: see
+the [threat model](docs/protocol.md#threat-model).
 
 Screens are authenticated by the hub inside the tunnel, with Pill's own pairing and device
 tokens, exactly as on any other connection. See [docs/protocol.md](docs/protocol.md#threat-model)
@@ -225,7 +228,7 @@ All settings come from environment variables; `pill-link --help` lists them.
 | `GET /v1/hub/{hub_id}/status` | `{"online":bool}`, rate-limited |
 | `GET /pair/{hub_id}` | where pairing links land (the `#k=…&t=…` fragment never reaches the relay) |
 | `GET /metrics` | Prometheus text, with the bearer token only |
-| `WS /v1/hub/connect` | hubs |
+| `WS /v1/hub/connect/{hub_id}` | hubs (the legacy `/v1/hub/connect` still works here, for older hubs) |
 | `WS /v1/tunnel/{hub_id}` | screens and nodes |
 
 ## Development
@@ -235,7 +238,11 @@ cargo test --workspace                   # unit and end-to-end tests over loopba
 cargo clippy --workspace --all-targets -- -D warnings
 (cd web && npm ci && npm run typecheck && npm test)
 ./scripts/interop.sh                     # the TypeScript client through a real relay to a Rust hub
+./scripts/interop-cf.sh                  # the same, and more, through the Cloudflare relay in workerd
 ```
+
+`cf/` is the same relay on Cloudflare Workers + Durable Objects (WebSocket Hibernation), which
+hosts `pill.link`; this Rust relay stays the self-hosted one. See [`cf/README.md`](cf/README.md).
 
 The end-to-end tests run the real relay with real hubs and devices. They include one that records
 every byte on the wire through a TCP proxy, unmasks each WebSocket frame, and checks that no

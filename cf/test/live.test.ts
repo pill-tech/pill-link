@@ -1,0 +1,599 @@
+// The Cloudflare relay (cf/, under `wrangler dev` / workerd) end to end,
+// beyond what web/test/live.test.ts covers. Run by scripts/interop-cf.sh,
+// which starts the relay and a real Rust echo hub and sets:
+//   PILL_LINK_LIVE_RELAY    http://127.0.0.1:<port>
+//   PILL_LINK_LIVE_HUB_KEY  the echo hub's key
+//   PILL_LINK_LIVE_CF=1
+//   PILL_LINK_LIVE_{PING,IDLE,WRITE}_MS, PILL_LINK_LIVE_MAX_STREAMS
+//                           what cf/wrangler.test.toml sets
+// PILL_LINK_LIVE_SLOW=1 adds the slower tests (idle hub, hibernation round trip).
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { PillLinkTunnel } from "../../web/src/tunnel.ts";
+import { decodeHubKey, hubIdFromKeyBytes } from "../src/auth.ts";
+import { dataCost } from "../src/frame.ts";
+import { type Peer, RawWebSocket, newHubKeys, rawDevice, rawHub, wsBase } from "./peers.ts";
+
+const relay = process.env.PILL_LINK_LIVE_RELAY ?? "";
+const hubKey = process.env.PILL_LINK_LIVE_HUB_KEY ?? "";
+const live = { skip: !relay || !hubKey || process.env.PILL_LINK_LIVE_CF !== "1" ? "scripts/interop-cf.sh runs these" : false };
+const slow = { skip: live.skip || (process.env.PILL_LINK_LIVE_SLOW !== "1" ? "set PILL_LINK_LIVE_SLOW=1" : false) };
+const text = new TextDecoder();
+const WINDOW = 65536;
+const PING_MS = Number(process.env.PILL_LINK_LIVE_PING_MS ?? 20_000);
+const IDLE_MS = Number(process.env.PILL_LINK_LIVE_IDLE_MS ?? 300_000);
+const WRITE_MS = Number(process.env.PILL_LINK_LIVE_WRITE_MS ?? 20_000);
+const MAX_STREAMS = Number(process.env.PILL_LINK_LIVE_MAX_STREAMS ?? 256);
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function echoHubId(): Promise<string> {
+  return hubIdFromKeyBytes(decodeHubKey(hubKey)!);
+}
+
+function securityHeaders(response: Response): void {
+  assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(response.headers.get("referrer-policy"), "no-referrer");
+  assert.equal(response.headers.get("x-frame-options"), "DENY");
+  // Plain http in local dev: no HSTS.
+  assert.equal(response.headers.get("strict-transport-security"), null);
+}
+
+test("GET / and /healthz", live, async () => {
+  const root = await fetch(`${relay}/`);
+  assert.equal(root.status, 200);
+  assert.match(await root.text(), /^pill-link relay/);
+  securityHeaders(root);
+
+  const health = await fetch(`${relay}/healthz`);
+  assert.equal(health.status, 200);
+  assert.equal(await health.text(), `{"ok":true,"protocol":1,"version":"0.1.0"}`);
+  assert.equal(health.headers.get("cache-control"), "no-store");
+  securityHeaders(health);
+
+  const missing = await fetch(`${relay}/metrics`);
+  assert.equal(missing.status, 404);
+  securityHeaders(missing);
+});
+
+test("/pair/{hub_id} redirects to the app with the relay and hub", live, async () => {
+  const id = await echoHubId();
+  const response = await fetch(`${relay}/pair/${id}`, { redirect: "manual" });
+  assert.equal(response.status, 303);
+  assert.equal(
+    response.headers.get("location"),
+    `https://app.pill.link?relay=${encodeURIComponent(relay).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)}&hub=${id}`,
+  );
+  assert.equal(
+    response.headers.get("content-security-policy"),
+    "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  );
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  securityHeaders(response);
+
+  const bad = await fetch(`${relay}/pair/NOPE`, { redirect: "manual" });
+  assert.equal(bad.status, 400);
+  assert.equal(await bad.text(), "bad hub id");
+});
+
+test("/v1/hub/{hub_id}/status says online and offline", live, async () => {
+  const online = await fetch(`${relay}/v1/hub/${await echoHubId()}/status`);
+  assert.equal(online.status, 200);
+  assert.deepEqual(await online.json(), { online: true });
+  assert.equal(online.headers.get("access-control-allow-origin"), "*");
+  assert.equal(online.headers.get("cache-control"), "no-store");
+  securityHeaders(online);
+
+  const other = await newHubKeys();
+  const offline = await fetch(`${relay}/v1/hub/${other.hubId}/status`);
+  assert.deepEqual(await offline.json(), { online: false });
+
+  const bad = await fetch(`${relay}/v1/hub/NOPE/status`);
+  assert.equal(bad.status, 400);
+  assert.deepEqual(await bad.json(), { error: "bad hub id" });
+  assert.equal(bad.headers.get("access-control-allow-origin"), "*");
+});
+
+test("the legacy connect path, and connect paths without a valid id, are refused before the upgrade", live, async () => {
+  const legacy = await fetch(`${relay}/v1/hub/connect`);
+  assert.equal(legacy.status, 400);
+  assert.match(await legacy.text(), /\/v1\/hub\/connect\/\{hub_id\}/);
+  for (const path of ["/v1/hub/connect/NOPE", "/v1/tunnel/NOPE", `/v1/hub/connect/${"1".repeat(32)}`]) {
+    const response = await fetch(`${relay}${path}`);
+    assert.equal(response.status, 400, path);
+  }
+  const notUpgrade = await fetch(`${relay}/v1/tunnel/${await echoHubId()}`);
+  assert.equal(notUpgrade.status, 426);
+  // An old hub dialing the legacy path as a WebSocket never gets upgraded.
+  const old = new WebSocket(`${wsBase(relay)}/v1/hub/connect`);
+  const outcome = await new Promise<string>((resolve) => {
+    old.addEventListener("open", () => resolve("open"));
+    old.addEventListener("error", () => resolve("refused"));
+  });
+  assert.equal(outcome, "refused");
+});
+
+test("a hub proves its key and is welcomed with the relay's limits", live, async () => {
+  const keys = await newHubKeys();
+  const { hub, answer, challenge } = await rawHub(relay, keys);
+  assert.equal(challenge.t, "challenge");
+  assert.equal(challenge.v, 1);
+  assert.equal(typeof challenge.ts, "number");
+  assert.deepEqual(answer, {
+    t: "welcome",
+    v: 1,
+    hub_id: keys.hubId,
+    replaced: false,
+    limits: { max_frame: 17408, window: 65536, max_streams: MAX_STREAMS, ping_interval_ms: PING_MS, idle_timeout_ms: IDLE_MS },
+  });
+  const status = await fetch(`${relay}/v1/hub/${keys.hubId}/status`);
+  assert.deepEqual(await status.json(), { online: true });
+  hub.ws.close(1000);
+  await hub.closed;
+});
+
+test("wrong keys, origins and clocks are refused with 4001", live, async () => {
+  const keys = await newHubKeys();
+  const other = await newHubKeys();
+  const cases: [Parameters<typeof rawHub>[2], RegExp][] = [
+    [{ pathId: other.hubId }, /the key is not the hub id in the path/],
+    [{ origin: "https://evil.example" }, /signed for another relay/],
+    [{ tsShift: -10 * 60 * 1000 }, /timestamp/],
+  ];
+  for (const [options, reason] of cases) {
+    const { hub, answer } = await rawHub(relay, keys, options);
+    assert.equal(answer?.t, "bye", JSON.stringify(answer));
+    assert.equal(answer?.code, 4001);
+    assert.match(String(answer?.reason), reason);
+    assert.equal((await hub.closed).code, 4001);
+  }
+  // Signed by one key while claiming another.
+  const forged = await rawHub(relay, { ...keys, privateKey: other.privateKey });
+  assert.equal(forged.answer?.code, 4001);
+  assert.equal(forged.answer?.reason, "bad signature");
+  assert.deepEqual(await (await fetch(`${relay}/v1/hub/${keys.hubId}/status`)).json(), { online: false });
+});
+
+test("a hub that does not answer its challenge is dropped after the auth timeout", live, async () => {
+  const keys = await newHubKeys();
+  const started = Date.now();
+  const { hub } = await rawHub(relay, keys, { answer: false });
+  const bye = await hub.nextJson(20_000);
+  const waited = Date.now() - started;
+  assert.deepEqual(bye, { t: "bye", code: 4001, reason: "no answer to the challenge" });
+  assert.equal((await hub.closed).code, 4001);
+  assert.ok(waited >= 8_500 && waited < 15_000, `${waited} ms`);
+});
+
+test("takeover: the old hub gets bye 4013, its tunnels 4012, the new one replaced:true", live, async () => {
+  const keys = await newHubKeys();
+  const first = await rawHub(relay, keys);
+  assert.equal(first.answer?.replaced, false);
+  const device = await rawDevice(relay, keys.hubId);
+  const open = await first.hub.nextFrame();
+  assert.equal(open?.kind, "open");
+
+  const second = await rawHub(relay, keys);
+  assert.equal(second.answer?.t, "welcome");
+  assert.equal(second.answer?.replaced, true);
+  assert.deepEqual(await first.hub.nextJson(), { t: "bye", code: 4013, reason: "replaced by a newer connection of this hub" });
+  assert.equal((await first.hub.closed).code, 4013);
+  const ended = await device.closed;
+  assert.equal(ended.code, 4012);
+  assert.equal(ended.reason, "hub disconnected");
+
+  // The new connection serves new tunnels.
+  const again = await rawDevice(relay, keys.hubId);
+  const reopened = await second.hub.nextFrame();
+  assert.equal(reopened?.kind, "open");
+  again.ws.close(1000);
+  second.hub.ws.close(1000);
+});
+
+test("a hub that disconnects takes its tunnels with it (4012), and devices then see 4004", live, async () => {
+  const keys = await newHubKeys();
+  const { hub } = await rawHub(relay, keys);
+  const device = await rawDevice(relay, keys.hubId);
+  assert.equal((await hub.nextFrame())?.kind, "open");
+  hub.ws.close(1000);
+  assert.equal((await device.closed).code, 4012);
+  const asked = Date.now();
+  const late = await rawDevice(relay, keys.hubId);
+  const refused = await late.closed;
+  assert.equal(refused.code, 4004);
+  assert.equal(refused.reason, "hub offline");
+  // A refused tunnel is torn down at once, not after a hibernation linger.
+  assert.ok(Date.now() - asked < 3_000, `${Date.now() - asked} ms`);
+});
+
+test("flow control both ways, with the Rust relay's accounting", live, async () => {
+  const keys = await newHubKeys();
+  const { hub } = await rawHub(relay, keys);
+  const device = await rawDevice(relay, keys.hubId);
+  const open = await hub.nextFrame();
+  assert.ok(open?.kind === "open");
+  assert.equal(open.window, WINDOW);
+  const stream = open.stream;
+
+  // Device -> hub: six 16,000-byte frames, and the hub grants nothing yet.
+  const size = 16_000;
+  for (let i = 0; i < 6; i++) device.send(new Uint8Array(size).fill(i + 1));
+  const fits = Math.floor(WINDOW / dataCost(size));
+  for (let i = 0; i < fits; i++) {
+    const frame = await hub.nextFrame();
+    assert.ok(frame?.kind === "data" && frame.stream === stream, `frame ${i}`);
+    assert.equal(frame.payload.length, size);
+    assert.equal(frame.payload[0], i + 1);
+  }
+  assert.equal(await hub.nextFrame(800), null, "nothing beyond the window");
+  // A grant releases exactly what it covers.
+  hub.sendFrame({ kind: "window", stream, credit: dataCost(size) });
+  const released = await hub.nextFrame();
+  assert.ok(released?.kind === "data" && released.payload[0] === fits + 1);
+  assert.equal(await hub.nextFrame(500), null);
+  hub.sendFrame({ kind: "window", stream, credit: (6 - fits - 1) * dataCost(size) });
+  const last = await hub.nextFrame();
+  assert.ok(last?.kind === "data" && last.payload[0] === 6);
+
+  // Hub -> device: data arrives unchanged and credit comes back.
+  const payload = new Uint8Array(17_000).map((_, i) => i & 255);
+  for (let i = 0; i < 3; i++) hub.sendFrame({ kind: "data", stream, payload });
+  let granted = 0;
+  for (let i = 0; i < 3; i++) {
+    const got = await device.next();
+    assert.ok(got instanceof Uint8Array);
+    assert.deepEqual(got, payload);
+  }
+  for (;;) {
+    const frame = await hub.nextFrame(800);
+    if (frame === null) break;
+    if (frame.kind === "window" && frame.stream === stream) granted += frame.credit;
+  }
+  assert.ok(granted >= 2 * dataCost(17_000) && granted <= 3 * dataCost(17_000), `granted ${granted}`);
+
+  // Granting beyond the window loses the stream (4000), on both sides.
+  hub.sendFrame({ kind: "window", stream, credit: WINDOW });
+  const closed = await device.closed;
+  assert.equal(closed.code, 4000);
+  assert.equal(closed.reason, "credit beyond the window");
+  const close = await hub.nextFrame();
+  assert.ok(close?.kind === "close" && close.stream === stream && close.code === 4000);
+  hub.ws.close(1000);
+});
+
+test("device frames: text 1003, empty 4000, oversized 1009, and the hub is told", live, async () => {
+  const keys = await newHubKeys();
+  const { hub } = await rawHub(relay, keys);
+  const cases: [string | Uint8Array, number][] = [
+    ["hello", 1003],
+    [new Uint8Array(0), 4000],
+    [new Uint8Array(17_409), 1009],
+  ];
+  for (const [message, code] of cases) {
+    const device = await rawDevice(relay, keys.hubId);
+    const open = await hub.nextFrame();
+    assert.ok(open?.kind === "open");
+    device.send(message);
+    assert.equal((await device.closed).code, code);
+    const close = await hub.nextFrame();
+    assert.ok(close?.kind === "close" && close.stream === open.stream && close.code === code, JSON.stringify(close));
+  }
+  // The largest frame that fits passes.
+  const device = await rawDevice(relay, keys.hubId);
+  const open = await hub.nextFrame();
+  assert.ok(open?.kind === "open");
+  device.send(new Uint8Array(17_408).fill(7));
+  const data = await hub.nextFrame();
+  assert.ok(data?.kind === "data" && data.payload.length === 17_408);
+  // A device closing its end reaches the hub with its code.
+  device.ws.close(4321, "bye");
+  const close = await hub.nextFrame();
+  assert.ok(close?.kind === "close" && close.code === 4321 && close.reason === "device closed", JSON.stringify(close));
+  hub.ws.close(1000);
+});
+
+test("hub protocol errors drop the hub (4000), and Ping frames are answered", live, async () => {
+  const keys = await newHubKeys();
+  const { hub } = await rawHub(relay, keys);
+  const nonce = Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8);
+  hub.sendFrame({ kind: "ping", nonce });
+  const pong = await hub.nextFrame();
+  assert.ok(pong?.kind === "pong");
+  assert.deepEqual([...pong.nonce], [...nonce]);
+  hub.send(Uint8Array.of(9, 0, 0, 0, 1));
+  assert.deepEqual(await hub.nextJson(), { t: "bye", code: 4000, reason: "unknown frame kind 9" });
+  assert.equal((await hub.closed).code, 4000);
+});
+
+test("the edge answers RFC 6455 pings on a hub connection and browser \"ping\" text on a tunnel", live, async () => {
+  // A hub socket: protocol-level ping with an 8-byte nonce, as the Rust hub's heartbeat.
+  const keys = await newHubKeys();
+  const raw = await RawWebSocket.connect(`${wsBase(relay)}/v1/hub/connect/${keys.hubId}`);
+  assert.ok(await raw.next(0x1), "challenge");
+  const nonce = crypto.getRandomValues(new Uint8Array(8));
+  raw.sendFrame(0x9, nonce);
+  const pong = await raw.next(0xa);
+  assert.ok(pong, "pong");
+  assert.deepEqual([...pong], [...nonce]);
+  raw.close();
+
+  // A device socket: the text "ping" is answered "pong" and the tunnel lives on.
+  const hub = await rawHub(relay, keys);
+  const device = await rawDevice(relay, keys.hubId);
+  assert.equal((await hub.hub.nextFrame())?.kind, "open");
+  device.send("ping");
+  assert.equal(await device.next(), "pong");
+  device.send(Uint8Array.of(1, 2, 3));
+  const data = await hub.hub.nextFrame();
+  assert.ok(data?.kind === "data" && data.payload.length === 3);
+  // And a protocol-level ping on a tunnel is answered too.
+  const rawTunnel = await RawWebSocket.connect(`${wsBase(relay)}/v1/tunnel/${keys.hubId}`);
+  rawTunnel.sendFrame(0x9, nonce);
+  assert.deepEqual([...((await rawTunnel.next(0xa)) ?? [])], [...nonce]);
+  rawTunnel.close();
+  hub.hub.ws.close(1000);
+});
+
+test("the Rust echo hub stays online on edge pongs alone, and answers a liveness probe", slow, async () => {
+  // The CF relay never pings a hub; the hub drops a relay it hears nothing
+  // from for three ping intervals. Its RFC 6455 pings, answered by the edge,
+  // are all it hears, and they keep it connected. Then, quiet for over a
+  // ping interval, a status check probes it with a Ping frame, which it answers.
+  await sleep(4 * PING_MS);
+  assert.deepEqual(await (await fetch(`${relay}/v1/hub/${await echoHubId()}/status`)).json(), { online: true });
+  await sleep(11_000);
+  assert.deepEqual(await (await fetch(`${relay}/v1/hub/${await echoHubId()}/status`)).json(), { online: true });
+  const tunnel = await PillLinkTunnel.connect(relay, hubKey);
+  tunnel.send("still here");
+  assert.equal(text.decode((await tunnel.recv())!), "echo:still here");
+  tunnel.close();
+});
+
+/** A raw hub, authenticated, for a test to drive. */
+async function hubWithTunnel(): Promise<{ hub: Peer; keys: Awaited<ReturnType<typeof newHubKeys>> }> {
+  const keys = await newHubKeys();
+  const { hub } = await rawHub(relay, keys);
+  return { hub, keys };
+}
+
+test("a device that stops reading: grants stop, the stream closes 4008 on both sides (P1)", live, async () => {
+  const { hub, keys } = await hubWithTunnel();
+  const device = await RawWebSocket.connect(`${wsBase(relay)}/v1/tunnel/${keys.hubId}`);
+  device.pause();
+  const open = await hub.nextFrame();
+  assert.ok(open?.kind === "open");
+  const stream = open.stream;
+  const payload = new Uint8Array(17_000).fill(5);
+  const cost = dataCost(payload.length);
+  let credit = WINDOW;
+  let sent = 0;
+  let granted = 0;
+  let lastGrantAt = Date.now();
+  let closed: { code: number; reason: string } | null = null;
+  const started = Date.now();
+  // Send whenever there is credit, as a hub does, until the relay ends the stream.
+  while (!closed && Date.now() - started < 60_000) {
+    while (credit >= cost) {
+      hub.sendFrame({ kind: "data", stream, payload });
+      credit -= cost;
+      sent += cost;
+    }
+    const frame = await hub.nextFrame(200);
+    if (frame?.kind === "window" && frame.stream === stream) {
+      credit += frame.credit;
+      granted += frame.credit;
+      lastGrantAt = Date.now();
+    } else if (frame?.kind === "close" && frame.stream === stream) {
+      closed = { code: frame.code, reason: frame.reason };
+    }
+  }
+  assert.deepEqual(closed, { code: 4008, reason: "the device is not reading" });
+  // The hub never had more than a window out, and it was cut off one write
+  // timeout after the device's buffers filled: what it sent is bounded by
+  // what the socket's buffers took, not by how long it kept trying.
+  assert.ok(sent - granted <= WINDOW, `${sent - granted} in flight`);
+  const silence = Date.now() - lastGrantAt;
+  assert.ok(silence >= WRITE_MS - 1000, `closed ${silence} ms after the last grant`);
+  assert.ok(sent < 64 * 1024 * 1024, `sent ${sent}`);
+  // The device, reading again, gets everything that drained and then the close.
+  device.resume();
+  const close = await device.next(0x8, 30_000);
+  assert.ok(close, "close frame");
+  assert.equal(new DataView(close.buffer, close.byteOffset).getUint16(0), 4008);
+  device.close();
+  hub.ws.close(1000);
+});
+
+test("a hub sending past its window to a stalled device loses the stream (4000)", live, async () => {
+  const { hub, keys } = await hubWithTunnel();
+  const device = await RawWebSocket.connect(`${wsBase(relay)}/v1/tunnel/${keys.hubId}`);
+  device.pause();
+  const open = await hub.nextFrame();
+  assert.ok(open?.kind === "open");
+  const stream = open.stream;
+  const payload = new Uint8Array(17_000);
+  const cost = dataCost(payload.length);
+  // Fill the device's buffers until grants stop coming.
+  let credit = WINDOW;
+  let quietSince = Date.now();
+  while (Date.now() - quietSince < 1_000) {
+    while (credit >= cost) {
+      hub.sendFrame({ kind: "data", stream, payload });
+      credit -= cost;
+    }
+    const frame = await hub.nextFrame(100);
+    if (frame?.kind === "window") {
+      credit += frame.credit;
+      quietSince = Date.now();
+    }
+  }
+  // Now beyond the credit it holds: the relay counts what it has not handed back.
+  for (let i = 0; i < 5; i++) hub.sendFrame({ kind: "data", stream, payload });
+  let close = await hub.nextFrame(3_000);
+  while (close && close.kind !== "close") close = await hub.nextFrame(3_000);
+  assert.ok(close?.kind === "close" && close.stream === stream, JSON.stringify(close));
+  assert.equal(close.code, 4000);
+  assert.equal(close.reason, "data beyond the window");
+  device.close();
+  hub.ws.close(1000);
+});
+
+test("a hub that went quiet is probed when a tunnel opens: no answer, 4014, tunnels 4012, then 4004 (P2-1)", live, async () => {
+  const keys = await newHubKeys();
+  const { hub } = await rawHub(relay, keys);
+  // The hub now reads nothing and answers nothing (its socket stays open).
+  await sleep(PING_MS + 500);
+  const device = await rawDevice(relay, keys.hubId);
+  const opened = Date.now();
+  const ended = await device.closed;
+  assert.equal(ended.code, 4012);
+  assert.equal(ended.reason, "hub disconnected");
+  const waited = Date.now() - opened;
+  assert.ok(waited >= 8_000 && waited < 30_000, `${waited} ms`);
+  // What the hub was sent: Open, the probe Ping, then bye 4014.
+  const frames: string[] = [];
+  for (let m = await hub.next(1000); m !== null; m = await hub.next(1000)) {
+    frames.push(typeof m === "string" ? m : `frame:${m[0]}`);
+  }
+  assert.deepEqual(frames, ["frame:1", "frame:5", JSON.stringify({ t: "bye", code: 4014, reason: "no heartbeat" })]);
+  assert.deepEqual(await (await fetch(`${relay}/v1/hub/${keys.hubId}/status`)).json(), { online: false });
+  const late = await rawDevice(relay, keys.hubId);
+  assert.equal((await late.closed).code, 4004);
+});
+
+test("a hub that answers the probe stays online", live, async () => {
+  const keys = await newHubKeys();
+  const { hub } = await rawHub(relay, keys);
+  await sleep(PING_MS + 500);
+  const status = await (await fetch(`${relay}/v1/hub/${keys.hubId}/status`)).json();
+  assert.deepEqual(status, { online: true });
+  // nextFrame answers the probe's Ping with a Pong.
+  assert.equal(await hub.nextFrame(12_000), null);
+  assert.deepEqual(await (await fetch(`${relay}/v1/hub/${keys.hubId}/status`)).json(), { online: true });
+  hub.ws.close(1000);
+});
+
+test("silent pending connects cannot keep the real hub out (P2-2)", live, async () => {
+  const keys = await newHubKeys();
+  const squatters = await Promise.all(Array.from({ length: 16 }, () => rawHub(relay, keys, { answer: false })));
+  const { hub, answer } = await rawHub(relay, keys);
+  assert.equal(answer?.t, "welcome", JSON.stringify(answer));
+  // Some squatters were evicted to make room, told why.
+  let evicted = 0;
+  for (const s of squatters) {
+    const message = await s.hub.next(200);
+    if (typeof message === "string" && JSON.parse(message).code === 4029) evicted++;
+  }
+  assert.ok(evicted >= 1, `${evicted} evicted`);
+  for (const s of squatters) s.hub.ws.close(1000);
+  hub.ws.close(1000);
+});
+
+test("device data past the per-stream queue is refused (4029)", live, async () => {
+  const { hub, keys } = await hubWithTunnel();
+  const device = await rawDevice(relay, keys.hubId);
+  const open = await hub.nextFrame();
+  assert.ok(open?.kind === "open");
+  // The hub grants nothing; 1 MiB waits at most.
+  for (let i = 0; i < 80; i++) device.send(new Uint8Array(16_000));
+  const closed = await device.closed;
+  assert.equal(closed.code, 4029);
+  assert.equal(closed.reason, "relay buffer full");
+  let close = await hub.nextFrame();
+  while (close && close.kind !== "close") close = await hub.nextFrame();
+  assert.ok(close?.kind === "close" && close.code === 4029);
+  hub.ws.close(1000);
+});
+
+test("device data the hub never grants for is dropped after the idle timeout (4008)", live, async () => {
+  const { hub, keys } = await hubWithTunnel();
+  const device = await rawDevice(relay, keys.hubId);
+  const open = await hub.nextFrame();
+  assert.ok(open?.kind === "open");
+  for (let i = 0; i < 6; i++) device.send(new Uint8Array(16_000));
+  const started = Date.now();
+  let close = await hub.nextFrame(IDLE_MS + 5_000);
+  while (close && close.kind !== "close") close = await hub.nextFrame(IDLE_MS + 5_000);
+  assert.ok(close?.kind === "close" && close.code === 4008 && close.reason === "the hub is not reading", JSON.stringify(close));
+  assert.ok(Date.now() - started >= IDLE_MS - 1500, `${Date.now() - started} ms`);
+  assert.equal((await device.closed).code, 4008);
+  hub.ws.close(1000);
+});
+
+test("the stream cap per hub (4029), checked before any rate", live, async () => {
+  const { hub, keys } = await hubWithTunnel();
+  const devices = await Promise.all(Array.from({ length: MAX_STREAMS }, () => rawDevice(relay, keys.hubId)));
+  let opens = 0;
+  while (opens < MAX_STREAMS && (await hub.nextFrame())?.kind === "open") opens++;
+  assert.equal(opens, MAX_STREAMS);
+  const over = await rawDevice(relay, keys.hubId);
+  const closed = await over.closed;
+  assert.equal(closed.code, 4029);
+  assert.equal(closed.reason, "too many streams to this hub");
+  for (const d of devices) d.ws.close(1000);
+  hub.ws.close(1000);
+});
+
+test("hub limits: a Ping flood (4029), an oversized frame (4000), too many takeovers (4029)", live, async () => {
+  let keys = await newHubKeys();
+  let { hub } = await rawHub(relay, keys);
+  for (let i = 0; i < 20; i++) hub.sendFrame({ kind: "ping", nonce: new Uint8Array(8) });
+  let bye: Record<string, unknown> | null = null;
+  for (let m = await hub.next(); m !== null; m = await hub.next()) {
+    if (typeof m === "string") bye = JSON.parse(m);
+  }
+  assert.deepEqual(bye, { t: "bye", code: 4029, reason: "too many pings" });
+
+  keys = await newHubKeys();
+  ({ hub } = await rawHub(relay, keys));
+  hub.sendFrame({ kind: "data", stream: 1, payload: new Uint8Array(17_409) });
+  assert.deepEqual(await hub.nextJson(), { t: "bye", code: 4000, reason: "frame larger than max_frame" });
+
+  // Six connections in a burst are fine; the seventh within the minute is not.
+  keys = await newHubKeys();
+  const answers: unknown[] = [];
+  const hubs: Peer[] = [];
+  for (let i = 0; i < 7; i++) {
+    const connected = await rawHub(relay, keys);
+    answers.push(connected.answer);
+    hubs.push(connected.hub);
+  }
+  assert.ok(answers.slice(0, 6).every((a) => (a as { t: string }).t === "welcome"), JSON.stringify(answers));
+  assert.deepEqual(answers[6], { t: "bye", code: 4029, reason: "this hub reconnects too often; wait a minute" });
+  for (const h of hubs) h.ws.close(1000);
+});
+
+test("an open tunnel survives a long quiet spell: data both ways and credit after it", slow, async () => {
+  const { hub, keys } = await hubWithTunnel();
+  const device = await rawDevice(relay, keys.hubId);
+  const open = await hub.nextFrame();
+  assert.ok(open?.kind === "open");
+  const stream = open.stream;
+  device.send(Uint8Array.of(1));
+  const first = await hub.nextFrame();
+  assert.ok(first?.kind === "data" && first.payload[0] === 1);
+  // Quiet for longer than a Durable Object stays awake without events
+  // (~10 s): on Cloudflare the object hibernates here, and everything the
+  // stream needs comes back from its attachments.
+  await sleep(15_000);
+  for (let i = 0; i < 4; i++) device.send(new Uint8Array(16_000).fill(i + 2));
+  for (let i = 0; i < 4; i++) {
+    const frame = await hub.nextFrame();
+    assert.ok(frame?.kind === "data" && frame.stream === stream && frame.payload[0] === i + 2, `frame ${i}`);
+  }
+  // Credit carried across: one frame of cost 129 and four of 16,128 were
+  // spent (895 left of 65,536), so a fifth waits until the hub grants.
+  device.send(new Uint8Array(16_000).fill(9));
+  assert.equal(await hub.nextFrame(800), null);
+  hub.sendFrame({ kind: "window", stream, credit: dataCost(16_000) });
+  const fourth = await hub.nextFrame();
+  assert.ok(fourth?.kind === "data" && fourth.payload[0] === 9);
+  // And the other way, with the hub's credit handed back as it drains.
+  for (let i = 0; i < 2; i++) hub.sendFrame({ kind: "data", stream, payload: new Uint8Array(17_000).fill(7) });
+  for (let i = 0; i < 2; i++) assert.equal(((await device.next()) as Uint8Array).length, 17_000);
+  const grant = await hub.nextFrame();
+  assert.ok(grant?.kind === "window" && grant.stream === stream && grant.credit === 2 * dataCost(17_000), JSON.stringify(grant));
+  device.ws.close(1000);
+  hub.ws.close(1000);
+});

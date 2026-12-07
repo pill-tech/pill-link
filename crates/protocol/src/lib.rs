@@ -35,8 +35,15 @@ pub use origin::{OriginError, canonical_origin, parse_origin};
 /// The protocol version this crate speaks, in `v` fields.
 pub const PROTOCOL_VERSION: u8 = 1;
 
-/// The path a hub opens its rendezvous WebSocket on.
+/// The legacy path a hub opens its rendezvous WebSocket on, without its
+/// id. Self-hosted relays still take it so older hubs keep working; a relay
+/// that routes by hub id before it reads anything (the Cloudflare Durable
+/// Objects relay) needs [`hub_connect_path`].
 pub const HUB_CONNECT_PATH: &str = "/v1/hub/connect";
+
+/// The prefix of the path a hub opens its rendezvous WebSocket on, followed
+/// by its hub id.
+pub const HUB_CONNECT_PATH_PREFIX: &str = "/v1/hub/connect/";
 
 /// The prefix of the path a device opens its tunnel on, followed by the hub id.
 pub const TUNNEL_PATH_PREFIX: &str = "/v1/tunnel/";
@@ -60,10 +67,31 @@ pub fn tunnel_path(hub_id: &HubId) -> String {
     format!("{TUNNEL_PATH_PREFIX}{hub_id}")
 }
 
+/// The path the hub `hub_id` opens its rendezvous WebSocket on:
+/// `/v1/hub/connect/{hub_id}`. The id in the path only routes the
+/// connection; the hub still proves its key, and a relay refuses a proof
+/// for a key whose id is not the one in the path (4001).
+pub fn hub_connect_path(hub_id: &HubId) -> String {
+    format!("{HUB_CONNECT_PATH_PREFIX}{hub_id}")
+}
+
 /// Milliseconds since the Unix epoch, by this machine's clock.
 pub fn unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_carry_the_hub_id() {
+        let id = HubId::parse(&"a".repeat(32)).unwrap();
+        assert_eq!(hub_connect_path(&id), format!("/v1/hub/connect/{}", "a".repeat(32)));
+        assert!(hub_connect_path(&id).starts_with(HUB_CONNECT_PATH));
+        assert_eq!(tunnel_path(&id), format!("/v1/tunnel/{}", "a".repeat(32)));
+    }
 }

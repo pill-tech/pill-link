@@ -1,0 +1,52 @@
+# pill.link relay on Cloudflare Workers + Durable Objects (WebSocket Hibernation).
+# Step 1: local workerd verification only. Do not deploy from here until the
+# change has cleared review (see cf/README.md, "Deploying").
+name = "pill-link"
+main = "src/index.ts"
+compatibility_date = "2026-11-20"
+workers_dev = false
+
+# Production domain. Kept off until the deploy is approved:
+# routes = [{ pattern = "pill.link", custom_domain = true }]
+
+[vars]
+# The origin hubs sign into their proof. Each relay needs an origin of its
+# own (docs/protocol.md): never serve two relays under one.
+PILL_LINK_PUBLIC_URL = "https://pill.link"
+# Where /pair/{hub_id} sends browsers.
+PILL_LINK_APP_URL = "https://app.pill.link"
+
+[[durable_objects.bindings]]
+name = "HUB_RELAY"
+class_name = "HubRelay"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["HubRelay"]
+
+# Per-address limits at the edge, as the Rust relay's defaults (a minute's
+# allowance; bursts are Cloudflare's to shape). Optional: the code runs
+# without them.
+[[ratelimits]]
+name = "HUB_CONNECT_LIMITER"
+namespace_id = "7101"
+simple = { limit = 30, period = 60 }
+
+[[ratelimits]]
+name = "TUNNEL_LIMITER"
+namespace_id = "7102"
+simple = { limit = 120, period = 60 }
+
+[[ratelimits]]
+name = "STATUS_LIMITER"
+namespace_id = "7103"
+simple = { limit = 60, period = 60 }
+
+# Zero telemetry: no Workers Logs. Invocation logs would keep every request's
+# URL (full hub ids included) at Cloudflare for days.
+[observability]
+enabled = false
+
+[observability.logs]
+enabled = false
+invocation_logs = false

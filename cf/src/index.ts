@@ -1,0 +1,135 @@
+// The pill.link relay on Cloudflare: a stateless edge Worker that answers
+// plain HTTP itself and hands every hub connection, device tunnel and status
+// lookup to the one Durable Object (HubRelay) that holds that hub_id.
+//
+// Routes (parity with crates/server/src/{lib,http}.rs):
+//   GET /                          plain text
+//   GET /healthz                   {"ok":true,"protocol":1,"version":"0.1.0"}
+//   GET /pair/{hub_id}             303 to PILL_LINK_APP_URL?relay=…&hub=…, or a short page
+//   GET /v1/hub/{hub_id}/status    {"online":bool}, CORS *, no-store
+//   WS  /v1/hub/connect/{hub_id}   the hub
+//   WS  /v1/tunnel/{hub_id}        a device
+// The legacy /v1/hub/connect (no id) is refused with 400: a relay that
+// routes by id before reading a byte needs the id up front.
+
+import { canonicalOrigin, isHubId } from "./auth.ts";
+import { addressKey, escapeHtml, json, percentEncode, relayOrigin, text, withSecurityHeaders } from "./http.ts";
+import { type Env, HubRelay } from "./hub_relay.ts";
+
+export { HubRelay };
+export type { Env };
+
+const VERSION = "0.1.0";
+const ROOT_TEXT =
+  "pill-link relay: end-to-end encrypted tunnels for self-hosted Pill hubs. https://github.com/pill-tech/pill-link\n";
+const PAIR_CSP =
+  "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+function pair(env: Env, request: Request, hubId: string): Response {
+  if (!isHubId(hubId)) return text("bad hub id", 400);
+  const origin = relayOrigin(env, request);
+  const headers = { "Content-Security-Policy": PAIR_CSP, "Cache-Control": "no-store" };
+  const app = env.PILL_LINK_APP_URL;
+  if (app) {
+    const separator = app.includes("?") ? "&" : "?";
+    return new Response(null, {
+      status: 303,
+      headers: { Location: `${app}${separator}relay=${percentEncode(origin)}&hub=${hubId}`, ...headers },
+    });
+  }
+  const page =
+    `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">` +
+    `<title>Pair with Pill</title><style>body{font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:15vh auto;padding:0 1.5rem;color:#1a1a1a}` +
+    `@media(prefers-color-scheme:dark){body{background:#111;color:#eee}}code{word-break:break-all}</style></head>` +
+    `<body><h1>Open this link in Pill</h1><p>This is a pairing link for a Pill hub reached through <code>${escapeHtml(origin)}</code>. ` +
+    `Open it in the Pill app on the screen you want to pair.</p><p><small>Hub <code>${hubId}</code></small></p></body></html>`;
+  return new Response(page, { headers: { "Content-Type": "text/html; charset=utf-8", ...headers } });
+}
+
+/** Whether a per-address limit (an optional rate limiting binding) lets this request through. */
+async function allowed(limiter: RateLimit | undefined, request: Request): Promise<boolean> {
+  if (!limiter) return true;
+  try {
+    return (await limiter.limit({ key: addressKey(request) })).success;
+  } catch {
+    return true;
+  }
+}
+
+function isUpgrade(request: Request): boolean {
+  return request.headers.get("Upgrade")?.toLowerCase() === "websocket";
+}
+
+function stub(env: Env, hubId: string): DurableObjectStub<HubRelay> {
+  return env.HUB_RELAY.get(env.HUB_RELAY.idFromName(hubId));
+}
+
+async function route(request: Request, env: Env): Promise<Response> {
+  const url = new URL(request.url);
+  const path = url.pathname;
+  const parts = path.split("/");
+  if (request.method !== "GET" && request.method !== "HEAD") return text("method not allowed\n", 405);
+
+  if (path === "/") return text(ROOT_TEXT);
+  if (path === "/healthz") {
+    return json({ ok: true, protocol: 1, version: VERSION }, 200, { "Cache-Control": "no-store" });
+  }
+  if (parts.length === 3 && parts[1] === "pair") return pair(env, request, parts[2] ?? "");
+
+  // /v1/hub/{hub_id}/status
+  if (parts.length === 5 && parts[1] === "v1" && parts[2] === "hub" && parts[4] === "status" && parts[3] !== "connect") {
+    const cors = { "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store" };
+    if (!(await allowed(env.STATUS_LIMITER, request))) return json({ error: "rate limited" }, 429, cors);
+    const hubId = parts[3] ?? "";
+    if (!isHubId(hubId)) return json({ error: "bad hub id" }, 400, cors);
+    // A reset or overloaded object must still answer with CORS, or browsers
+    // report a CORS error instead of the outage.
+    try {
+      const answer = await stub(env, hubId).fetch(`https://do/v1/hub/${hubId}/status`);
+      if (!answer.ok) throw new Error(`status ${answer.status}`);
+      const body = (await answer.json()) as { online?: unknown };
+      return json({ online: body.online === true }, 200, cors);
+    } catch {
+      return json({ error: "relay unavailable" }, 503, cors);
+    }
+  }
+
+  // WS /v1/hub/connect/{hub_id}, and the legacy path without one.
+  if (path === "/v1/hub/connect" || path === "/v1/hub/connect/") {
+    return text(
+      "this relay needs the hub id in the path: /v1/hub/connect/{hub_id}. Upgrade pill-link-client (or pill-hub) to dial it.\n",
+      400,
+    );
+  }
+  if (parts.length === 5 && parts[1] === "v1" && parts[2] === "hub" && parts[3] === "connect") {
+    const hubId = parts[4] ?? "";
+    if (!isHubId(hubId)) return text("bad hub id", 400);
+    if (!isUpgrade(request)) return text("expected a WebSocket upgrade\n", 426);
+    if (!(await allowed(env.HUB_CONNECT_LIMITER, request))) return text("too many hub connection attempts", 429);
+    return stub(env, hubId).fetch(request);
+  }
+
+  // WS /v1/tunnel/{hub_id}
+  if (parts.length === 4 && parts[1] === "v1" && parts[2] === "tunnel") {
+    const hubId = parts[3] ?? "";
+    if (!isHubId(hubId)) return text("bad hub id", 400);
+    if (!isUpgrade(request)) return text("expected a WebSocket upgrade\n", 426);
+    if (!(await allowed(env.TUNNEL_LIMITER, request))) return text("too many tunnels opened from this address", 429);
+    return stub(env, hubId).fetch(request);
+  }
+
+  // No /metrics here: Cloudflare's own analytics cover the relay.
+  return text("not found\n", 404);
+}
+
+/** HTTPS: the request came in over it, or the public URL says the relay is only reached over it. */
+function overHttps(env: Env, request: Request): boolean {
+  const configured = env.PILL_LINK_PUBLIC_URL ? canonicalOrigin(env.PILL_LINK_PUBLIC_URL, false) : null;
+  return new URL(request.url).protocol === "https:" || (configured?.startsWith("https://") ?? false);
+}
+
+export default {
+  async fetch(request, env): Promise<Response> {
+    return withSecurityHeaders(await route(request, env), overHttps(env, request));
+  },
+} satisfies ExportedHandler<Env>;

@@ -1,7 +1,8 @@
 //! The pill.link relay.
 //!
 //! A self-hosted Pill hub keeps one WebSocket open to the relay
-//! (`/v1/hub/connect`), proving it holds its Ed25519 key. Devices open
+//! (`/v1/hub/connect/{hub_id}`, or the legacy `/v1/hub/connect`), proving
+//! it holds its Ed25519 key. Devices open
 //! WebSockets to `/v1/tunnel/{hub_id}`, and the relay joins each to the
 //! hub as a stream on the hub's connection. Everything on a stream is
 //! end-to-end encrypted between the device and the hub (`pill-link-crypto`);
@@ -57,6 +58,7 @@ pub fn router(relay: Arc<Relay>) -> Router {
         .route("/metrics", get(http::metrics))
         .route("/pair/{hub_id}", get(http::pair))
         .route("/v1/hub/connect", get(hub::connect))
+        .route("/v1/hub/connect/{hub_id}", get(hub::connect_as))
         .route("/v1/hub/{hub_id}/status", get(http::status))
         .route("/v1/tunnel/{hub_id}", get(tunnel::tunnel))
         .layer(axum::middleware::from_fn_with_state(

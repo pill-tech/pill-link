@@ -1,0 +1,67 @@
+// Plain HTTP helpers shared by the Worker and the Durable Object. Pure:
+// no Workers-only imports, so cf/test runs them in Node.
+
+import { canonicalOrigin } from "./auth.ts";
+
+/** What these helpers read from the Worker's environment. */
+export interface OriginEnv {
+  PILL_LINK_PUBLIC_URL?: string;
+}
+
+export function text(body: string, status = 200, headers: Record<string, string> = {}): Response {
+  return new Response(body, { status, headers: { "Content-Type": "text/plain; charset=utf-8", ...headers } });
+}
+
+export function json(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json", ...headers } });
+}
+
+/** Headers on every plain HTTP answer (never on a 101, which has its own). */
+export function withSecurityHeaders(response: Response, https: boolean): Response {
+  if (response.status === 101) return response;
+  const out = new Response(response.body, response);
+  out.headers.set("X-Content-Type-Options", "nosniff");
+  out.headers.set("Referrer-Policy", "no-referrer");
+  out.headers.set("X-Frame-Options", "DENY");
+  if (https) out.headers.set("Strict-Transport-Security", "max-age=31536000");
+  return out;
+}
+
+/** As the Rust relay's percent_encode: everything but ALPHA / DIGIT / -._~ is %XX. */
+export function percentEncode(value: string): string {
+  let out = "";
+  for (const b of new TextEncoder().encode(value)) {
+    const c = String.fromCharCode(b);
+    out += /[A-Za-z0-9\-_.~]/.test(c) ? c : `%${b.toString(16).toUpperCase().padStart(2, "0")}`;
+  }
+  return out;
+}
+
+export function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+}
+
+/** The address a caller is limited by: IPv4, or the /64 of an IPv6 address. */
+export function addressKey(request: Request): string {
+  const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
+  if (!ip.includes(":")) return ip;
+  const groups = ip.split("::");
+  const head = (groups[0] ?? "").split(":").filter(Boolean);
+  const tail = groups.length > 1 ? (groups[1] ?? "").split(":").filter(Boolean) : [];
+  const full = [...head, ...Array(Math.max(0, 8 - head.length - tail.length)).fill("0"), ...tail];
+  return `${full.slice(0, 4).join(":")}::/64`;
+}
+
+/**
+ * The relay's own canonical origin: its public URL, else (local development)
+ * the address it was reached at. A public URL that is not an origin (a path,
+ * user info) matches no hub's proof, so a misconfigured relay refuses every
+ * hub (4001, "signed for another relay") rather than guess.
+ */
+export function relayOrigin(env: OriginEnv, request: Request): string {
+  if (env.PILL_LINK_PUBLIC_URL) {
+    return canonicalOrigin(env.PILL_LINK_PUBLIC_URL, false) ?? "invalid:PILL_LINK_PUBLIC_URL";
+  }
+  const own = new URL(request.url).origin;
+  return canonicalOrigin(own) ?? own;
+}
