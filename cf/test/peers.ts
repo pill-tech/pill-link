@@ -73,7 +73,7 @@ export class Peer {
       if (typeof message === "string") throw new Error(`expected a frame, got text ${message}`);
       const frame = decode(message);
       if (frame.kind === "ping") {
-        this.ws.send(encode({ kind: "pong", nonce: frame.nonce }));
+        this.ws.send(new Uint8Array(encode({ kind: "pong", nonce: frame.nonce })));
         continue;
       }
       return frame;
@@ -81,11 +81,11 @@ export class Peer {
   }
 
   send(data: string | Uint8Array): void {
-    this.ws.send(data);
+    this.ws.send(typeof data === "string" ? data : new Uint8Array(data));
   }
 
   sendFrame(frame: Frame): void {
-    this.ws.send(encode(frame));
+    this.ws.send(new Uint8Array(encode(frame)));
   }
 }
 
@@ -125,7 +125,7 @@ export async function rawHub(
   const origin = options.origin ?? canonicalOrigin(relay)!;
   const ts = Date.now() + (options.tsShift ?? 0);
   const message = authMessage(origin, challengeBytes, nonce, ts, keys.publicKey);
-  const sig = new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, keys.privateKey, message));
+  const sig = new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, keys.privateKey, new Uint8Array(message)));
   hub.send(
     JSON.stringify({
       t: "auth",
@@ -153,7 +153,7 @@ export async function rawDevice(relay: string, hubId: string): Promise<Peer> {
 
 /** A WebSocket client over a plain socket, for control frames a WebSocket API cannot send. */
 export class RawWebSocket {
-  private buffer = new Uint8Array(0);
+  private buffer: Uint8Array = new Uint8Array(0);
   private readonly frames: { opcode: number; payload: Uint8Array }[] = [];
   private readonly waiters: (() => void)[] = [];
 
@@ -254,6 +254,15 @@ export class RawWebSocket {
         });
       });
     }
+  }
+
+  /** Stops reading from the socket: the relay's writes back up into its buffers. */
+  pause(): void {
+    this.socket.pause();
+  }
+
+  resume(): void {
+    this.socket.resume();
   }
 
   close(): void {
