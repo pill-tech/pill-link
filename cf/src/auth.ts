@@ -18,7 +18,7 @@ export const MAX_ORIGIN = 255;
 
 // ---------------------------------------------------------------- encoding
 
-export function concat(...parts: Uint8Array[]): Uint8Array {
+export function concat(...parts: Uint8Array[]): Uint8Array<ArrayBuffer> {
   const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
   let at = 0;
   for (const part of parts) {
@@ -102,6 +102,37 @@ export function isUsablePoint(bytes: Uint8Array): boolean {
   return y < P && !SMALL_ORDER_Y.includes(y);
 }
 
+/** The curve's d: -121665 / 121666 mod p. */
+const D = 37095705934669439343138083508754565189542113879843219016388785533085940283555n;
+
+function modPow(base: bigint, exponent: bigint, modulus: bigint): bigint {
+  let result = 1n;
+  let b = base % modulus;
+  let e = exponent;
+  while (e > 0n) {
+    if (e & 1n) result = (result * b) % modulus;
+    b = (b * b) % modulus;
+    e >>= 1n;
+  }
+  return result;
+}
+
+/**
+ * Whether 32 bytes decode to a point on Ed25519 (some x exists for y), as
+ * ed25519-dalek's point decompression: x^2 = (y^2 - 1) / (d y^2 + 1) must
+ * be a square mod p.
+ */
+export function isOnCurve(bytes: Uint8Array): boolean {
+  if (bytes.length !== 32) return false;
+  const y = littleEndian(bytes, true);
+  if (y >= P) return false;
+  const y2 = (y * y) % P;
+  const u = (y2 - 1n + P) % P;
+  const v = (D * y2 + 1n) % P;
+  const x2 = (u * modPow(v, P - 2n, P)) % P;
+  return x2 === 0n || modPow(x2, (P - 1n) / 2n, P) === 1n;
+}
+
 /** Whether a signature's S (32 bytes, little-endian) is a canonical scalar. */
 export function isCanonicalScalar(bytes: Uint8Array): boolean {
   return bytes.length === 32 && littleEndian(bytes, false) < L;
@@ -116,7 +147,7 @@ export function isHubId(text: string): boolean {
 export function decodeHubKey(hubKey: string): Uint8Array | null {
   if (hubKey.length !== 43) return null;
   const bytes = base64urlDecode(hubKey);
-  if (!bytes || bytes.length !== 32 || !isUsablePoint(bytes)) return null;
+  if (!bytes || bytes.length !== 32 || !isUsablePoint(bytes) || !isOnCurve(bytes)) return null;
   return bytes;
 }
 
@@ -218,7 +249,7 @@ export function authMessage(
   hubNonce: Uint8Array,
   tsMs: number,
   hubKey: Uint8Array,
-): Uint8Array {
+): Uint8Array<ArrayBuffer> {
   const originBytes = encoder.encode(origin).subarray(0, MAX_ORIGIN);
   const fixed = new Uint8Array(2);
   new DataView(fixed.buffer).setUint16(0, originBytes.length);
@@ -244,12 +275,12 @@ export async function verifyStrict(key: Uint8Array, message: Uint8Array, sig: Ui
   if (!isUsablePoint(sig.subarray(0, 32)) || !isCanonicalScalar(sig.subarray(32))) return false;
   let verifyKey: CryptoKey;
   try {
-    verifyKey = await crypto.subtle.importKey("raw", key, { name: "Ed25519" }, false, ["verify"]);
+    verifyKey = await crypto.subtle.importKey("raw", new Uint8Array(key), { name: "Ed25519" }, false, ["verify"]);
   } catch {
     return false;
   }
   try {
-    return await crypto.subtle.verify({ name: "Ed25519" }, verifyKey, sig, message);
+    return await crypto.subtle.verify({ name: "Ed25519" }, verifyKey, new Uint8Array(sig), new Uint8Array(message));
   } catch {
     return false;
   }

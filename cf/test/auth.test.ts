@@ -18,6 +18,7 @@ import {
   isCanonicalScalar,
   isHubAuth,
   isHubId,
+  isOnCurve,
   isUsablePoint,
   verifyAuth,
   verifyStrict,
@@ -38,7 +39,7 @@ async function signer(seed: Uint8Array) {
   const publicKey = b(jwk.x!);
   return {
     publicKey,
-    sign: async (message: Uint8Array) => new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, key, message)),
+    sign: async (message: Uint8Array) => new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, key, new Uint8Array(message))),
   };
 }
 
@@ -196,4 +197,37 @@ test("canonical origins, as the Rust side", () => {
   for (const [address, origin] of cases) assert.equal(canonicalOrigin(address), origin, address);
   assert.equal(canonicalOrigin("https://pill.link/a", false), null);
   assert.equal(canonicalOrigin("https://pill.link/", false), "https://pill.link");
+});
+
+test("an off-curve key is a bad hub key, as Rust's decompression", async () => {
+  assert.ok(isOnCurve(b(vectors.hub_key)));
+  // Some y has no x: find one, and it is refused before any signature.
+  let off: Uint8Array | null = null;
+  for (let y = 2; y < 64 && !off; y++) {
+    const candidate = new Uint8Array(32);
+    candidate[0] = y;
+    if (!isOnCurve(candidate)) off = candidate;
+  }
+  assert.ok(off, "an off-curve y below 64");
+  assert.equal(decodeHubKey(base64urlEncode(off)), null);
+  const v = vectors.auth;
+  const result = await verifyAuth(
+    { v: 1, origin: v.origin, hub_key: base64urlEncode(off), challenge: v.challenge, nonce: v.nonce, ts: v.ts, sig: v.sig },
+    { challenge: b(v.challenge), origin: ORIGIN, nowMs: v.ts, expectedHubId: vectors.hub_id },
+  );
+  assert.deepEqual(result, { ok: false, error: "bad hub key" });
+  // Many random keys from WebCrypto are all on the curve.
+  for (let i = 0; i < 16; i++) {
+    const pair = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign"])) as CryptoKeyPair;
+    assert.ok(isOnCurve(new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey))));
+  }
+});
+
+test("on-curve keys match the Rust side's table (crates/protocol/src/ids.rs)", () => {
+  const on = [3, 4, 5, 6, 9, 10, 14, 15, 16, 18, 19, 21, 23, 24, 25, 26, 27, 28, 29, 30, 32, 33, 35, 37, 39];
+  for (let y = 2; y < 40; y++) {
+    const bytes = new Uint8Array(32);
+    bytes[0] = y;
+    assert.equal(decodeHubKey(base64urlEncode(bytes)) !== null, on.includes(y), `y = ${y}`);
+  }
 });
