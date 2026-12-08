@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { type TestContext, test } from "node:test";
 
-import { type Frame, decode, encode } from "../src/frame.ts";
+import { type Frame, dataCost, decode, encode } from "../src/frame.ts";
 
 // The Workers runtime is not here: `cloudflare:workers` becomes a stub, and
 // the one runtime global the relay's constructor uses is stubbed too.
@@ -42,6 +42,14 @@ const { HubRelay, buffered, UNKNOWN_BUFFERED, CODE, WINDOW } = relayModule;
 
 const WRITE_TIMEOUT_MS = 1_000;
 const IDLE_TIMEOUT_MS = 5_000;
+/** A hub backlog over the relay's 1 MiB room: a hub that is not reading. */
+const HUB_STALLED = 2 * 1024 * 1024;
+
+/** Close reasons: a real stall, and a count the relay cannot read (same codes). */
+const DEVICE_STALLED = "the device is not reading";
+const DEVICE_UNREADABLE = "the relay cannot read the device socket's buffer";
+const HUB_NOT_READING = "the hub is not reading";
+const HUB_UNREADABLE = "the relay cannot read the hub socket's buffer";
 
 /** The bufferedAmount readings that cannot be trusted, each a getter. */
 const BAD_READINGS: [string, () => unknown][] = [
@@ -160,6 +168,15 @@ test("control: a device socket that drains hands the hub its credit back", async
   assert.equal(device.closed, null);
 });
 
+test("control: a device that really stops reading ends 4008 \"the device is not reading\"", async (t) => {
+  const { relay, hub, device, run } = setup(t);
+  device.setBuffered(() => 3 * 16 * 1024);
+  await hubSendsData(relay, hub);
+  run(WRITE_TIMEOUT_MS + 400);
+  assert.deepEqual(device.closed, { code: CODE.IDLE_TIMEOUT, reason: DEVICE_STALLED });
+  assert.deepEqual(hub.frames().filter((f) => f.kind === "window"), []);
+});
+
 for (const [name, reading] of BAD_READINGS) {
   test(`device bufferedAmount ${name}: nothing counts as drained, no credit back, the stream ends 4008`, async (t) => {
     const { relay, hub, device, run } = setup(t);
@@ -174,11 +191,11 @@ for (const [name, reading] of BAD_READINGS) {
 
     // Past it: the stall ends the stream on both sides, still with no credit back.
     run(600);
-    assert.deepEqual(device.closed, { code: CODE.IDLE_TIMEOUT, reason: "the device is not reading" });
+    assert.deepEqual(device.closed, { code: CODE.IDLE_TIMEOUT, reason: DEVICE_UNREADABLE });
     const frames = hub.frames();
     assert.deepEqual(frames.filter((f) => f.kind === "window"), []);
     assert.deepEqual(frames.filter((f) => f.kind === "close"), [
-      { kind: "close", stream: 1, code: CODE.IDLE_TIMEOUT, reason: "the device is not reading" },
+      { kind: "close", stream: 1, code: CODE.IDLE_TIMEOUT, reason: DEVICE_UNREADABLE },
     ]);
     assert.equal(hub.closed, null, "the hub itself stays");
   });
@@ -189,6 +206,15 @@ test("control: a hub socket with room gets device data at once", async (t) => {
   hub.setBuffered(() => 0);
   await relay.webSocketMessage(device, asMessage(new Uint8Array(100)));
   assert.deepEqual(hub.frames().map((f) => f.kind), ["data"]);
+});
+
+test("control: a hub that really stops reading ends 4014 \"the hub is not reading\"", async (t) => {
+  const { relay, hub, device, run } = setup(t);
+  hub.setBuffered(() => HUB_STALLED);
+  await relay.webSocketMessage(device, asMessage(new Uint8Array(100)));
+  run(WRITE_TIMEOUT_MS + 400);
+  assert.deepEqual(hub.frames(), []);
+  assert.deepEqual(hub.closed, { code: CODE.HEARTBEAT_TIMEOUT, reason: HUB_NOT_READING });
 });
 
 for (const [name, reading] of BAD_READINGS) {
@@ -206,8 +232,64 @@ for (const [name, reading] of BAD_READINGS) {
     // Past it: a hub that never had room is dropped, its streams with it.
     run(600);
     assert.deepEqual(hub.frames(), [], "the waiting data never went out");
-    assert.deepEqual(hub.sent, [JSON.stringify({ t: "bye", code: CODE.HEARTBEAT_TIMEOUT, reason: "the hub is not reading" })]);
-    assert.deepEqual(hub.closed, { code: CODE.HEARTBEAT_TIMEOUT, reason: "the hub is not reading" });
+    assert.deepEqual(hub.sent, [JSON.stringify({ t: "bye", code: CODE.HEARTBEAT_TIMEOUT, reason: HUB_UNREADABLE })]);
+    assert.deepEqual(hub.closed, { code: CODE.HEARTBEAT_TIMEOUT, reason: HUB_UNREADABLE });
     assert.deepEqual(device.closed, { code: CODE.HUB_GONE, reason: "hub disconnected" });
   });
 }
+
+test("a stalled hub whose getter fails now and then still ends 4014 just past the write timeout", async (t) => {
+  const { relay, hub, device, run } = setup(t);
+  const start = Date.now();
+  // Stuck at 2 MiB, the getter throwing in every other 100 ms window: a count
+  // that becomes readable again is not the hub draining.
+  hub.setBuffered(() => {
+    if (Math.floor((Date.now() - start) / 100) % 2 === 1) throw new Error("bufferedAmount unavailable");
+    return HUB_STALLED;
+  });
+  await relay.webSocketMessage(device, asMessage(new Uint8Array(100)));
+
+  run(WRITE_TIMEOUT_MS - 200);
+  assert.equal(hub.closed, null);
+
+  run(600);
+  assert.deepEqual(hub.frames(), [], "the waiting data never went out");
+  // Read afresh: the earlier assert narrowed `hub.closed` to null.
+  const closed = hub.closed as { code: number; reason: string } | null;
+  assert.equal(closed?.code, CODE.HEARTBEAT_TIMEOUT);
+  assert.ok([HUB_NOT_READING, HUB_UNREADABLE].includes(closed?.reason ?? ""), closed?.reason);
+  assert.deepEqual(device.closed, { code: CODE.HUB_GONE, reason: "hub disconnected" });
+});
+
+test("recovery: a hub count unreadable for 500 ms, then 0, lets the waiting data out with no 4014", async (t) => {
+  const { relay, hub, device, run } = setup(t);
+  const start = Date.now();
+  hub.setBuffered(() => {
+    if (Date.now() - start < 500) throw new Error("bufferedAmount unavailable");
+    return 0;
+  });
+  await relay.webSocketMessage(device, asMessage(new Uint8Array(100)));
+  run(400);
+  assert.deepEqual(hub.frames(), [], "nothing goes out while the count is unknown");
+
+  run(WRITE_TIMEOUT_MS * 3);
+  assert.deepEqual(hub.frames().map((f) => f.kind), ["data"]);
+  assert.equal(hub.closed, null);
+  assert.equal(device.closed, null);
+});
+
+test("recovery: a device count NaN for 500 ms, then 0, hands the credit back with no 4008", async (t) => {
+  const { relay, hub, device, run } = setup(t);
+  const start = Date.now();
+  device.setBuffered(() => (Date.now() - start < 500 ? Number.NaN : 0));
+  await hubSendsData(relay, hub);
+  run(400);
+  assert.deepEqual(hub.frames().filter((f) => f.kind === "window"), [], "no credit while the count is unknown");
+
+  run(WRITE_TIMEOUT_MS * 3);
+  assert.deepEqual(hub.frames().filter((f) => f.kind === "window"), [
+    { kind: "window", stream: 1, credit: 3 * dataCost(16 * 1024) },
+  ]);
+  assert.equal(device.closed, null);
+  assert.equal(hub.closed, null);
+});

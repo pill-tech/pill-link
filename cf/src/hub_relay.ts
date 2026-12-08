@@ -714,15 +714,20 @@ export class HubRelay extends DurableObject<Env> {
     if (hub) {
       const unsent = buffered(hub.ws);
       // The stall clock starts when a backlog appears and restarts whenever
-      // it shrinks.
-      if (unsent < this.hubBuffered) progressed = true;
-      if (unsent === 0 || this.hubBuffered === 0 || unsent < this.hubBuffered) this.hubProgressAt = now;
+      // it shrinks. A count that becomes readable again is no shrink: it
+      // says nothing about whether the hub drained, and a getter that fails
+      // now and then must not keep a stalled hub alive.
+      const shrank = unsent < this.hubBuffered && this.hubBuffered !== UNKNOWN_BUFFERED;
+      if (shrank) progressed = true;
+      if (unsent === 0 || this.hubBuffered === 0 || shrank) this.hubProgressAt = now;
       this.hubBuffered = unsent;
       if (unsent > 0) {
         busy = true;
         if (now - this.hubProgressAt > this.cfg.writeTimeoutMs) {
-          // As the Rust relay's write timeout toward a hub.
-          this.bye(hub.ws, hub.att, CODE.HEARTBEAT_TIMEOUT, "the hub is not reading");
+          // As the Rust relay's write timeout toward a hub. With Workers
+          // Logs off the reason is the only signal, so it says which.
+          const reason = unsent === UNKNOWN_BUFFERED ? "the relay cannot read the hub socket's buffer" : "the hub is not reading";
+          this.bye(hub.ws, hub.att, CODE.HEARTBEAT_TIMEOUT, reason);
           return;
         }
       }
@@ -735,7 +740,8 @@ export class HubRelay extends DurableObject<Env> {
         continue;
       }
       if (flow.inflight.length > 0) {
-        const drained = flow.inflightBytes - buffered(device.ws);
+        const unsent = buffered(device.ws);
+        const drained = flow.inflightBytes - unsent;
         let freedBytes = 0;
         let freedCost = 0;
         while (flow.inflight.length > 0 && freedBytes + flow.inflight[0]! <= drained) {
@@ -753,7 +759,8 @@ export class HubRelay extends DurableObject<Env> {
         }
         if (flow.inflight.length > 0) {
           if (now - flow.progressAt > this.cfg.writeTimeoutMs) {
-            this.closeStream(stream, CODE.IDLE_TIMEOUT, "the device is not reading");
+            const reason = unsent === UNKNOWN_BUFFERED ? "the relay cannot read the device socket's buffer" : "the device is not reading";
+            this.closeStream(stream, CODE.IDLE_TIMEOUT, reason);
             continue;
           }
           busy = true;

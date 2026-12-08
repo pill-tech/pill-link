@@ -50,8 +50,8 @@ or need not:
 | Device pings | WebSocket pings every 20 s; answered pings count as activity | none sent; text `ping` → `pong` at the edge; RFC 6455 pings answered by the edge |
 | Idle tunnels | closed after 300 s with no traffic (4008) | kept; a dead peer is noticed when the edge closes its socket |
 | Device data without credit | held back over TCP | waits in memory: 1 MiB per stream, 4 MiB per hub (both directions), else 4029; stall timeout 300 s (4008) |
-| Hub → device credit | handed back when the write to the device completes; device not reading 20 s → 4008 | handed back as the bytes drain from the device socket (`bufferedAmount`), coalesced per half window; nothing drained for 20 s → 4008 "the device is not reading" |
-| Hub not reading | write timeout 20 s → 4014 | device data waits while the hub socket has 1 MiB unsent; nothing drained for 20 s → 4014 |
+| Hub → device credit | handed back when the write to the device completes; device not reading 20 s → 4008 | handed back as the bytes drain from the device socket (`bufferedAmount`), coalesced per half window; nothing drained for 20 s → 4008 "the device is not reading". A `bufferedAmount` the relay cannot read (not a finite number ≥ 0, or a throwing getter) counts as nothing drained: 4008 "the relay cannot read the device socket's buffer" |
+| Hub not reading | write timeout 20 s → 4014 | device data waits while the hub socket has 1 MiB unsent; nothing drained for 20 s → 4014 "the hub is not reading". A `bufferedAmount` the relay cannot read counts as full, and a count becoming readable again is not progress: 4014 "the relay cannot read the hub socket's buffer" |
 | Device message larger than `max_frame` | refused at its frame header (1009) | the runtime reads the whole message first (up to 32 MiB), then 1009 |
 | Per-address limits | in process | Workers rate limiting bindings (`wrangler.toml`), a minute's allowance each; per hub: takeovers (persisted), stream opens, stream cap, pings in the object |
 | Relay-wide caps (hubs, tunnels, connections, buffer budget) | in process | none: each hub is its own object; Cloudflare's limits apply |
@@ -69,6 +69,12 @@ browsers see the code late. Tunnels refused at open (4004, 4029) use a short-liv
 socket and close at once. Whether Cloudflare's edge lingers the same way needs a staging check
 before `pill.link` moves.
 
+Also on staging: that `bufferedAmount` reads on hibernated sockets. An unreadable count fails
+closed, so a slow device still ending 4008 proves nothing about it. Check the positive side on a
+tunnel idle for over 60 s (past an eviction): a device that reads gets its Window back with no
+4008, and device data reaches the hub with no 4014 (`cf/test/live.test.ts`'s quiet-tunnel test).
+A close reason saying "the relay cannot read" means the runtime's count is gone.
+
 Tuning (all optional; defaults are the Rust relay's): `PILL_LINK_PING_INTERVAL_MS` (20000),
 `PILL_LINK_IDLE_TIMEOUT_MS` (300000), `PILL_LINK_WRITE_TIMEOUT_MS` (20000), `PILL_LINK_MAX_STREAMS`
 (256). `wrangler.test.toml` sets short ones for the live tests.
@@ -78,7 +84,8 @@ Tuning (all optional; defaults are the Rust relay's): `PILL_LINK_PING_INTERVAL_M
 Everything heavy runs on a Boat box, never on a laptop:
 
 ```sh
-(cd cf && npm ci && npm run typecheck && npm test)   # src and test types; frame codec, auth vs vectors, HTTP helpers
+(cd cf && npm ci && npm run typecheck && npm test)   # src and test types; frame codec, auth vs vectors, HTTP helpers,
+                                                     # the relay pump failing closed on an unreadable bufferedAmount
 (cd cf && npx wrangler deploy --dry-run --outdir dist)  # bundles without deploying
 PILL_LINK_LIVE_SLOW=1 ./scripts/interop-cf.sh          # wrangler dev + a Rust echo hub + live tests
 ```
