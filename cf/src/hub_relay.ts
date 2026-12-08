@@ -237,12 +237,25 @@ function safeSend(ws: WebSocket, data: string | Uint8Array): boolean {
   }
 }
 
-function buffered(ws: WebSocket): number {
+/** What `buffered` answers for a socket whose unsent bytes cannot be known: full. */
+export const UNKNOWN_BUFFERED = Number.POSITIVE_INFINITY;
+
+/**
+ * The bytes written to `ws` and not yet sent. Fails closed: a count that is
+ * not a finite number of zero or more, or a getter that throws, reads as
+ * full (UNKNOWN_BUFFERED). Toward a device nothing then counts as drained,
+ * so no credit goes back to the hub and the stream ends 4008; toward the hub
+ * there is no room, so device data waits and a hub that stays full ends 4014.
+ * Backpressure is never silently lost.
+ */
+export function buffered(ws: Pick<WebSocket, "bufferedAmount">): number {
+  let n: unknown;
   try {
-    return ws.bufferedAmount ?? 0;
+    n = ws.bufferedAmount;
   } catch {
-    return 0;
+    return UNKNOWN_BUFFERED;
   }
+  return typeof n === "number" && Number.isFinite(n) && n >= 0 ? n : UNKNOWN_BUFFERED;
 }
 
 export class HubRelay extends DurableObject<Env> {

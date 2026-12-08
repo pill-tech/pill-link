@@ -9,7 +9,7 @@
     "node": ">=22.18"
   },
   "scripts": {
-    "test": "node --experimental-strip-types --no-warnings --test test/frame.test.ts test/auth.test.ts test/http.test.ts",
+    "test": "node --experimental-strip-types --no-warnings --test test/frame.test.ts test/auth.test.ts test/http.test.ts test/buffered.test.ts",
     "typecheck": "tsc -p . && tsc -p tsconfig.test.json",
     "dev": "wrangler dev",
     "build": "wrangler deploy --dry-run --outdir dist"
