@@ -91,12 +91,18 @@ retention (D1/D7/D30/D90) and the pairing funnel. It runs only when **both** are
 
 - the `RELAY_ANALYTICS` binding (the commented `[[analytics_engine_datasets]]` stanza in
   `wrangler.toml`), and
-- the `RELAY_METRICS_PEPPER` secret (`npx wrangler secret put RELAY_METRICS_PEPPER`; 32+ random
-  bytes, kept only in Cloudflare).
+- the `RELAY_METRICS_PEPPER` secret (`npx wrangler secret put RELAY_METRICS_PEPPER`): random, at
+  least 32 characters once surrounding whitespace is trimmed (for example `openssl rand -hex 32`).
 
-With either missing (self-hosted, `wrangler dev`, the unit tests) nothing is written and nothing
-changes. There is no fallback to a raw or unpeppered hub id. Writes never throw into the relay, and
-Workers Logs stay off.
+With either missing, or a pepper shorter than 32 characters or only whitespace (self-hosted,
+`wrangler dev`, the unit tests), nothing is written and nothing changes. There is no fallback to a raw
+or weakly peppered hub id. The pepper is trimmed before use, so setting the same secret again with or
+without a trailing newline keeps every hash. Writes never throw into the relay, and Workers Logs stay
+off.
+
+**Keep a copy of the pepper offline** (a password manager or the Keychain) as well as in Cloudflare
+Secrets, which cannot be read back. Every cohort hash comes from it: rotating it, or losing it and
+setting a new one, changes every hub's hash, and retention history starts again from zero.
 
 **Columns** (locked with `ops/growth`; its SQL reads them by position):
 
@@ -111,19 +117,28 @@ Workers Logs stay off.
 | `double3` | `frames_bucket` | data frames forwarded, floored to 0, 1, 10, 100, 1000, 10000 |
 | `double4` | `bytes_bucket` | ciphertext bytes forwarded, floored to 0, 1 KiB, 16 KiB, 64 KiB, 512 KiB, 4 MiB, 32 MiB |
 
-**When.** `pair_redirect` on a valid `GET /pair/{hub_id}` (not `HEAD`, not a bad id). `hub_online`
+**When.** `pair_redirect` on a valid `GET /pair/{hub_id}` that someone opened: not `HEAD`, not a bad
+id, not a link preview (`Slackbot`, `Discordbot`, `WhatsApp`, `TelegramBot`, `facebookexternalhit`,
+`Twitterbot`, `LinkedInBot`, `Applebot`), not a prefetch or prerender (`Purpose`, `Sec-Purpose`), and,
+when the client sends `Sec-Fetch-Mode`, only a `navigate`. `hub_online`
 when a hub is welcomed; `hub_offline` when an authenticated hub goes (its unreported traffic).
 `tunnel_open` / `tunnel_close` per device tunnel (a closed tunnel's whole traffic). `hub_heartbeat`
 at most every 15 minutes, and only when something already woke the hub's object (a message, a
 tunnel, a status check, an alarm): there is no alarm of its own, so an idle hub stays hibernated and
 costs nothing; its next point or its `hub_offline` carries what it saw. Counters live in the
-sockets' attachments, so hibernation loses neither durations nor counts. Never one point per frame,
-and at most 200 points at once per hub, then one per 100 ms (WAE takes 250 per invocation). A code
+sockets' attachments, so hibernation loses neither durations nor counts. Never one point per frame.
+Tunnel points are capped per hub at 200 at once, then one per 100 ms, because anyone who knows a hub
+id can open tunnels; hub points are never held back by that cap (they are bounded by the takeover
+limit and the 15-minute throttle), so a hub's heartbeats and its `hub_offline` survive tunnel churn.
+One invocation writes at most 202 points (WAE takes 250). A heartbeat that cannot be written is
+retried a minute later with its whole window, never marked reported. A code
 deploy drops sockets without a close, so a hub may have no `hub_offline`; retention reads
 `hub_online` and `hub_heartbeat`.
 
-**Never written:** hub ids, client addresses (the Worker passes the Durable Object only the edge's
-country, in an `X-Pill-Country` header it sets itself after dropping any a client sent), keys,
+**Never written:** hub ids, client addresses (points carry only the edge's country, which the Worker
+passes the Durable Object in an `X-Pill-Country` header it sets itself after dropping any a client
+sent; the object still gets `CF-Connecting-IP` for its per-address limits, as before, and that never
+reaches a point), keys,
 challenges, nonces, payloads, or pairing fragments (`#k=…&t=…` never leaves the browser). Frames are
 counted by length; their contents are never read.
 

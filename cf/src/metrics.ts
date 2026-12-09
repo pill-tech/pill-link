@@ -1,9 +1,10 @@
 // Zero-knowledge relay metrics on Workers Analytics Engine (WAE).
 //
-// Optional: with no `RELAY_ANALYTICS` binding or no `RELAY_METRICS_PEPPER`
-// secret (self-hosted, `wrangler dev`, the unit tests), nothing is written
-// and nothing changes. There is no fallback to a raw or unpeppered hub id:
-// without the pepper, metrics fail closed to a no-op.
+// Optional: with no `RELAY_ANALYTICS` binding, or no `RELAY_METRICS_PEPPER`
+// secret of at least MIN_PEPPER_LENGTH characters once trimmed (self-hosted,
+// `wrangler dev`, the unit tests), nothing is written and nothing changes.
+// There is no fallback to a raw or weakly peppered hub id: without a usable
+// pepper, metrics fail closed to a no-op.
 //
 // What a datapoint may hold, and nothing else:
 //   - which lifecycle event it is (never one per frame);
@@ -73,6 +74,24 @@ export interface AnalyticsDataset {
   writeDataPoint(point?: { indexes?: string[]; blobs?: string[]; doubles?: number[] }): void;
 }
 
+/**
+ * The shortest pepper accepted, in characters after trimming. A shorter one
+ * (or only whitespace) could be guessed, and a hash under a guessable pepper
+ * is as good as the hub id itself: metrics stay off instead.
+ */
+export const MIN_PEPPER_LENGTH = 32;
+
+/**
+ * The pepper as the HMAC key: surrounding whitespace trimmed, so the same
+ * secret set again with or without a trailing newline keeps every cohort
+ * hash. Null (metrics off) unless it has MIN_PEPPER_LENGTH characters.
+ */
+export function normalizePepper(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const pepper = value.trim();
+  return pepper.length >= MIN_PEPPER_LENGTH ? pepper : null;
+}
+
 /** What metrics read from the Worker's environment. */
 export interface MetricsEnv {
   RELAY_ANALYTICS?: AnalyticsDataset;
@@ -94,13 +113,9 @@ export interface RelayPoint {
   bytes?: number;
 }
 
-/** Whether metrics are on: both the binding and the pepper are set. */
+/** Whether metrics are on: the binding is set, and a pepper of MIN_PEPPER_LENGTH or more. */
 export function metricsEnabled(env: MetricsEnv): boolean {
-  return (
-    typeof env.RELAY_ANALYTICS?.writeDataPoint === "function" &&
-    typeof env.RELAY_METRICS_PEPPER === "string" &&
-    env.RELAY_METRICS_PEPPER !== ""
-  );
+  return typeof env.RELAY_ANALYTICS?.writeDataPoint === "function" && normalizePepper(env.RELAY_METRICS_PEPPER) !== null;
 }
 
 function count(n: number | undefined): number {
@@ -148,6 +163,26 @@ export function edgeCountry(request: Request): string {
   return cleanCountry(cf?.country);
 }
 
+/** Link-preview fetchers (chat apps, social sites): they GET a pairing link nobody opened. */
+const PREVIEW_AGENTS = /Slackbot|Discordbot|WhatsApp|TelegramBot|facebookexternalhit|Twitterbot|LinkedInBot|Applebot/i;
+
+/**
+ * Whether a `GET /pair/{hub_id}` is someone opening the link: not a link
+ * preview, not a prefetch or prerender, and, when the client says how it
+ * fetched (`Sec-Fetch-Mode`), a navigation. Clients that send no
+ * `Sec-Fetch-Mode` (older browsers, apps) still count.
+ */
+export function isPairVisit(request: Request): boolean {
+  if (request.method !== "GET") return false;
+  const headers = request.headers;
+  if (PREVIEW_AGENTS.test(headers.get("User-Agent") ?? "")) return false;
+  for (const name of ["Purpose", "Sec-Purpose", "X-Purpose", "X-Moz"]) {
+    if (/prefetch|prerender|preview/i.test(headers.get(name) ?? "")) return false;
+  }
+  const mode = headers.get("Sec-Fetch-Mode");
+  return mode === null || mode.toLowerCase() === "navigate";
+}
+
 /**
  * The request a Durable Object gets: any `X-Pill-Country` a client sent is
  * dropped, and the edge's own country is set in its place when metrics are
@@ -181,9 +216,15 @@ function hmacKey(pepper: string): Promise<CryptoKey> {
   return key;
 }
 
-/** A hub's cohort hash: 16 lowercase hex characters (64 bits) of HMAC-SHA256(pepper, hub_id). */
+/**
+ * A hub's cohort hash: 16 lowercase hex characters (64 bits) of
+ * HMAC-SHA256(pepper, hub_id), the pepper normalized ({@link normalizePepper}).
+ * Rejects a pepper metrics would not run with.
+ */
 export async function hashHubId(pepper: string, hubId: string): Promise<string> {
-  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", await hmacKey(pepper), encoder.encode(hubId)));
+  const key = normalizePepper(pepper);
+  if (key === null) throw new Error("RELAY_METRICS_PEPPER is shorter than MIN_PEPPER_LENGTH");
+  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", await hmacKey(key), encoder.encode(hubId)));
   let hex = "";
   for (const byte of mac.subarray(0, 8)) hex += byte.toString(16).padStart(2, "0");
   return hex;
@@ -235,9 +276,10 @@ export class HubMetrics {
     this.#waitUntil = waitUntil;
   }
 
-  /** The cohort hash of `hubId`, from the cache when it is known. */
+  /** The cohort hash of `hubId`, from the cache when it is known; null without a usable pepper. */
   cohort(hubId: string): Promise<string | null> {
-    const pepper = this.#env.RELAY_METRICS_PEPPER ?? "";
+    const pepper = normalizePepper(this.#env.RELAY_METRICS_PEPPER);
+    if (pepper === null) return Promise.resolve(null);
     const cached = this.#cohort;
     if (cached && cached.pepper === pepper && cached.hubId === hubId) return cached.pending;
     const entry: { pepper: string; hubId: string; hash: string | null; pending: Promise<string | null> } = {
@@ -260,13 +302,16 @@ export class HubMetrics {
     return entry.pending;
   }
 
-  /** Writes a point for `hubId`. Synchronous; never throws. */
-  emit(hubId: string, point: Omit<RelayPoint, "hubCohortHash">): void {
-    if (!metricsEnabled(this.#env) || !hubId) return;
+  /**
+   * Writes a point for `hubId`. Synchronous; never throws. Whether it was
+   * taken: written now, or (the first time, before the hash is known)
+   * queued behind the hash. False when metrics are off or the write failed.
+   */
+  emit(hubId: string, point: Omit<RelayPoint, "hubCohortHash">): boolean {
+    if (!metricsEnabled(this.#env) || !hubId) return false;
     const cached = this.#cohort;
-    if (cached?.hash && cached.pepper === this.#env.RELAY_METRICS_PEPPER && cached.hubId === hubId) {
-      emitRelayMetric(this.#env, { ...point, hubCohortHash: cached.hash });
-      return;
+    if (cached?.hash && cached.pepper === normalizePepper(this.#env.RELAY_METRICS_PEPPER) && cached.hubId === hubId) {
+      return emitRelayMetric(this.#env, { ...point, hubCohortHash: cached.hash });
     }
     const write = this.cohort(hubId).then((hash) => {
       if (hash) emitRelayMetric(this.#env, { ...point, hubCohortHash: hash });
@@ -276,5 +321,6 @@ export class HubMetrics {
     } catch {
       // No waitUntil here: the write still completes on its own.
     }
+    return true;
   }
 }

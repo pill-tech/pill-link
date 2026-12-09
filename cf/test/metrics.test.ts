@@ -6,6 +6,7 @@
 // and HubRelay on fake sockets and a fake dataset.
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { type TestContext, test } from "node:test";
 
@@ -15,6 +16,7 @@ import {
   COUNTRY_HEADER,
   HEARTBEAT_INTERVAL_MS,
   HubMetrics,
+  MIN_PEPPER_LENGTH,
   bucketBytes,
   bucketFrames,
   cleanCountry,
@@ -22,7 +24,9 @@ import {
   emitRelayMetric,
   hashHubId,
   intensityBucket,
+  isPairVisit,
   metricsEnabled,
+  normalizePepper,
   withEdgeCountry,
 } from "../src/metrics.ts";
 
@@ -106,19 +110,20 @@ const worker = (
 
 type Point = { indexes: string[]; blobs: string[]; doubles: number[] };
 
-/** A fake WAE dataset. */
-function dataset(options: { throws?: boolean } = {}) {
+/** A fake WAE dataset; `throws` fails every write, or those it picks. */
+function dataset(options: { throws?: boolean | ((point: Point) => boolean) } = {}) {
   const points: Point[] = [];
   return {
     points,
     writeDataPoint(point: Point) {
-      if (options.throws) throw new Error("analytics engine unavailable");
+      const fail = typeof options.throws === "function" ? options.throws(point) : options.throws;
+      if (fail) throw new Error("analytics engine unavailable");
       points.push(structuredClone(point));
     },
   };
 }
 
-const PEPPER = "test-pepper-0123456789abcdef";
+const PEPPER = "test-pepper-0123456789abcdef-0123456789";
 const HUB_ID = "abcdefghijklmnopqrstuvwxyz234567";
 const KIB = 1024;
 const MIB = 1024 * KIB;
@@ -132,6 +137,51 @@ test("metrics are on only with both the binding and the pepper", () => {
   assert.equal(metricsEnabled({ RELAY_METRICS_PEPPER: PEPPER }), false);
   assert.equal(metricsEnabled({ RELAY_ANALYTICS: ds, RELAY_METRICS_PEPPER: "" }), false);
   assert.equal(metricsEnabled({ RELAY_ANALYTICS: ds, RELAY_METRICS_PEPPER: PEPPER }), true);
+});
+
+/** Peppers metrics must refuse: empty, whitespace, guessable or one short of the minimum. */
+const WEAK_PEPPERS = ["", " ", "\n", "\t ", "a", "a".repeat(MIN_PEPPER_LENGTH - 1), ` ${"a".repeat(MIN_PEPPER_LENGTH - 1)}\n`];
+
+test("a weak pepper turns nothing on: empty, whitespace, short", async () => {
+  assert.equal(MIN_PEPPER_LENGTH, 32);
+  const ds = dataset();
+  for (const pepper of WEAK_PEPPERS) {
+    const env = { RELAY_ANALYTICS: ds, RELAY_METRICS_PEPPER: pepper };
+    assert.equal(normalizePepper(pepper), null, JSON.stringify(pepper));
+    assert.equal(metricsEnabled(env), false, JSON.stringify(pepper));
+    assert.equal(emitRelayMetric(env, { event: "hub_online", hubCohortHash: "0123456789abcdef" }), false);
+    assert.equal(await emitHubMetric(env, HUB_ID, { event: "pair_redirect" }), false);
+    await assert.rejects(hashHubId(pepper, HUB_ID), /MIN_PEPPER_LENGTH/);
+    const waits: Promise<unknown>[] = [];
+    const metrics = new HubMetrics(env, (p) => waits.push(p));
+    assert.equal(metrics.emit(HUB_ID, { event: "hub_online" }), false);
+    assert.equal(await metrics.cohort(HUB_ID), null);
+    await Promise.all(waits);
+  }
+  for (const pepper of [42, null, undefined, {}]) assert.equal(normalizePepper(pepper), null);
+  assert.deepEqual(ds.points, []);
+});
+
+test("a pepper of 32 characters works, and surrounding whitespace never changes the hash", async () => {
+  const pepper = "a".repeat(MIN_PEPPER_LENGTH);
+  const padded = `  ${pepper}\n`;
+  assert.equal(normalizePepper(pepper), pepper);
+  assert.equal(normalizePepper(padded), pepper);
+  assert.equal(metricsEnabled({ RELAY_ANALYTICS: dataset(), RELAY_METRICS_PEPPER: pepper }), true);
+  assert.equal(metricsEnabled({ RELAY_ANALYTICS: dataset(), RELAY_METRICS_PEPPER: padded }), true);
+  const hash = await hashHubId(pepper, HUB_ID);
+  assert.equal(await hashHubId(padded, HUB_ID), hash);
+  assert.equal(await hashHubId(`${pepper}\r\n`, HUB_ID), hash);
+  // Written the same way through every path.
+  for (const p of [pepper, padded]) {
+    const ds = dataset();
+    const env = { RELAY_ANALYTICS: ds, RELAY_METRICS_PEPPER: p };
+    assert.equal(await emitHubMetric(env, HUB_ID, { event: "pair_redirect" }), true);
+    const waits: Promise<unknown>[] = [];
+    assert.equal(new HubMetrics(env, (w) => waits.push(w)).emit(HUB_ID, { event: "hub_online" }), true);
+    await Promise.all(waits);
+    assert.deepEqual(ds.points.map((point) => point.blobs[1]), [hash, hash]);
+  }
 });
 
 test("fail closed: no binding or no pepper writes nothing, never the raw hub id", async () => {
@@ -160,7 +210,7 @@ test("cohort hash: 16 lowercase hex, deterministic, keyed by pepper and hub id, 
   const a = await hashHubId(PEPPER, HUB_ID);
   assert.match(a, /^[0-9a-f]{16}$/);
   assert.equal(await hashHubId(PEPPER, HUB_ID), a);
-  assert.notEqual(await hashHubId("another-pepper", HUB_ID), a);
+  assert.notEqual(await hashHubId("another-pepper-0123456789abcdef-0123456789", HUB_ID), a);
   assert.notEqual(await hashHubId(PEPPER, "bbcdefghijklmnopqrstuvwxyz234567"), a);
   assert.ok(!a.includes(HUB_ID) && !HUB_ID.includes(a));
   // The first 8 bytes of HMAC-SHA256(pepper, hub_id), as any HMAC computes it.
@@ -317,6 +367,49 @@ test("no pair_redirect on a bad hub id, on HEAD, or with metrics off", async () 
   assert.deepEqual(off.waits, []);
 });
 
+test("isPairVisit: people opening the link, not previews, prefetches or other fetches", () => {
+  const visit = (headers: Record<string, string> = {}, method = "GET") =>
+    isPairVisit(new Request(`https://pill.link/pair/${HUB_ID}`, { method, headers }));
+  // Counted: a browser navigation, and clients that say nothing of how they fetched.
+  assert.equal(visit(), true);
+  assert.equal(visit({ "Sec-Fetch-Mode": "navigate", "User-Agent": "Mozilla/5.0 (iPhone) Safari/605.1.15" }), true);
+  assert.equal(visit({ "Sec-Fetch-Mode": "Navigate" }), true);
+  assert.equal(visit({ "User-Agent": "Pill/1.0 CFNetwork/1500" }), true);
+  // Not counted.
+  assert.equal(visit({}, "HEAD"), false);
+  for (const agent of [
+    "Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)",
+    "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)",
+    "WhatsApp/2.23.20.0",
+    "TelegramBot (like TwitterBot)",
+    "facebookexternalhit/1.1 Facebot Twitterbot/1.0",
+    "Twitterbot/1.0",
+    "LinkedInBot/1.0 (compatible; Mozilla/5.0)",
+    "Mozilla/5.0 (Macintosh) AppleWebKit/605.1.15 (KHTML, like Gecko) Applebot/0.1",
+  ]) {
+    assert.equal(visit({ "User-Agent": agent, "Sec-Fetch-Mode": "navigate" }), false, agent);
+  }
+  assert.equal(visit({ Purpose: "prefetch" }), false);
+  assert.equal(visit({ "Sec-Purpose": "prefetch;prerender", "Sec-Fetch-Mode": "navigate" }), false);
+  assert.equal(visit({ "Sec-Purpose": "prefetch" }), false);
+  assert.equal(visit({ "X-Moz": "prefetch" }), false);
+  for (const mode of ["cors", "no-cors", "same-origin", "websocket"]) assert.equal(visit({ "Sec-Fetch-Mode": mode }), false, mode);
+});
+
+test("pair_redirect skips link previews and non-navigation fetches, still redirecting them", async () => {
+  const w = workerEnv(true);
+  const get = (headers: Record<string, string>) => worker.fetch(edgeRequest(`/pair/${HUB_ID}`, { headers }, "AE"), w.env, w.ctx);
+  assert.equal((await get({ "User-Agent": "Slackbot-LinkExpanding 1.0" })).status, 303);
+  assert.equal((await get({ "User-Agent": "facebookexternalhit/1.1 Facebot Twitterbot/1.0" })).status, 303);
+  assert.equal((await get({ "Sec-Purpose": "prefetch" })).status, 303);
+  assert.equal((await get({ "Sec-Fetch-Mode": "cors" })).status, 303);
+  await w.settle();
+  assert.equal(w.ds.points.length, 0);
+  assert.equal((await get({ "Sec-Fetch-Mode": "navigate", "User-Agent": "Mozilla/5.0 Safari" })).status, 303);
+  await w.settle();
+  assert.deepEqual(w.ds.points.map((p) => p.blobs[0]), ["pair_redirect"]);
+});
+
 const UPGRADE = { headers: { Upgrade: "websocket", [COUNTRY_HEADER]: "KP" } };
 
 for (const path of [`/v1/tunnel/${HUB_ID}`, `/v1/hub/connect/${HUB_ID}`]) {
@@ -370,9 +463,9 @@ async function relaySetup(t: TestContext, env: Record<string, unknown>) {
   };
   const fullEnv = { PILL_LINK_PUBLIC_URL: "http://relay.test", ...env };
   let relay = new HubRelay(ctx, fullEnv);
-  const request = (path: string, country?: string) =>
+  const request = (path: string, country?: string, ip = "192.0.2.1") =>
     new Request(`http://relay.test${path}`, {
-      headers: { "CF-Connecting-IP": "192.0.2.1", ...(country ? { [COUNTRY_HEADER]: country } : {}) },
+      headers: { "CF-Connecting-IP": ip, ...(country ? { [COUNTRY_HEADER]: country } : {}) },
     });
   const settle = async () => {
     for (let n = -1; n !== waits.length; ) {
@@ -411,9 +504,9 @@ async function relaySetup(t: TestContext, env: Record<string, unknown>) {
       await settle();
       return hub;
     },
-    /** Opens a device tunnel; its server-side socket. */
-    openTunnel: async (country?: string) => {
-      const answer = await relay.fetch(request(`/v1/tunnel/${hubId}`, country));
+    /** Opens a device tunnel (from `ip`, so many can open without the per-address limit); its server-side socket. */
+    openTunnel: async (country?: string, ip?: string) => {
+      const answer = await relay.fetch(request(`/v1/tunnel/${hubId}`, country, ip));
       assert.equal(answer.status, 101);
       await settle();
       return sockets.filter((ws) => ws.tags.includes("dev")).at(-1)!;
@@ -574,6 +667,8 @@ for (const [name, env] of [
   ["no binding", { RELAY_METRICS_PEPPER: PEPPER }],
   ["no pepper", { RELAY_ANALYTICS: "dataset" }],
   ["an empty pepper", { RELAY_ANALYTICS: "dataset", RELAY_METRICS_PEPPER: "" }],
+  ["a whitespace pepper", { RELAY_ANALYTICS: "dataset", RELAY_METRICS_PEPPER: " \n\t " }],
+  ["a 31-character pepper", { RELAY_ANALYTICS: "dataset", RELAY_METRICS_PEPPER: "a".repeat(31) }],
 ] as const) {
   test(`with ${name}, the relay writes nothing and keeps no metric state`, async (t) => {
     const ds = dataset();
@@ -591,5 +686,214 @@ for (const [name, env] of [
     await s.relay.webSocketClose(hub, 1000, "", true);
     await s.settle();
     assert.deepEqual(ds.points, []);
+  });
+}
+
+// ------------------------------------------------------------ the tunnel budget
+
+/** A distinct address per tunnel, so the per-address open limit never refuses one. */
+const address = (n: number) => `198.51.${(n >> 8) & 255}.${n & 255}`;
+const kinds = (points: Point[]) => points.map((p) => p.blobs[0]);
+const countOf = (points: Point[], event: string) => points.filter((p) => p.blobs[0] === event).length;
+
+test("a burst of 240 tunnel points, then the hub drops at once: hub_offline is still written", async (t) => {
+  const ds = dataset();
+  const s = await relaySetup(t, { RELAY_ANALYTICS: ds, RELAY_METRICS_PEPPER: PEPPER });
+  const hub = await s.connectHub();
+  for (let i = 0; i < 120; i++) {
+    const device = await s.openTunnel(undefined, address(i));
+    await s.relay.webSocketClose(device, 1000, "", true);
+  }
+  await s.settle();
+  assert.equal(countOf(ds.points, "tunnel_open") + countOf(ds.points, "tunnel_close"), 200, "tunnel points capped");
+  s.tick(20);
+  await s.relay.webSocketClose(hub, 1006, "", false);
+  await s.settle();
+  assert.equal(kinds(ds.points).at(-1), "hub_offline", "the hub's own point is never starved");
+  assert.equal(countOf(ds.points, "hub_offline"), 1);
+});
+
+test("tunnel churn across minute 14.5 to 15.5 never starves the heartbeat, nor loses its window", async (t) => {
+  const ds = dataset();
+  const s = await relaySetup(t, { RELAY_ANALYTICS: ds, RELAY_METRICS_PEPPER: PEPPER });
+  await s.connectHub();
+  const steady = await s.openTunnel(undefined, address(9999));
+  for (let i = 0; i < 20; i++) await s.relay.webSocketMessage(steady, bytes(1000));
+  s.tick(HEARTBEAT_INTERVAL_MS - 30_000);
+  let n = 0;
+  for (let second = 0; second < 60; second++) {
+    for (let i = 0; i < 10; i++) {
+      const device = await s.openTunnel(undefined, address(n++));
+      await s.relay.webSocketClose(device, 1000, "", true);
+    }
+    s.tick(1000);
+  }
+  await s.settle();
+  const beats = ds.points.filter((p) => p.blobs[0] === "hub_heartbeat");
+  assert.equal(beats.length, 1);
+  // Written at the first wake at 15:00 (a tunnel opening: it and the steady one are open), with
+  // exactly the window's traffic: the steady tunnel's 20 frames of 1000 bytes.
+  assert.deepEqual(beats[0], {
+    indexes: ["hub_heartbeat"],
+    blobs: ["hub_heartbeat", await hashHubId(PEPPER, s.hubId), "light", ""],
+    doubles: [HEARTBEAT_INTERVAL_MS, 2, 10, 16384],
+  });
+  assert.ok(countOf(ds.points, "tunnel_open") < 600, "tunnel points were capped meanwhile");
+  assert.equal(att(steady).hf, 20);
+});
+
+test("a heartbeat that cannot be written marks nothing reported, and is retried with its whole window", async (t) => {
+  let failBeat = true;
+  const ds = dataset({ throws: (p) => p.blobs[0] === "hub_heartbeat" && failBeat });
+  const s = await relaySetup(t, { RELAY_ANALYTICS: ds, RELAY_METRICS_PEPPER: PEPPER });
+  const hub = await s.connectHub();
+  const device = await s.openTunnel();
+  for (let i = 0; i < 3; i++) await s.relay.webSocketMessage(device, bytes(1000));
+  s.tick(HEARTBEAT_INTERVAL_MS);
+  await s.status();
+  assert.equal(countOf(ds.points, "hub_heartbeat"), 0);
+  assert.equal(att(hub).mh, Date.now() - HEARTBEAT_INTERVAL_MS, "the window was not advanced");
+  assert.equal(att(device).hf, 0, "the traffic was not marked reported");
+  // Not retried on every message (no per-message work while the dataset is down)...
+  failBeat = false;
+  s.tick(59_000);
+  await s.relay.webSocketMessage(device, bytes(1000));
+  assert.equal(countOf(ds.points, "hub_heartbeat"), 0);
+  // ...but a minute later, with everything since the last written one.
+  s.tick(1000);
+  await s.status();
+  assert.deepEqual(ds.points.filter((p) => p.blobs[0] === "hub_heartbeat").map((p) => p.doubles), [
+    [HEARTBEAT_INTERVAL_MS + 60_000, 1, 1, 1024],
+  ]);
+  assert.equal(att(device).hf, 4);
+});
+
+test("a hub dropping 256 tunnels: hub_offline first, then 200 capped tunnel_close points (201 in all)", async (t) => {
+  const ds = dataset();
+  const s = await relaySetup(t, { RELAY_ANALYTICS: ds, RELAY_METRICS_PEPPER: PEPPER });
+  const hub = await s.connectHub();
+  const devices: FakeSocket[] = [];
+  for (let i = 0; i < 256; i++) devices.push(await s.openTunnel(undefined, address(i)));
+  assert.equal(countOf(ds.points, "tunnel_open"), 200, "the opens were capped too");
+  s.tick(30_000); // the tunnel budget is full again
+  ds.points.length = 0;
+  await s.relay.webSocketClose(hub, 1006, "", false);
+  await s.settle();
+  assert.equal(ds.points.length, 201);
+  assert.ok(ds.points.length <= 250, "under WAE's per-invocation limit");
+  assert.equal(ds.points[0]!.blobs[0], "hub_offline");
+  assert.equal(ds.points[0]!.doubles[1], 256);
+  assert.equal(countOf(ds.points, "tunnel_close"), 200);
+  for (const device of devices) assert.equal(device.closed?.code, 4012, "every tunnel still closed");
+});
+
+test("a takeover with tunnels open: the old hub's offline and tunnel closes, then the new online, no double counting", async (t) => {
+  const ds = dataset();
+  const s = await relaySetup(t, { RELAY_ANALYTICS: ds, RELAY_METRICS_PEPPER: PEPPER });
+  const first = await s.connectHub("US");
+  const a = await s.openTunnel(undefined, address(1));
+  const b = await s.openTunnel(undefined, address(2));
+  for (let i = 0; i < 3; i++) await s.relay.webSocketMessage(a, bytes(1000));
+  await s.relay.webSocketMessage(b, bytes(500));
+  ds.points.length = 0;
+  s.tick(1000);
+  const second = await s.connectHub("CA");
+  assert.equal(first.closed?.code, 4013);
+  assert.equal(a.closed?.code, 4012);
+  assert.equal(b.closed?.code, 4012);
+  assert.deepEqual(
+    ds.points.map((p) => [p.blobs[0], p.blobs[2], p.blobs[3], ...p.doubles]),
+    [
+      ["hub_offline", "light", "", 1000, 2, 1, 1024],
+      ["tunnel_close", "light", "", 1000, 1, 1, 1024],
+      ["tunnel_close", "light", "", 1000, 0, 1, 0],
+      ["hub_online", "", "CA", 0, 0, 0, 0],
+    ],
+  );
+  // The new hub starts clean: none of the old traffic is counted again.
+  assert.deepEqual([att(second).mf, att(second).mb], [0, 0]);
+  s.tick(HEARTBEAT_INTERVAL_MS);
+  await s.status();
+  assert.deepEqual(ds.points.at(-1)!.blobs.slice(0, 3), ["hub_heartbeat", await hashHubId(PEPPER, s.hubId), "idle"]);
+  assert.deepEqual(ds.points.at(-1)!.doubles, [HEARTBEAT_INTERVAL_MS, 0, 0, 0]);
+});
+
+test("a metrics hook that throws never keeps a hub or tunnel open, nor fails a request", async (t) => {
+  const s = await relaySetup(t, { RELAY_ANALYTICS: dataset(), RELAY_METRICS_PEPPER: PEPPER });
+  const hub = await s.connectHub();
+  const first = await s.openTunnel(undefined, address(1));
+  // A future bug in any metrics method: every one of them throws from here on.
+  const relay = s.relay as unknown as Record<string, unknown>;
+  for (const hook of ["emit", "hubOffline", "tunnelClosed", "heartbeat"]) {
+    relay[hook] = () => {
+      throw new Error(`metrics bug in ${hook}`);
+    };
+  }
+  const second = await s.openTunnel(undefined, address(2));
+  const openedAsUsual = second.closed === null;
+  assert.ok(openedAsUsual, "the tunnel opened as usual");
+  s.tick(HEARTBEAT_INTERVAL_MS);
+  await s.relay.webSocketMessage(first, bytes(100));
+  assert.ok(hub.sent.some((m) => typeof m !== "string" && m.length > 100), "data still flows");
+  await s.status();
+  await s.relay.webSocketClose(first, 1000, "", true);
+  assert.equal((att(first) as { s: string }).s, "done", "a tunnel's own close still finishes");
+  await s.relay.webSocketClose(hub, 1006, "", false);
+  assert.equal(second.closed?.code, 4012, "the hub's tunnels still close with it");
+  assert.equal((att(hub) as { s: string }).s, "done");
+});
+
+// ------------------------------------------------------------ deploy hygiene
+
+/** The settings of a wrangler TOML file, by section, comment lines left out (enough for these files). */
+function tomlSections(file: string): Map<string, Map<string, string>> {
+  const sections = new Map<string, Map<string, string>>([["", new Map()]]);
+  let current = sections.get("")!;
+  for (const raw of readFileSync(new URL(`../${file}`, import.meta.url), "utf8").split("\n")) {
+    const line = raw.replace(/\s+#.*$/, "").trim();
+    if (line === "" || line.startsWith("#")) continue;
+    const header = /^\[\[?([^\]]+)\]\]?$/.exec(line);
+    if (header) {
+      const name = header[1]!.trim();
+      current = sections.get(name) ?? new Map();
+      sections.set(name, current);
+      continue;
+    }
+    const pair = /^([A-Za-z0-9_."-]+)\s*=\s*(.*)$/.exec(line);
+    if (pair) current.set(pair[1]!.replace(/"/g, ""), pair[2]!.trim());
+  }
+  return sections;
+}
+
+test("wrangler.toml keeps Workers Logs and invocation logs off", () => {
+  const toml = tomlSections("wrangler.toml");
+  assert.equal(toml.get("observability")?.get("enabled"), "false");
+  assert.equal(toml.get("observability.logs")?.get("enabled"), "false");
+  assert.equal(toml.get("observability.logs")?.get("invocation_logs"), "false");
+});
+
+test("wrangler.test.toml keeps observability off too", () => {
+  const toml = tomlSections("wrangler.test.toml");
+  assert.equal(toml.get("observability")?.get("enabled"), "false");
+  // It sets no [observability.logs]: with observability off, nothing is logged. Off if it ever does.
+  const logs = toml.get("observability.logs");
+  if (logs) {
+    assert.equal(logs.get("enabled"), "false");
+    assert.equal(logs.get("invocation_logs"), "false");
+  }
+});
+
+for (const file of ["wrangler.toml", "wrangler.test.toml"]) {
+  test(`${file} never carries the pepper: not in [vars], not anywhere outside a comment`, () => {
+    const toml = tomlSections(file);
+    assert.ok(!toml.get("vars")?.has("RELAY_METRICS_PEPPER"));
+    for (const [, settings] of toml) {
+      for (const [key, value] of settings) assert.ok(!`${key}=${value}`.includes("RELAY_METRICS_PEPPER"), `${file}: ${key}`);
+    }
+    const uncommented = readFileSync(new URL(`../${file}`, import.meta.url), "utf8")
+      .split("\n")
+      .filter((line) => !/^\s*#/.test(line))
+      .join("\n");
+    assert.ok(!uncommented.includes("RELAY_METRICS_PEPPER"));
   });
 }

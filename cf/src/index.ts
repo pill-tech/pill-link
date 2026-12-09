@@ -15,7 +15,7 @@
 import { canonicalOrigin, isHubId } from "./auth.ts";
 import { addressKey, escapeHtml, json, percentEncode, relayOrigin, text, withSecurityHeaders } from "./http.ts";
 import { type Env, HubRelay } from "./hub_relay.ts";
-import { edgeCountry, emitHubMetric, metricsEnabled, withEdgeCountry } from "./metrics.ts";
+import { edgeCountry, emitHubMetric, isPairVisit, metricsEnabled, withEdgeCountry } from "./metrics.ts";
 
 export { HubRelay };
 export type { Env };
@@ -29,8 +29,9 @@ const PAIR_CSP =
 function pair(env: Env, request: Request, hubId: string, ctx: ExecutionContext): Response {
   if (!isHubId(hubId)) return text("bad hub id", 400);
   // The pairing funnel's first step: its cohort hash and country, off the
-  // response's path. Never on HEAD (link previews, probes).
-  if (request.method === "GET" && metricsEnabled(env)) {
+  // response's path. Only for someone opening the link: never HEAD, a link
+  // preview (chat apps GET it too), a prefetch, or a non-navigation fetch.
+  if (metricsEnabled(env) && isPairVisit(request)) {
     ctx.waitUntil(emitHubMetric(env, hubId, { event: "pair_redirect", country: edgeCountry(request) }));
   }
   const origin = relayOrigin(env, request);
