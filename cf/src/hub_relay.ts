@@ -433,7 +433,21 @@ export class HubRelay extends DurableObject<Env> {
     att.pr = now;
     ws.serializeAttachment(att);
     safeSend(ws, encode({ kind: "ping", nonce: randomBytes(8) }));
-    await this.armAlarm(now + PROBE_TIMEOUT_MS);
+    try {
+      await this.armAlarm(now + PROBE_TIMEOUT_MS);
+    } catch {
+      // Storage failed, so no alarm times this probe out. Unmark it, so the
+      // next tunnel or status check probes again, and let the caller answer
+      // as usual: a tunnel already accepted and announced to the hub must not
+      // end in a 500 that orphans its socket. A hub that answers the Ping
+      // already sent is heard as usual.
+      const current = attachment(ws);
+      if (current?.r === "hub" && current.pr === now) {
+        current.pr = 0;
+        ws.serializeAttachment(current);
+        att.pr = 0;
+      }
+    }
   }
 
   // ------------------------------------------------------------ alarms

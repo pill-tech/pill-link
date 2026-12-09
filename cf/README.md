@@ -87,7 +87,7 @@ Everything heavy runs on a Boat box, never on a laptop:
 ```sh
 (cd cf && npm ci && npm run typecheck && npm test)   # src and test types; frame codec, auth vs vectors, HTTP helpers,
                                                      # the relay pump failing closed on an unreadable bufferedAmount,
-                                                     # the production limits
+                                                     # the production limits, a probe whose alarm cannot be armed
 (cd cf && npx wrangler deploy --dry-run --outdir dist)  # bundles without deploying
 PILL_LINK_LIVE_SLOW=1 ./scripts/interop-cf.sh          # wrangler dev + a Rust echo hub + live tests
 ```

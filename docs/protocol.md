@@ -449,7 +449,9 @@ API**. What it changes for peers:
   is asked and the hub has sent nothing for `ping_interval_ms`, the relay
   sends it a `Ping` frame; a hub that sends nothing within 10 s gets
   `bye` 4014 ("no heartbeat") and its tunnels 4012. The status answer that
-  triggered the probe still says online.
+  triggered the probe still says online. If the probe's alarm cannot be
+  armed (a storage error), the tunnel or status is still answered as
+  usual and the probe is unmarked, so the next one probes again.
 - **Browsers may keep a tunnel warm with the text message `ping`**: the
   edge answers `pong` without waking the object
   (`setWebSocketAutoResponse`). Any other text closes the tunnel (1003), as
