@@ -25,8 +25,9 @@
 
 import { DurableObject } from "cloudflare:workers";
 
+import { pendingToEvict } from "./address.ts";
 import { base64urlDecode, base64urlEncode, isHubAuth, randomBytes, verifyAuth } from "./auth.ts";
-import { addressKey, relayOrigin } from "./http.ts";
+import { addressKey, relayOrigin, requestAddressTiers } from "./http.ts";
 import { type Frame, FrameError, HEADER_LEN, dataCost, decode, encode, isSendable, sanitizeReason, sendable } from "./frame.ts";
 
 export interface Env {
@@ -110,7 +111,7 @@ const ALARM_SLACK_MS = 1_000;
 const MAX_AUTH_MESSAGE = 4096;
 /** Hubs still authenticating at once, per hub id; past it the oldest goes. */
 const MAX_PENDING_HUBS = 16;
-/** And per address (IPv4, or IPv6 /64). */
+/** And per address (IPv4, or IPv6 /64; twice that per /56 and four times per /48). */
 const MAX_PENDING_PER_ADDRESS = 4;
 /** Device bytes (flow-control cost) held for one stream while the hub grants no credit. */
 const MAX_QUEUED_PER_STREAM = 1024 * 1024;
@@ -170,7 +171,7 @@ type HubAttachment = {
   id: string;
   /** The relay origin the hub must have signed. */
   o: string;
-  /** The address it connected from (for the pending cap only). */
+  /** The address key it connected from, IPv4 or IPv6 /64 (for the pending caps only). */
   ip: string;
   /** The challenge, base64url, and when it was issued. */
   ch: string;
@@ -297,17 +298,18 @@ export class HubRelay extends DurableObject<Env> {
   }
 
   private async hubConnect(request: Request, hubId: string): Promise<Response> {
-    const ip = addressKey(request);
-    // A full room evicts its oldest occupant, from this address first: a
-    // flood of unanswered connects cannot keep the real hub out, it can only
-    // race the hub's one round trip.
+    const tiers = requestAddressTiers(request);
+    const ip = tiers[0]?.key ?? "unknown";
+    // A full share or a full room evicts an occupant: the oldest from this
+    // address's /64, /56 or /48 first, else the oldest from the most crowded
+    // address or /48. A flood of unanswered connects cannot keep the real hub
+    // out, however many /64s it rotates through: it only ever evicts itself.
     const pending = this.ctx
       .getWebSockets(TAG_HUB)
       .map((ws) => ({ ws, att: attachment(ws) }))
       .filter((p): p is { ws: WebSocket; att: HubAttachment } => p.att?.r === "hub" && p.att.s === "pending")
-      .sort((a, b) => a.att.at - b.att.at);
-    const mine = pending.filter((p) => p.att.ip === ip);
-    const evict = mine.length >= MAX_PENDING_PER_ADDRESS ? mine[0] : pending.length >= MAX_PENDING_HUBS ? pending[0] : undefined;
+      .map((p) => ({ ...p, key: p.att.ip, at: p.att.at }));
+    const evict = pendingToEvict(pending, tiers, MAX_PENDING_PER_ADDRESS, MAX_PENDING_HUBS);
     if (evict) this.bye(evict.ws, evict.att, CODE.LIMIT, "too many hubs authenticating");
 
     const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];

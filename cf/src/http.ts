@@ -1,6 +1,7 @@
 // Plain HTTP helpers shared by the Worker and the Durable Object. Pure:
 // no Workers-only imports, so cf/test runs them in Node.
 
+import { type AddressTier, addressKey as addressKeyOf, addressTiers } from "./address.ts";
 import { canonicalOrigin } from "./auth.ts";
 
 /** What these helpers read from the Worker's environment. */
@@ -43,13 +44,16 @@ export function escapeHtml(value: string): string {
 
 /** The address a caller is limited by: IPv4, or the /64 of an IPv6 address. */
 export function addressKey(request: Request): string {
-  const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
-  if (!ip.includes(":")) return ip;
-  const groups = ip.split("::");
-  const head = (groups[0] ?? "").split(":").filter(Boolean);
-  const tail = groups.length > 1 ? (groups[1] ?? "").split(":").filter(Boolean) : [];
-  const full = [...head, ...Array(Math.max(0, 8 - head.length - tail.length)).fill("0"), ...tail];
-  return `${full.slice(0, 4).join(":")}::/64`;
+  return addressKeyOf(clientAddress(request));
+}
+
+/** Every prefix a caller counts under (see {@link addressTiers}). */
+export function requestAddressTiers(request: Request): AddressTier[] {
+  return addressTiers(clientAddress(request));
+}
+
+function clientAddress(request: Request): string {
+  return request.headers.get("CF-Connecting-IP") ?? "unknown";
 }
 
 /**

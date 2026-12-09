@@ -19,6 +19,7 @@ of Cloudflare: both speak the same protocol to the same clients.
 | `src/auth.ts` | hub ids, origins, strict Ed25519 auth (checked against `web/test/vectors.json`) |
 | `src/frame.ts` | the binary frame codec, byte for byte as `crates/protocol/src/frame.rs` |
 | `src/http.ts` | pure HTTP helpers shared by both |
+| `src/address.ts` | the prefixes an address counts under (IPv4; IPv6 /64, /56, /48) and which pending hub a full room gives up |
 
 ## Idle cost is zero
 
@@ -53,7 +54,8 @@ or need not:
 | Hub → device credit | handed back when the write to the device completes; device not reading 20 s → 4008 | handed back as the bytes drain from the device socket (`bufferedAmount`), coalesced per half window; nothing drained for 20 s → 4008 "the device is not reading". A `bufferedAmount` the relay cannot read (not a finite number ≥ 0, or a throwing getter) counts as nothing drained: 4008 "the relay cannot read the device socket's buffer" |
 | Hub not reading | write timeout 20 s → 4014 | device data waits while the hub socket has 1 MiB unsent; nothing drained for 20 s → 4014 "the hub is not reading". A `bufferedAmount` the relay cannot read counts as full, and a count becoming readable again is not progress: 4014 "the relay cannot read the hub socket's buffer" |
 | Device message larger than `max_frame` | refused at its frame header (1009) | the runtime reads the whole message first (up to 32 MiB), then 1009 |
-| Per-address limits | in process | Workers rate limiting bindings (`wrangler.toml`), a minute's allowance each; per hub: takeovers (persisted), stream opens, stream cap, pings in the object |
+| Per-address limits | in process | Workers rate limiting bindings (`wrangler.toml`), a minute's allowance each, keyed like the Rust relay's rates (IPv4 address or IPv6 /64); per hub: takeovers (persisted), stream opens, stream cap, pings in the object |
+| Hubs still authenticating | 256 relay-wide; concurrency caps per address count each IPv6 /56 (2×) and /48 (4×) too | 16 per hub id, 4 per address, 8 per IPv6 /56 and 16 per /48. A full share gives up its own oldest; a full room gives up the oldest from its most crowded group (an IPv4 address or IPv6 /48), so one allocation rotating through its /64s only evicts itself. Either way 4029 "too many hubs authenticating" |
 | Relay-wide caps (hubs, tunnels, connections, buffer budget) | in process | none: each hub is its own object; Cloudflare's limits apply |
 | `/healthz` | with hub and tunnel counts | `{"ok":true,"protocol":1,"version":"0.1.0"}` |
 | `/metrics` | Prometheus, with a token | none (404); use Cloudflare analytics |
@@ -87,7 +89,8 @@ Everything heavy runs on a Boat box, never on a laptop:
 ```sh
 (cd cf && npm ci && npm run typecheck && npm test)   # src and test types; frame codec, auth vs vectors, HTTP helpers,
                                                      # the relay pump failing closed on an unreadable bufferedAmount,
-                                                     # the production limits, a probe whose alarm cannot be armed
+                                                     # the production limits, a probe whose alarm cannot be armed,
+                                                     # address tiers and the pending room under a rotating /48
 (cd cf && npx wrangler deploy --dry-run --outdir dist)  # bundles without deploying
 PILL_LINK_LIVE_SLOW=1 ./scripts/interop-cf.sh          # wrangler dev + a Rust echo hub + live tests
 ```
