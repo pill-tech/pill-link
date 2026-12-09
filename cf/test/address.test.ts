@@ -76,6 +76,18 @@ test("a full /48 gives up its oldest", () => {
   assert.equal(evict(in48, "2001:db8:1:ff00::1"), "s0");
 });
 
+test("the /48 share decides in a room bigger than it", () => {
+  // At a room of 16 a full /48 is the whole room, so the room rule alone
+  // picks the same victim. At 32 only the /48 tier evicts: the room has
+  // space, and no /64 or /56 is full.
+  const v4 = [1, 2, 3, 4].map((n) => conn(`v4-${n}`, `203.0.113.${n}`));
+  const in48 = Array.from({ length: 16 }, (_, i) => conn(`s${i}`, `2001:db8:1:${(i >> 1).toString(16)}00:${i & 1}::1`));
+  const pending = [...v4, ...in48];
+  assert.equal(pendingToEvict(pending, addressTiers("2001:db8:1:ff00::1"), PER_ADDRESS, 32)?.name, "s0");
+  // Under its share, the same room takes it without evicting.
+  assert.equal(pendingToEvict(pending.slice(0, -1), addressTiers("2001:db8:1:ff00::1"), PER_ADDRESS, 32), undefined);
+});
+
 test("a full room gives up the oldest from the most crowded group, not the oldest of all", () => {
   const hub = conn("hub", "198.51.100.7");
   // Fifteen from one /48, spread so that no /64 or /56 of it is full.

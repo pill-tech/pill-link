@@ -109,7 +109,10 @@ export const PROBE_TIMEOUT_MS = 10_000;
 const ALARM_SLACK_MS = 1_000;
 /** The largest text message before `welcome`, in UTF-8 bytes. */
 const MAX_AUTH_MESSAGE = 4096;
-/** Hubs still authenticating at once, per hub id; past it the oldest goes. */
+/**
+ * Hubs still authenticating at once, per hub id; past it the oldest of the
+ * most crowded group (an IPv4 address or IPv6 /48) goes.
+ */
 const MAX_PENDING_HUBS = 16;
 /** And per address (IPv4, or IPv6 /64; twice that per /56 and four times per /48). */
 const MAX_PENDING_PER_ADDRESS = 4;
