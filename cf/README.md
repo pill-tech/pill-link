@@ -63,20 +63,29 @@ or need not:
 | Text `ping` from a hub after `welcome` | 4000 (unexpected text) | `pong` (the same auto-response covers every socket of the object) |
 | Logs and storage | short id prefixes in its own log; nothing on disk | no logs of its own, Workers Logs off; per hub id, a takeover bucket in DO storage until full again (~30 s), and pending one-shot alarms. Cloudflare sees every request |
 
-**To check on a staging deploy.** In workerd (`wrangler dev`), when the relay closes a
-*hibernatable* socket (a `bye`, a takeover, a stream closed with 4000/4012/4013...), the close frame
-reaches the peer at once, but the TCP connection is torn down about 10 s later. A WebSocket API's
-`close` event waits for that teardown. The Rust client acts on the close frame and is not affected;
-browsers see the code late. Tunnels refused at open (4004, 4029) use a short-lived non-hibernating
-socket and close at once. Whether Cloudflare's edge lingers the same way needs a staging check
-before `pill.link` moves.
+**Checked on staging (Cloudflare's edge, 2026-12-09).** When the relay closes a device's
+*hibernatable* socket (4012 when the hub leaves, a stream the hub closes, 4008...), the close
+frame reaches the peer within milliseconds, but the TCP connection is torn down 5 to 15 s later
+(measured 4.8 to 14.9 s, awake or after 15 s of quiet), as in workerd (`wrangler dev`, about
+10 s). A WebSocket API's `close` event waits for that teardown, so browsers see those codes late;
+the Rust client acts on the close frame and is not affected. A hub closed with `bye` (a
+takeover's 4013) is torn down at once. Tunnels refused at open (4004, 4029) use a short-lived
+non-hibernating socket and close at once (about 0.3 s, connect included).
 
-Also on staging: that `bufferedAmount` reads on hibernated sockets. An unreadable count fails
-closed, so the close reason is what tells: a slow device on a tunnel idle for over 60 s (past an
-eviction) ending 4008 "the device is not reading" proves the count is readable there, and
-"the relay cannot read the device socket's buffer" proves it is gone. Check the positive side
-too: a device that reads gets its Window back with no 4008, and device data reaches the hub with
-no 4014 (`cf/test/live.test.ts`'s quiet-tunnel test).
+`bufferedAmount` reads on hibernated sockets. An unreadable count fails closed, so the close
+reason is what tells: a slow device on a tunnel idle for over 60 s (past an eviction) ending 4008
+"the device is not reading" proves the count is readable there, and "the relay cannot read the
+device socket's buffer" would prove it gone. On staging, after 75 s and 150 s of quiet, it ended
+4008 "the device is not reading", and the positive side held too: a device that reads gets its
+Window back with no 4008, and device data reaches the hub with no 4014 (`cf/test/live.test.ts`'s
+quiet-tunnel test). The edge buffers a few MB toward a device that stops reading (about 5 MB on
+staging) before the object's `bufferedAmount` stops draining, so grants stop later than under
+workerd; the hub still never has more than a window unacknowledged. A hub that stops reading
+ends 4014 "the hub is not reading", its tunnels 4012.
+
+An idle hub costs no duration there either: a hub with ten idle tunnels for 30 min left the
+object with no active time between connecting and the next message (Cloudflare's
+`durableObjectsPeriodicGroups`, `activeTime`).
 
 Tuning (all optional; defaults are the Rust relay's): `PILL_LINK_PING_INTERVAL_MS` (20000),
 `PILL_LINK_IDLE_TIMEOUT_MS` (300000), `PILL_LINK_WRITE_TIMEOUT_MS` (20000), `PILL_LINK_MAX_STREAMS`
