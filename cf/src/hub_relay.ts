@@ -16,11 +16,14 @@
 // the hub's credit. An authenticated hub with idle tunnels costs nothing.
 //
 // Backpressure, as the Rust relay. Hub → device: the hub's credit comes back
-// only as its bytes leave the device socket's buffer, so a device that stops
-// reading holds at most one window, and is closed (4008, "the device is not
-// reading") after the write timeout. Device → hub: a frame goes to the hub
-// only within the hub's credit and while the hub socket's own buffer has
-// room; a hub that drains nothing for the write timeout is dropped (4014).
+// only as its bytes leave the device socket's buffer, so the hub never has
+// more than one window unacknowledged to a device that stops reading, and
+// the stream is closed (4008, "the device is not reading") after the write
+// timeout. Cloudflare's edge buffers more on top (about 5 MB on staging)
+// before the object's `bufferedAmount` stops draining. Device → hub: a frame
+// goes to the hub only within the hub's credit and while the hub socket's own
+// buffer has room; a hub that drains nothing for the write timeout is dropped
+// (4014).
 // Everything held for one hub, both directions, is capped (4029).
 
 import { DurableObject } from "cloudflare:workers";
@@ -345,7 +348,8 @@ export class HubRelay extends DurableObject<Env> {
       // Accepted and closed at once, so browsers can read the reason. Not
       // hibernatable: such a socket lives for one close handshake, and the
       // runtime tears its TCP connection down at once (a hibernatable one
-      // lingers ~10 s after the handshake in workerd).
+      // lingers after the handshake: ~10 s in workerd, 5-15 s at
+      // Cloudflare's edge).
       server.accept();
       safeClose(server, code, reason);
       return new Response(null, { status: 101, webSocket: client });

@@ -61,16 +61,19 @@ or need not:
 | `/metrics` | Prometheus, with a token | none (404); use Cloudflare analytics |
 | Text `ping` from a device | 1003 | `pong` (edge auto-response) |
 | Text `ping` from a hub after `welcome` | 4000 (unexpected text) | `pong` (the same auto-response covers every socket of the object) |
-| Logs and storage | short id prefixes in its own log; nothing on disk | no logs of its own, Workers Logs off; per hub id, a takeover bucket in DO storage until full again (~30 s), and pending one-shot alarms. Cloudflare sees every request |
+| Logs and storage | short id prefixes in its own log; nothing on disk | no logs of its own, Workers Logs off; per hub id, a takeover bucket in DO storage until full again (~30 s), and pending one-shot alarms. Cloudflare sees every request. The zone's Network Error Logging (NEL) must be off: with it on, browsers report failed requests to `a.nel.cloudflare.com` with their full URLs, hub ids included |
 
-**Checked on staging (Cloudflare's edge, 2026-12-09).** When the relay closes a device's
-*hibernatable* socket (4012 when the hub leaves, a stream the hub closes, 4008...), the close
-frame reaches the peer within milliseconds, but the TCP connection is torn down 5 to 15 s later
-(measured 4.8 to 14.9 s, awake or after 15 s of quiet), as in workerd (`wrangler dev`, about
-10 s). A WebSocket API's `close` event waits for that teardown, so browsers see those codes late;
-the Rust client acts on the close frame and is not affected. A hub closed with `bye` (a
-takeover's 4013) is torn down at once. Tunnels refused at open (4004, 4029) use a short-lived
-non-hibernating socket and close at once (about 0.3 s, connect included).
+**Checked on staging (Cloudflare's edge, 2026-12-09).** When the relay closed a device's
+*hibernatable* socket (4012 when the hub left, 4000 from a stream the hub closed), the close frame
+reached the peer within milliseconds, but a raw TLS client's TCP connection was torn down 4.8 to
+14.9 s later (awake or after 15 s of quiet), as in workerd (`wrangler dev`, about 10 s). Node's
+WebSocket (undici) fires `close` only at that teardown, so it saw those codes as late. Other
+relay-closed device sockets (4008...) are expected to behave alike but were not timed apart.
+Browsers were not measured: Chromium drops the connection itself 2 s after a server-started close
+(`kUnderlyingConnectionCloseTimeoutSeconds`), so Chrome should see the code within about 2 s;
+Safari and Firefox are unmeasured. The Rust client acts on the close frame and is not affected. A
+hub closed with `bye` (a takeover's 4013) was torn down at once. Tunnels refused at open (4004,
+4029) use a short-lived non-hibernating socket and close at once (about 0.3 s, connect included).
 
 `bufferedAmount` reads on hibernated sockets. An unreadable count fails closed, so the close
 reason is what tells: a slow device on a tunnel idle for over 60 s (past an eviction) ending 4008
@@ -126,3 +129,8 @@ relays must never share an origin), then `npx wrangler deploy`. Hubs on the old 
 relay keep working there; hubs need a `pill-link-client` built from `81f7b3e` on (it dials
 `/v1/hub/connect/{hub_id}`) before they move to this one: re-vendor pill-link in Pill and roll the
 hub out first.
+
+Before cutover, also check the `pill.link` zone has Network Error Logging off (zero telemetry: with
+it on, browsers report failed URLs, hub ids included, to Cloudflare, and keep the policy for up to
+7 days even after it is turned off): `curl -sI https://pill.link/healthz` (and the staging origin)
+must show neither a `nel` nor a `report-to` header. `test/config.test.ts` cannot see zone settings.
