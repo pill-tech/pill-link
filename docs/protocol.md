@@ -466,7 +466,12 @@ API**. What it changes for peers:
   Worker cannot do: at most 1 MiB per stream, and 4 MiB for everything
   held for one hub in both directions (past that, 4029). A hub that
   grants nothing for the idle timeout loses the stream (4008); a hub
-  socket that drains nothing for the write timeout is dropped (4014).
+  socket that drains nothing for the write timeout is dropped (4014,
+  "the hub is not reading"). A `bufferedAmount` the relay cannot read
+  (not a finite number of zero or more, or a getter that throws) counts
+  as full, so the stream stalls into the same codes, with the reasons
+  "the relay cannot read the device socket's buffer" (4008) and "the
+  relay cannot read the hub socket's buffer" (4014).
   While anything is in flight a short timer watches it, which also keeps
   the object from hibernating with data in memory.
 - **Messages are taken whole first.** The runtime receives a WebSocket
