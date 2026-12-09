@@ -15,6 +15,7 @@
 import { canonicalOrigin, isHubId } from "./auth.ts";
 import { addressKey, escapeHtml, json, percentEncode, relayOrigin, text, withSecurityHeaders } from "./http.ts";
 import { type Env, HubRelay } from "./hub_relay.ts";
+import { edgeCountry, emitHubMetric, metricsEnabled, withEdgeCountry } from "./metrics.ts";
 
 export { HubRelay };
 export type { Env };
@@ -25,8 +26,13 @@ const ROOT_TEXT =
 const PAIR_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-function pair(env: Env, request: Request, hubId: string): Response {
+function pair(env: Env, request: Request, hubId: string, ctx: ExecutionContext): Response {
   if (!isHubId(hubId)) return text("bad hub id", 400);
+  // The pairing funnel's first step: its cohort hash and country, off the
+  // response's path. Never on HEAD (link previews, probes).
+  if (request.method === "GET" && metricsEnabled(env)) {
+    ctx.waitUntil(emitHubMetric(env, hubId, { event: "pair_redirect", country: edgeCountry(request) }));
+  }
   const origin = relayOrigin(env, request);
   const headers = { "Content-Security-Policy": PAIR_CSP, "Cache-Control": "no-store" };
   const app = env.PILL_LINK_APP_URL;
@@ -64,7 +70,7 @@ function stub(env: Env, hubId: string): DurableObjectStub<HubRelay> {
   return env.HUB_RELAY.get(env.HUB_RELAY.idFromName(hubId));
 }
 
-async function route(request: Request, env: Env): Promise<Response> {
+async function route(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const url = new URL(request.url);
   const path = url.pathname;
   const parts = path.split("/");
@@ -74,7 +80,7 @@ async function route(request: Request, env: Env): Promise<Response> {
   if (path === "/healthz") {
     return json({ ok: true, protocol: 1, version: VERSION }, 200, { "Cache-Control": "no-store" });
   }
-  if (parts.length === 3 && parts[1] === "pair") return pair(env, request, parts[2] ?? "");
+  if (parts.length === 3 && parts[1] === "pair") return pair(env, request, parts[2] ?? "", ctx);
 
   // /v1/hub/{hub_id}/status
   if (parts.length === 5 && parts[1] === "v1" && parts[2] === "hub" && parts[4] === "status" && parts[3] !== "connect") {
@@ -106,7 +112,7 @@ async function route(request: Request, env: Env): Promise<Response> {
     if (!isHubId(hubId)) return text("bad hub id", 400);
     if (!isUpgrade(request)) return text("expected a WebSocket upgrade\n", 426);
     if (!(await allowed(env.HUB_CONNECT_LIMITER, request))) return text("too many hub connection attempts", 429);
-    return stub(env, hubId).fetch(request);
+    return stub(env, hubId).fetch(withEdgeCountry(request, metricsEnabled(env)));
   }
 
   // WS /v1/tunnel/{hub_id}
@@ -115,10 +121,11 @@ async function route(request: Request, env: Env): Promise<Response> {
     if (!isHubId(hubId)) return text("bad hub id", 400);
     if (!isUpgrade(request)) return text("expected a WebSocket upgrade\n", 426);
     if (!(await allowed(env.TUNNEL_LIMITER, request))) return text("too many tunnels opened from this address", 429);
-    return stub(env, hubId).fetch(request);
+    return stub(env, hubId).fetch(withEdgeCountry(request, metricsEnabled(env)));
   }
 
-  // No /metrics here: Cloudflare's own analytics cover the relay.
+  // No /metrics here: Cloudflare's own analytics cover the relay, and the
+  // optional zero-knowledge points of src/metrics.ts go to Analytics Engine.
   return text("not found\n", 404);
 }
 
@@ -129,7 +136,7 @@ function overHttps(env: Env, request: Request): boolean {
 }
 
 export default {
-  async fetch(request, env): Promise<Response> {
-    return withSecurityHeaders(await route(request, env), overHttps(env, request));
+  async fetch(request, env, ctx): Promise<Response> {
+    return withSecurityHeaders(await route(request, env, ctx), overHttps(env, request));
   },
 } satisfies ExportedHandler<Env>;
