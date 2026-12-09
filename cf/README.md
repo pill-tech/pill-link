@@ -77,7 +77,8 @@ A close reason saying "the relay cannot read" means the runtime's count is gone.
 
 Tuning (all optional; defaults are the Rust relay's): `PILL_LINK_PING_INTERVAL_MS` (20000),
 `PILL_LINK_IDLE_TIMEOUT_MS` (300000), `PILL_LINK_WRITE_TIMEOUT_MS` (20000), `PILL_LINK_MAX_STREAMS`
-(256). `wrangler.test.toml` sets short ones for the live tests.
+(256). `wrangler.toml` sets none of them, and `test/config.test.ts` checks that it doesn't.
+`wrangler.test.toml` sets short ones for the live tests.
 
 ## Develop and test
 
@@ -85,7 +86,8 @@ Everything heavy runs on a Boat box, never on a laptop:
 
 ```sh
 (cd cf && npm ci && npm run typecheck && npm test)   # src and test types; frame codec, auth vs vectors, HTTP helpers,
-                                                     # the relay pump failing closed on an unreadable bufferedAmount
+                                                     # the relay pump failing closed on an unreadable bufferedAmount,
+                                                     # the production limits
 (cd cf && npx wrangler deploy --dry-run --outdir dist)  # bundles without deploying
 PILL_LINK_LIVE_SLOW=1 ./scripts/interop-cf.sh          # wrangler dev + a Rust echo hub + live tests
 ```
