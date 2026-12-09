@@ -20,6 +20,7 @@ of Cloudflare: both speak the same protocol to the same clients.
 | `src/frame.ts` | the binary frame codec, byte for byte as `crates/protocol/src/frame.rs` |
 | `src/http.ts` | pure HTTP helpers shared by both |
 | `src/address.ts` | the prefixes an address counts under (IPv4; IPv6 /64, /56, /48) and which pending hub a full room gives up |
+| `src/metrics.ts` | optional zero-knowledge lifecycle metrics to Workers Analytics Engine (see [Metrics](#metrics)) |
 
 ## Idle cost is zero
 
@@ -58,7 +59,7 @@ or need not:
 | Hubs still authenticating | 256 relay-wide; concurrency caps per address count each IPv6 /56 (2×) and /48 (4×) too | 16 per hub id, 4 per address, 8 per IPv6 /56 and 16 per /48. A full share gives up its own oldest; a full room gives up the oldest from its most crowded group (an IPv4 address or IPv6 /48), so one allocation rotating through its /64s only evicts itself. Either way 4029 "too many hubs authenticating" |
 | Relay-wide caps (hubs, tunnels, connections, buffer budget) | in process | none: each hub is its own object; Cloudflare's limits apply |
 | `/healthz` | with hub and tunnel counts | `{"ok":true,"protocol":1,"version":"0.1.0"}` |
-| `/metrics` | Prometheus, with a token | none (404); use Cloudflare analytics |
+| `/metrics` | Prometheus, with a token | none (404); use Cloudflare analytics, and the optional lifecycle points of [Metrics](#metrics) |
 | Text `ping` from a device | 1003 | `pong` (edge auto-response) |
 | Text `ping` from a hub after `welcome` | 4000 (unexpected text) | `pong` (the same auto-response covers every socket of the object) |
 | Logs and storage | short id prefixes in its own log; nothing on disk | no logs of its own, Workers Logs off; per hub id, a takeover bucket in DO storage until full again (~30 s), and pending one-shot alarms. Cloudflare sees every request. The zone's Network Error Logging (NEL) must be off: with it on, browsers report failed requests to `a.nel.cloudflare.com` with their full URLs, hub ids included |
@@ -95,6 +96,65 @@ Tuning (all optional; defaults are the Rust relay's): `PILL_LINK_PING_INTERVAL_M
 (256). `wrangler.toml` sets none of them, and `test/config.test.ts` checks that it doesn't.
 `wrangler.test.toml` sets short ones for the live tests.
 
+## Metrics
+
+Optional, off by default, and zero-knowledge. `src/metrics.ts` writes a few lifecycle points per
+hub to the Workers Analytics Engine dataset `pill_relay_analytics`, for weekly active hubs, cohort
+retention (D1/D7/D30/D90) and the pairing funnel. It runs only when **both** are set:
+
+- the `RELAY_ANALYTICS` binding (the commented `[[analytics_engine_datasets]]` stanza in
+  `wrangler.toml`), and
+- the `RELAY_METRICS_PEPPER` secret (`npx wrangler secret put RELAY_METRICS_PEPPER`): random, at
+  least 32 characters once surrounding whitespace is trimmed (for example `openssl rand -hex 32`).
+
+With either missing, or a pepper shorter than 32 characters or only whitespace (self-hosted,
+`wrangler dev`, the unit tests), nothing is written and nothing changes. There is no fallback to a raw
+or weakly peppered hub id. The pepper is trimmed before use, so setting the same secret again with or
+without a trailing newline keeps every hash. Writes never throw into the relay, and Workers Logs stay
+off.
+
+**Keep a copy of the pepper offline** (a password manager or the Keychain) as well as in Cloudflare
+Secrets, which cannot be read back. Every cohort hash comes from it: rotating it, or losing it and
+setting a new one, changes every hub's hash, and retention history starts again from zero.
+
+**Columns** (locked with `ops/growth`; its SQL reads them by position):
+
+| Column | Field | Value |
+| --- | --- | --- |
+| `index1`, `blob1` | `event` | `hub_online`, `hub_heartbeat`, `hub_offline`, `tunnel_open`, `tunnel_close`, `pair_redirect` (`push_wake` is reserved for a future push relay, not written yet) |
+| `blob2` | `hub_cohort_hash` | the first 64 bits, 16 lowercase hex characters, of HMAC-SHA256(pepper, hub_id): stable across days, not reversible without the pepper |
+| `blob3` | `intensity_bucket` | `idle` (no frames, no bytes), `light` (under 64 KiB and under 50 frames), `moderate` (64 KiB to under 4 MiB, or 50+ frames), `heavy` (4 MiB+); `""` on `pair_redirect`, `hub_online` and `tunnel_open` |
+| `blob4` | `country` | `request.cf.country` on `pair_redirect`, `hub_online` (its connect request) and `tunnel_open`; `""` on the others |
+| `double1` | `duration_ms` | the session (`hub_offline`), the tunnel (`tunnel_close`) or the window since the last heartbeat (`hub_heartbeat`); 0 otherwise |
+| `double2` | `active_clients` | open tunnels on the hub when written (after a close, without it); 0 on `pair_redirect` |
+| `double3` | `frames_bucket` | data frames forwarded, floored to 0, 1, 10, 100, 1000, 10000 |
+| `double4` | `bytes_bucket` | ciphertext bytes forwarded, floored to 0, 1 KiB, 16 KiB, 64 KiB, 512 KiB, 4 MiB, 32 MiB |
+
+**When.** `pair_redirect` on a valid `GET /pair/{hub_id}` that someone opened: not `HEAD`, not a bad
+id, not a link preview (`Slackbot`, `Discordbot`, `WhatsApp`, `TelegramBot`, `facebookexternalhit`,
+`Twitterbot`, `LinkedInBot`, `Applebot`), not a prefetch or prerender (`Purpose`, `Sec-Purpose`), and,
+when the client sends `Sec-Fetch-Mode`, only a `navigate`. `hub_online`
+when a hub is welcomed; `hub_offline` when an authenticated hub goes (its unreported traffic).
+`tunnel_open` / `tunnel_close` per device tunnel (a closed tunnel's whole traffic). `hub_heartbeat`
+at most every 15 minutes, and only when something already woke the hub's object (a message, a
+tunnel, a status check, an alarm): there is no alarm of its own, so an idle hub stays hibernated and
+costs nothing; its next point or its `hub_offline` carries what it saw. Counters live in the
+sockets' attachments, so hibernation loses neither durations nor counts. Never one point per frame.
+Tunnel points are capped per hub at 200 at once, then one per 100 ms, because anyone who knows a hub
+id can open tunnels; hub points are never held back by that cap (they are bounded by the takeover
+limit and the 15-minute throttle), so a hub's heartbeats and its `hub_offline` survive tunnel churn.
+One invocation writes at most 202 points (WAE takes 250). A heartbeat that cannot be written is
+retried a minute later with its whole window, never marked reported. A code
+deploy drops sockets without a close, so a hub may have no `hub_offline`; retention reads
+`hub_online` and `hub_heartbeat`.
+
+**Never written:** hub ids, client addresses (points carry only the edge's country, which the Worker
+passes the Durable Object in an `X-Pill-Country` header it sets itself after dropping any a client
+sent; the object still gets `CF-Connecting-IP` for its per-address limits, as before, and that never
+reaches a point), keys,
+challenges, nonces, payloads, or pairing fragments (`#k=…&t=…` never leaves the browser). Frames are
+counted by length; their contents are never read.
+
 ## Develop and test
 
 Everything heavy runs on a Boat box, never on a laptop:
@@ -103,7 +163,9 @@ Everything heavy runs on a Boat box, never on a laptop:
 (cd cf && npm ci && npm run typecheck && npm test)   # src and test types; frame codec, auth vs vectors, HTTP helpers,
                                                      # the relay pump failing closed on an unreadable bufferedAmount,
                                                      # the production limits, a probe whose alarm cannot be armed,
-                                                     # address tiers and the pending room under a rotating /48
+                                                     # address tiers and the pending room under a rotating /48,
+                                                     # metrics: no-op without binding or pepper, cohort hash,
+                                                     # buckets, every lifecycle point, a spoofed country
 (cd cf && npx wrangler deploy --dry-run --outdir dist)  # bundles without deploying
 PILL_LINK_LIVE_SLOW=1 ./scripts/interop-cf.sh          # wrangler dev + a Rust echo hub + live tests
 ```

@@ -42,6 +42,15 @@ name = "STATUS_LIMITER"
 namespace_id = "7103"
 simple = { limit = 60, period = 60 }
 
+# Optional zero-knowledge metrics (src/metrics.ts, cf/README.md "Metrics"):
+# lifecycle points to Workers Analytics Engine, keyed by a peppered cohort
+# hash, never a hub id or an address. Off until both the dataset below is
+# uncommented and the secret is set (`npx wrangler secret put
+# RELAY_METRICS_PEPPER`); with either missing nothing is written.
+# [[analytics_engine_datasets]]
+# binding = "RELAY_ANALYTICS"
+# dataset = "pill_relay_analytics"
+
 # Zero telemetry: no Workers Logs. Invocation logs would keep every request's
 # URL (full hub ids included) at Cloudflare for days.
 [observability]
