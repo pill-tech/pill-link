@@ -31,10 +31,30 @@ const TUNING = ["PILL_LINK_PING_INTERVAL_MS", "PILL_LINK_IDLE_TIMEOUT_MS", "PILL
 
 const DEFAULTS: Config = { pingIntervalMs: 20_000, idleTimeoutMs: 300_000, writeTimeoutMs: 20_000, maxStreams: 256 };
 
-/** The settings a wrangler file sets, comments left out. */
-function settings(file: string): string[] {
-  const source = readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
-  return [...source.matchAll(/^\s*([A-Z_]+)\s*=/gm)].map((m) => m[1]!);
+/** Which config() field each tuning setting sets. */
+const FIELDS: [string, keyof Config][] = [
+  ["PILL_LINK_PING_INTERVAL_MS", "pingIntervalMs"],
+  ["PILL_LINK_IDLE_TIMEOUT_MS", "idleTimeoutMs"],
+  ["PILL_LINK_WRITE_TIMEOUT_MS", "writeTimeoutMs"],
+  ["PILL_LINK_MAX_STREAMS", "maxStreams"],
+];
+
+/** A TOML text with its comment lines left out. */
+function uncommented(source: string): string {
+  return source.split("\n").filter((line) => !/^\s*#/.test(line)).join("\n");
+}
+
+/** A wrangler file, comment lines left out. */
+function wrangler(file: string): string {
+  return uncommented(readFileSync(new URL(`../${file}`, import.meta.url), "utf8"));
+}
+
+/**
+ * The tuning settings a TOML text names anywhere outside a comment line:
+ * bare, quoted or dotted keys and inline tables alike.
+ */
+function tuningIn(text: string): string[] {
+  return TUNING.filter((name) => text.includes(name));
 }
 
 test("with no tuning set, config() gives the Rust relay's defaults", () => {
@@ -52,17 +72,41 @@ test("welcome announces the production limits", () => {
 });
 
 test("wrangler.toml sets no tuning, so production runs on the defaults", () => {
-  const prod = settings("wrangler.toml");
+  const prod = wrangler("wrangler.toml");
   // The file is read: its two origins are there.
   assert.ok(prod.includes("PILL_LINK_PUBLIC_URL") && prod.includes("PILL_LINK_APP_URL"));
-  assert.deepEqual(prod.filter((name) => TUNING.includes(name)), []);
+  assert.deepEqual(tuningIn(prod), []);
   // Control: the same check finds the test config's short values.
-  assert.deepEqual(settings("wrangler.test.toml").filter((name) => TUNING.includes(name)).sort(), [...TUNING].sort());
+  assert.deepEqual(tuningIn(wrangler("wrangler.test.toml")), TUNING);
 });
 
-test("each tuning setting is one config() reads", () => {
-  for (const name of TUNING) {
-    assert.notDeepEqual(config({ [name]: "4000" }), DEFAULTS, name);
+test("the wrangler check finds tuning however TOML spells the key", () => {
+  for (const spelling of [
+    'PILL_LINK_MAX_STREAMS = "8"',
+    '"PILL_LINK_WRITE_TIMEOUT_MS" = "4000"',
+    'vars.PILL_LINK_IDLE_TIMEOUT_MS = "4000"',
+    'vars = { PILL_LINK_PING_INTERVAL_MS = "3000" }',
+    '[env.staging.vars]\nPILL_LINK_MAX_STREAMS = "8"',
+  ]) {
+    assert.equal(tuningIn(uncommented(spelling)).length, 1, spelling);
+  }
+  // A comment line is not a setting.
+  assert.deepEqual(tuningIn(uncommented('  # PILL_LINK_MAX_STREAMS = "8"')), []);
+});
+
+test("config() reads exactly the tuning settings, each into its own field", () => {
+  const read: string[] = [];
+  const env = new Proxy({} as Record<string, string | undefined>, {
+    get(_target, key) {
+      if (typeof key === "string") read.push(key);
+      return undefined;
+    },
+  });
+  assert.deepEqual(config(env), DEFAULTS);
+  assert.deepEqual([...new Set(read)].sort(), [...TUNING].sort());
+  assert.deepEqual(FIELDS.map(([name]) => name), TUNING);
+  for (const [name, field] of FIELDS) {
+    assert.deepEqual(config({ [name]: "4000" }), { ...DEFAULTS, [field]: 4000 }, name);
   }
 });
 
