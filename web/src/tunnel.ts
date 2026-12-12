@@ -109,17 +109,81 @@ const Y_ORDER_8 = 0x7a03ac9277fdc74ec6cc392cfa53202a0f67100d760b3cba4fd84d3d706a
  */
 const SMALL_ORDER_Y = [1n, P - 1n, 0n, Y_ORDER_8, P - Y_ORDER_8];
 
+/** The order of the Ed25519 base point. */
+const L = (1n << 252n) + 27742317777372353535851937790883648493n;
+/** The curve's d: -121665 / 121666 mod p. */
+const D = 37095705934669439343138083508754565189542113879843219016388785533085940283555n;
+
+function littleEndian(bytes: Uint8Array, maskTop: boolean): bigint {
+  let n = 0n;
+  for (let i = bytes.length - 1; i >= 0; i--) {
+    const b = i === bytes.length - 1 && maskTop ? bytes[i]! & 0x7f : bytes[i]!;
+    n = (n << 8n) | BigInt(b);
+  }
+  return n;
+}
+
+function modPow(base: bigint, exponent: bigint, modulus: bigint): bigint {
+  let result = 1n;
+  let b = base % modulus;
+  let e = exponent;
+  while (e > 0n) {
+    if (e & 1n) result = (result * b) % modulus;
+    b = (b * b) % modulus;
+    e >>= 1n;
+  }
+  return result;
+}
+
 /**
- * Whether 32 bytes are an Ed25519 key a hub could hold: not one of the
- * small-order points (which "verify" signatures they never made under some
- * implementations), and canonically encoded (y below p). The Rust side
- * refuses the same keys; WebCrypto does not promise to.
+ * Whether 32 bytes are a usable Ed25519 point encoding: canonical (y below
+ * p) and not one of the small-order points (which "verify" signatures they
+ * never made under some implementations). Used for a hub's key (as the Rust
+ * side's HubKey::from_bytes) and for a signature's R (as ed25519-dalek's
+ * verify_strict); WebCrypto does not promise to refuse them. As the relay's
+ * cf/src/auth.ts.
  */
-export function isUsableHubKey(bytes: Uint8Array): boolean {
+export function isUsablePoint(bytes: Uint8Array): boolean {
   if (bytes.length !== 32) return false;
-  let y = 0n;
-  for (let i = 31; i >= 0; i--) y = (y << 8n) | BigInt(i === 31 ? bytes[i]! & 0x7f : bytes[i]!);
+  const y = littleEndian(bytes, true);
   return y < P && !SMALL_ORDER_Y.includes(y);
+}
+
+/** Whether 32 bytes are an Ed25519 key a hub could hold ({@link isUsablePoint}). */
+export function isUsableHubKey(bytes: Uint8Array): boolean {
+  return isUsablePoint(bytes);
+}
+
+/**
+ * Whether 32 bytes decode to a point on Ed25519 (some x exists for y), as
+ * ed25519-dalek's point decompression: x^2 = (y^2 - 1) / (d y^2 + 1) must
+ * be a square mod p. As the relay's cf/src/auth.ts.
+ */
+export function isOnCurve(bytes: Uint8Array): boolean {
+  if (bytes.length !== 32) return false;
+  const y = littleEndian(bytes, true);
+  if (y >= P) return false;
+  const y2 = (y * y) % P;
+  const u = (y2 - 1n + P) % P;
+  const v = (D * y2 + 1n) % P;
+  const x2 = (u * modPow(v, P - 2n, P)) % P;
+  return x2 === 0n || modPow(x2, (P - 1n) / 2n, P) === 1n;
+}
+
+/** Whether a signature's S (32 bytes, little-endian) is a canonical scalar (below L). */
+export function isCanonicalScalar(bytes: Uint8Array): boolean {
+  return bytes.length === 32 && littleEndian(bytes, false) < L;
+}
+
+/**
+ * Whether a 64-byte Ed25519 signature has the shape verify_strict accepts:
+ * R a usable point on the curve, S a canonical scalar. Checked before
+ * WebCrypto, which does not promise to refuse the others.
+ */
+export function isStrictSignature(sig: Uint8Array): boolean {
+  if (sig.length !== 64) return false;
+  const r = sig.subarray(0, 32);
+  return isUsablePoint(r) && isOnCurve(r) && isCanonicalScalar(sig.subarray(32));
 }
 
 /** The 32 bytes of a hub key (43 characters of unpadded base64url). */
@@ -127,7 +191,7 @@ export function decodeHubKey(hubKey: string): Bytes {
   if (hubKey.length !== 43) throw new TunnelError("a hub key is 43 characters of base64url");
   const bytes = base64urlDecode(hubKey);
   if (bytes.length !== 32 || base64urlEncode(bytes) !== hubKey) throw new TunnelError("bad hub key");
-  if (!isUsableHubKey(bytes)) throw new TunnelError("not a usable hub key");
+  if (!isUsablePoint(bytes) || !isOnCurve(bytes)) throw new TunnelError("not a usable hub key");
   return bytes;
 }
 
@@ -416,6 +480,9 @@ export class Initiator {
     }
     const hubEphemeral = copy(reply.subarray(5, 37));
     const signature = copy(reply.subarray(37));
+    // As verify_strict (and the relay's check of a hub's auth): a signature
+    // whose R or S no strict verifier accepts is refused before WebCrypto.
+    if (!isStrictSignature(signature)) throw new TunnelError("the hub's signature does not match its key");
     const th = await sha256(encoder.encode("pill-link/v1/e2e-transcript"), this.hubKey, this.publicKey, hubEphemeral);
     const verifyKey = await crypto.subtle.importKey("raw", this.hubKey, { name: "Ed25519" }, false, ["verify"]);
     const ok = await crypto.subtle.verify(
