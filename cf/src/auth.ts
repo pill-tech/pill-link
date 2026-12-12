@@ -267,12 +267,14 @@ function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
 
 /**
  * Strict Ed25519 verification, as ed25519-dalek's verify_strict: the key
- * and the signature's R must be canonical and not of small order, S must be
- * a canonical scalar, and WebCrypto checks the (cofactorless) equation.
+ * and the signature's R must be canonical, on the curve and not of small
+ * order, S must be a canonical scalar, and WebCrypto checks the
+ * (cofactorless) equation. As web/src/tunnel.ts checks a hub's handshake.
  */
 export async function verifyStrict(key: Uint8Array, message: Uint8Array, sig: Uint8Array): Promise<boolean> {
   if (sig.length !== 64 || !isUsablePoint(key)) return false;
-  if (!isUsablePoint(sig.subarray(0, 32)) || !isCanonicalScalar(sig.subarray(32))) return false;
+  const r = sig.subarray(0, 32);
+  if (!isUsablePoint(r) || !isOnCurve(r) || !isCanonicalScalar(sig.subarray(32))) return false;
   let verifyKey: CryptoKey;
   try {
     verifyKey = await crypto.subtle.importKey("raw", new Uint8Array(key), { name: "Ed25519" }, false, ["verify"]);

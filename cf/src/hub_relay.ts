@@ -482,7 +482,10 @@ export class HubRelay extends DurableObject<Env> {
     if (!this.openRate.take(now)) return refuse(CODE.LIMIT, "too many new streams to this hub");
     if (evict) this.closeStream(evict.att.id, CODE.LIMIT, "evicted: hub at stream limit");
 
-    const hubAtt = hub.att;
+    // Closing the evicted tunnel saved its unreported traffic (metrics) on
+    // the hub's attachment: read it again, or the copy read above, saved
+    // below, would wipe that.
+    const hubAtt = evict ? ((attachment(hub.ws) as HubAttachment | null) ?? hub.att) : hub.att;
     let id = hubAtt.ns >>> 0;
     for (;;) {
       if (id !== 0 && !this.device(id)) break;

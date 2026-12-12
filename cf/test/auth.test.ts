@@ -165,6 +165,39 @@ test("strict verification refuses small-order keys and R, and a non-canonical S"
   assert.ok(isCanonicalScalar(sig.subarray(32)));
 });
 
+test("strict verification refuses an off-curve R itself, even under a WebCrypto that accepts anything", async () => {
+  const v = vectors.auth;
+  const key = b(vectors.hub_key);
+  const message = b(v.message);
+  const sig = b(v.sig);
+  // y = 2: canonical, of no small order, but not on the curve.
+  const offCurve = new Uint8Array(32);
+  offCurve[0] = 2;
+  assert.equal(isUsablePoint(offCurve), true);
+  assert.equal(isOnCurve(offCurve), false);
+  // A lax WebCrypto (Node's own refuses an off-curve R already, so without
+  // this the test could not tell the relay's check from WebCrypto's).
+  const subtle = crypto.subtle as SubtleCrypto & { verify: SubtleCrypto["verify"] };
+  let verifyCalls = 0;
+  Object.defineProperty(subtle, "verify", {
+    configurable: true,
+    writable: true,
+    value: async () => {
+      verifyCalls++;
+      return true;
+    },
+  });
+  try {
+    assert.equal(await verifyStrict(key, message, sig), true, "control: the stub is reached");
+    assert.equal(verifyCalls, 1);
+    assert.equal(await verifyStrict(key, message, concat(offCurve, sig.subarray(32))), false);
+    assert.equal(verifyCalls, 1, "refused before WebCrypto is asked");
+  } finally {
+    delete (subtle as { verify?: unknown }).verify;
+  }
+  assert.equal(Object.hasOwn(crypto.subtle, "verify"), false);
+});
+
 test("base64url is strict: no padding, no stray bits", () => {
   assert.deepEqual([...b("AQID")], [1, 2, 3]);
   assert.equal(base64urlDecode("AQI="), null);

@@ -80,6 +80,7 @@ Object.assign(globalThis, {
 // Imported by URL so the test's type check does not pull in the Workers types.
 type Relay = {
   fetch(request: Request): Promise<Response>;
+  webSocketMessage(ws: FakeSocket, message: string | ArrayBuffer): Promise<void>;
   webSocketClose(ws: FakeSocket, code: number, reason: string, wasClean: boolean): Promise<void>;
 };
 const relayModule = (await import(new URL("../src/hub_relay.ts", import.meta.url).href)) as {
@@ -94,14 +95,27 @@ const ADDRESS_FULL = "too many streams to this hub from this address";
 const EVICTED = "evicted: hub at stream limit";
 const RATE = "too many new streams to this hub from this address";
 
+interface Options {
+  /** PILL_LINK_MAX_STREAMS. */
+  maxStreams?: number;
+  /** More of the relay's environment (metrics). */
+  env?: Record<string, unknown>;
+  /** More of the hub's attachment (metrics fields). */
+  hub?: Record<string, unknown>;
+  /** Device attachments already open when the relay starts (as after a deploy). */
+  devices?: Record<string, unknown>[];
+}
+
 /** A relay holding one authenticated hub; `maxStreams` as PILL_LINK_MAX_STREAMS. */
-function setup(t: TestContext, maxStreams?: number) {
+function setup(t: TestContext, options: number | Options = {}) {
+  const { maxStreams, env = {}, hub: hubExtra = {}, devices = [] } = typeof options === "number" ? { maxStreams: options } : options;
   t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
   const now = Date.now();
   const hub = new FakeSocket(["hub"], {
-    r: "hub", s: "authed", id: "hub", o: "http://relay.test", ip: "ip", ch: "", at: now, sp: true, ns: 1, hd: now, pr: 0,
+    r: "hub", s: "authed", id: "hub", o: "http://relay.test", ip: "ip", ch: "", at: now, sp: true, ns: 1, hd: now, pr: 0, ...hubExtra,
   });
   const sockets: FakeSocket[] = [hub];
+  for (const att of devices) sockets.push(new FakeSocket(["dev", `s:${String(att.id)}`], structuredClone(att)));
   const ctx = {
     getWebSockets: (tag: string) => sockets.filter((ws) => ws.tags.includes(tag)),
     setWebSocketAutoResponse: () => {},
@@ -109,6 +123,7 @@ function setup(t: TestContext, maxStreams?: number) {
       ws.tags = tags;
       sockets.push(ws);
     },
+    waitUntil: () => {},
     storage: {
       getAlarm: async () => null,
       setAlarm: async () => {},
@@ -118,14 +133,18 @@ function setup(t: TestContext, maxStreams?: number) {
       delete: async () => {},
     },
   };
-  const relay = new HubRelay(ctx, maxStreams === undefined ? {} : { PILL_LINK_MAX_STREAMS: String(maxStreams) });
-  /** A tunnel open from `ip`, a millisecond after the last: its server-side socket, open or refused. */
-  const open = async (ip: string): Promise<FakeSocket> => {
-    t.mock.timers.tick(1);
+  const relayEnv = { ...env, ...(maxStreams === undefined ? {} : { PILL_LINK_MAX_STREAMS: String(maxStreams) }) } as Record<string, string>;
+  const relay = new HubRelay(ctx, relayEnv);
+  let current = relay;
+  /** A fresh HubRelay over the same sockets, as after hibernation: nothing in memory, only attachments. */
+  const wake = (): Relay => (current = new HubRelay(ctx, relayEnv));
+  /** A tunnel open from `ip` (no header when null), `tick` ms after the last: its server-side socket, open or refused. */
+  const open = async (ip: string | null, tick = 1): Promise<FakeSocket> => {
+    if (tick > 0) t.mock.timers.tick(tick);
     lastServer = null;
-    const answer = await relay.fetch(
-      new Request("http://relay.test/v1/tunnel/hub", { headers: { Upgrade: "websocket", "CF-Connecting-IP": ip } }),
-    );
+    const headers: Record<string, string> = { Upgrade: "websocket" };
+    if (ip !== null) headers["CF-Connecting-IP"] = ip;
+    const answer = await current.fetch(new Request("http://relay.test/v1/tunnel/hub", { headers }));
     assert.equal(answer.status, 101);
     assert.ok(lastServer);
     return lastServer;
@@ -136,7 +155,8 @@ function setup(t: TestContext, maxStreams?: number) {
     return out;
   };
   const live = () => sockets.filter((ws) => ws.tags.includes("dev") && !ws.closed);
-  return { relay, hub, open, openMany, live };
+  const hubAtt = () => hub.deserializeAttachment() as Record<string, unknown>;
+  return { relay, hub, open, openMany, live, wake, hubAtt, sockets };
 }
 
 function assertOpen(ws: FakeSocket, what: string): void {
@@ -246,4 +266,118 @@ test("a caller refused by its address rate evicts nobody", async (t) => {
   // Control: a caller with rate left does evict.
   assertOpen(await open("192.0.2.1"), "a fresh address");
   assert.deepEqual(flood[0]!.closed, { code: LIMIT, reason: EVICTED });
+});
+
+// ------------------------------------------------------------ Review 1 (P2-1, M4)
+
+type Point = { indexes: string[]; blobs: string[]; doubles: number[] };
+const HUB_ID = "abcdefghijklmnopqrstuvwxyz234567";
+const PEPPER = "test-pepper-0123456789abcdef-0123456789";
+const HEARTBEAT_INTERVAL_MS = 15 * 60 * 1000;
+
+test("an evicted tunnel's unreported traffic stays on the hub, and reaches its next heartbeat (P2-1)", async (t) => {
+  const points: Point[] = [];
+  const now = 1_000_000;
+  const { relay, open, hubAtt } = setup(t, {
+    maxStreams: 2,
+    env: { RELAY_ANALYTICS: { writeDataPoint: (p: Point) => points.push(p) }, RELAY_METRICS_PEPPER: PEPPER },
+    hub: { id: HUB_ID, ma: now, mh: now, mf: 0, mb: 0 },
+  });
+  const busy = await open("203.0.113.9");
+  await open("203.0.113.9");
+  // Ten frames of 2,000 bytes from the first tunnel, forwarded to the hub at once.
+  for (let i = 0; i < 10; i++) await relay.webSocketMessage(busy, new Uint8Array(2_000).buffer);
+  assert.deepEqual([hubAtt().mf, hubAtt().mb], [0, 0], "not reported yet: still on the tunnel");
+  // A newcomer at the cap evicts it.
+  assertOpen(await open("198.51.100.7"), "newcomer");
+  assert.deepEqual(busy.closed, { code: LIMIT, reason: EVICTED });
+  assert.deepEqual([hubAtt().mf, hubAtt().mb], [10, 20_000], "handed to the hub's next heartbeat, not lost");
+  // That heartbeat carries it.
+  t.mock.timers.tick(HEARTBEAT_INTERVAL_MS);
+  await relay.fetch(new Request(`http://relay.test/v1/hub/${HUB_ID}/status`));
+  let heartbeat: Point | undefined;
+  for (let i = 0; i < 100 && !heartbeat; i++) {
+    await new Promise((resolve) => setImmediate(resolve));
+    heartbeat = points.find((p) => p.blobs[0] === "hub_heartbeat");
+  }
+  assert.ok(heartbeat, JSON.stringify(points.map((p) => p.blobs[0])));
+  // [duration, active clients, frames bucket, bytes bucket]: 10 frames, 20,000 bytes (the 16 KiB bucket).
+  assert.equal(heartbeat.doubles[1], 2);
+  assert.equal(heartbeat.doubles[2], 10);
+  assert.equal(heartbeat.doubles[3], 16 * 1024);
+  assert.deepEqual([hubAtt().mf, hubAtt().mb], [0, 0], "reported once");
+});
+
+test("a caller refused by the hub's open rate evicts nobody (M4)", async (t) => {
+  const { relay, open, live } = setup(t, 8);
+  // Spend the hub's burst (1,200) below its cap, from addresses that each
+  // open once and leave, with no time passing (no refill).
+  for (let i = 0; i < 1192; i++) {
+    const ws = await open(`10.${i >> 8}.${i & 0xff}.1`, 0);
+    assert.equal(ws.closed, null, `open ${i}`);
+    await relay.webSocketClose(ws, 1000, "done", true);
+  }
+  assert.equal(live().length, 0);
+  // The flood takes the last 8 and fills the hub.
+  const flood: FakeSocket[] = [];
+  for (let i = 0; i < 8; i++) flood.push(await open("203.0.113.9", 0));
+  for (const ws of flood) assertOpen(ws, "the flood's tunnels");
+  assert.equal(live().length, 8);
+  // A newcomer would evict, but the hub's rate is spent: refused, nobody evicted.
+  assert.deepEqual((await open("198.51.100.7", 0)).closed, { code: LIMIT, reason: "too many new streams to this hub" });
+  for (const ws of flood) assertOpen(ws, "no eviction for a refused caller");
+  // Control: one token back (10 ms) and the same newcomer evicts the flood's oldest.
+  assertOpen(await open("198.51.100.7", 10), "the newcomer, once the rate allows");
+  assert.deepEqual(flood[0]!.closed, { code: LIMIT, reason: EVICTED });
+});
+
+test("after hibernation a fresh relay still enforces the share and evicts by the stored address and age (M4)", async (t) => {
+  const { open, openMany, wake } = setup(t, 64);
+  const flood = await openMany("203.0.113.9", 32);
+  const other = await openMany("198.51.100.1", 16);
+  const ipv6 = await openMany("2001:db8:1:100::1", 16);
+  // Nothing survives in memory: only the sockets' attachments.
+  wake();
+  // The share: the flood's 33rd is refused by what its attachments say.
+  // (The hub is full at 64 now, so the reason is the hub's.)
+  assert.deepEqual((await open("203.0.113.9")).closed, { code: LIMIT, reason: HUB_FULL });
+  for (const ws of [...flood, ...other, ...ipv6]) assertOpen(ws, "refusal evicts nobody");
+  // A newcomer evicts the oldest of the most crowded group: the flood's first.
+  assertOpen(await open("192.0.2.1"), "newcomer after the wake");
+  assert.deepEqual(flood[0]!.closed, { code: LIMIT, reason: EVICTED });
+  for (const ws of [...flood.slice(1), ...other, ...ipv6]) assertOpen(ws, "only the oldest of the crowd goes");
+});
+
+test("after hibernation the per-address share holds below the hub's cap too (M4)", async (t) => {
+  const { open, openMany, wake } = setup(t, 256);
+  await openMany("203.0.113.9", 32);
+  wake();
+  assert.deepEqual((await open("203.0.113.9")).closed, { code: LIMIT, reason: ADDRESS_FULL });
+  assertOpen(await open("198.51.100.1"), "another address");
+});
+
+test("tunnels from before addresses were kept count as one group, oldest first (M4)", async (t) => {
+  // Eight legacy tunnels (no ip, no at) fill the hub, as after a deploy.
+  const legacy = Array.from({ length: 8 }, (_, i) => ({ r: "dev", s: "open", id: i + 1, cr: 65536, ow: 0, dr: 0 }));
+  const { open, sockets, live } = setup(t, { maxStreams: 8, hub: { ns: 9 }, devices: legacy });
+  const old = sockets.slice(1);
+  assert.equal(live().length, 8);
+  // A real address evicts them one by one, in order (all "opened at 0"), until even.
+  for (let i = 0; i < 4; i++) {
+    assertOpen(await open("203.0.113.9"), `newcomer ${i}`);
+    assert.deepEqual(old[i]!.closed, { code: LIMIT, reason: EVICTED }, `legacy ${i}`);
+  }
+  assert.deepEqual((await open("203.0.113.9")).closed, { code: LIMIT, reason: HUB_FULL });
+  // A caller with no address header is the "unknown" group itself: it evicts nobody.
+  assert.deepEqual((await open(null)).closed, { code: LIMIT, reason: HUB_FULL });
+  for (const ws of old.slice(4)) assertOpen(ws, "the rest of the legacy tunnels");
+});
+
+test("an IPv4-mapped IPv6 address shares its IPv4 address's 32 (M4)", async (t) => {
+  const { open, openMany } = setup(t);
+  for (const ws of await openMany("203.0.113.9", 16)) assertOpen(ws, "as IPv4");
+  for (const ws of await openMany("::ffff:203.0.113.9", 16)) assertOpen(ws, "as IPv4-mapped IPv6");
+  assert.deepEqual((await open("::ffff:203.0.113.9")).closed, { code: LIMIT, reason: ADDRESS_FULL });
+  assert.deepEqual((await open("203.0.113.9")).closed, { code: LIMIT, reason: ADDRESS_FULL });
+  assertOpen(await open("::ffff:203.0.113.10"), "the next IPv4 address");
 });

@@ -26,6 +26,14 @@ const PING_MS = Number(process.env.PILL_LINK_LIVE_PING_MS ?? 20_000);
 const IDLE_MS = Number(process.env.PILL_LINK_LIVE_IDLE_MS ?? 300_000);
 const WRITE_MS = Number(process.env.PILL_LINK_LIVE_WRITE_MS ?? 20_000);
 const MAX_STREAMS = Number(process.env.PILL_LINK_LIVE_MAX_STREAMS ?? 256);
+/**
+ * What one address may hold on a hub (MAX_STREAMS_PER_ADDRESS in
+ * src/hub_relay.ts, for an IPv4 address or IPv6 /64): every test here runs
+ * from one loopback address, so it can fill the hub only while MAX_STREAMS
+ * is at most this (interop-cf.sh sets 8). Past it, the address's share is
+ * what refuses.
+ */
+const ONE_ADDRESS_STREAMS = Math.min(MAX_STREAMS, 32);
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function echoHubId(): Promise<string> {
@@ -523,14 +531,19 @@ test("device data the hub never grants for is dropped after the idle timeout (40
 
 test("the stream cap per hub (4029), checked before any rate", live, async () => {
   const { hub, keys } = await hubWithTunnel();
-  const devices = await Promise.all(Array.from({ length: MAX_STREAMS }, () => rawDevice(relay, keys.hubId)));
+  const devices = await Promise.all(Array.from({ length: ONE_ADDRESS_STREAMS }, () => rawDevice(relay, keys.hubId)));
   let opens = 0;
-  while (opens < MAX_STREAMS && (await hub.nextFrame())?.kind === "open") opens++;
-  assert.equal(opens, MAX_STREAMS);
+  while (opens < ONE_ADDRESS_STREAMS && (await hub.nextFrame())?.kind === "open") opens++;
+  assert.equal(opens, ONE_ADDRESS_STREAMS);
   const over = await rawDevice(relay, keys.hubId);
   const closed = await over.closed;
   assert.equal(closed.code, 4029);
-  assert.equal(closed.reason, "too many streams to this hub");
+  // One address filling the hub is refused by the hub's cap; one stopped by
+  // its own share first (a cap above 32) by the share.
+  assert.equal(
+    closed.reason,
+    MAX_STREAMS <= ONE_ADDRESS_STREAMS ? "too many streams to this hub" : "too many streams to this hub from this address",
+  );
   for (const d of devices) d.ws.close(1000);
   hub.ws.close(1000);
 });
