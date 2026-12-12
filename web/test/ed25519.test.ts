@@ -17,6 +17,7 @@ import {
   isCanonicalScalar,
   isOnCurve,
   isStrictSignature,
+  isUsableHubKey,
   isUsablePoint,
 } from "../src/tunnel.ts";
 
@@ -86,7 +87,12 @@ test("isCanonicalScalar: below L only", () => {
 });
 
 test("decodeHubKey refuses an off-curve key, as well as small-order and non-canonical ones", async () => {
+  // isUsableHubKey agrees with decodeHubKey (M1): an off-curve key is not one a hub could hold.
+  assert.equal(isUsablePoint(hex(OFF_CURVE)), true);
+  assert.equal(isUsableHubKey(hex(OFF_CURVE)), false);
+  assert.equal(isUsableHubKey(decodeHubKey(v.hub_key)), true);
   for (const key of [OFF_CURVE, ...SMALL_ORDER, ...NON_CANONICAL]) {
+    assert.equal(isUsableHubKey(hex(key)), false, key);
     const text = base64urlEncode(hex(key));
     assert.throws(() => decodeHubKey(text), /usable/, key);
     await assert.rejects(hubIdFromKey(text), /usable/, key);
@@ -117,9 +123,9 @@ test("isStrictSignature: the vector's signature passes; bad R or S fail", () => 
   assert.equal(isStrictSignature(sig.subarray(0, 63)), false);
 });
 
-test("Initiator.finish refuses a reply whose signature has a bad R or a non-canonical S", async () => {
+test("Initiator.finish refuses a reply whose signature has a bad R or a non-canonical S, before WebCrypto", async () => {
   const fresh = () => Initiator.create(v.hub_key, b(v.client_ephemeral_secret));
-  // Control: the vector reply finishes.
+  // Control: the vector reply finishes under the real WebCrypto.
   await (await fresh()).finish(b(v.reply));
   const s = toBig(b(v.reply).subarray(69));
   const bad: [string, Uint8Array][] = [
@@ -134,9 +140,35 @@ test("Initiator.finish refuses a reply whose signature has a bad R or a non-cano
     // R the identity with S = 0: "verifies" under any key for lax verifiers.
     ["identity R, zero S", withSig(hex(SMALL_ORDER[0]!), new Uint8Array(32))],
   ];
-  for (const [name, reply] of bad) {
-    await assert.rejects((await fresh()).finish(reply), /signature/, name);
+  assert.equal(bad.length, 17);
+  // A lax WebCrypto, as a browser's may be: it accepts every signature. Node's
+  // own refuses all 17, so without this the test could not tell the strict
+  // check in finish() from WebCrypto's.
+  const subtle = crypto.subtle as SubtleCrypto & { verify: SubtleCrypto["verify"] };
+  let verifyCalls = 0;
+  Object.defineProperty(subtle, "verify", {
+    configurable: true,
+    writable: true,
+    value: async () => {
+      verifyCalls++;
+      return true;
+    },
+  });
+  try {
+    // Control: the stub is what finish() asks once a signature passes the strict check.
+    await (await fresh()).finish(b(v.reply));
+    assert.equal(verifyCalls, 1, "the stubbed verify is reached");
+    verifyCalls = 0;
+    for (const [name, reply] of bad) {
+      await assert.rejects((await fresh()).finish(reply), /signature/, name);
+    }
+    assert.equal(verifyCalls, 0, "every bad signature is refused before WebCrypto is asked");
+  } finally {
+    delete (subtle as { verify?: unknown }).verify;
   }
+  // Restored: the prototype's real verify again.
+  assert.equal(Object.hasOwn(crypto.subtle, "verify"), false);
+  await (await fresh()).finish(b(v.reply));
 });
 
 test("the non-canonical encodings really are at or above p", () => {

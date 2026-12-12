@@ -149,9 +149,9 @@ export function isUsablePoint(bytes: Uint8Array): boolean {
   return y < P && !SMALL_ORDER_Y.includes(y);
 }
 
-/** Whether 32 bytes are an Ed25519 key a hub could hold ({@link isUsablePoint}). */
+/** Whether 32 bytes are an Ed25519 key a hub could hold: usable ({@link isUsablePoint}) and on the curve ({@link isOnCurve}), as decodeHubKey checks. */
 export function isUsableHubKey(bytes: Uint8Array): boolean {
-  return isUsablePoint(bytes);
+  return isUsablePoint(bytes) && isOnCurve(bytes);
 }
 
 /**
