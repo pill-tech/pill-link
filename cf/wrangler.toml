@@ -1,13 +1,12 @@
 # pill.link relay on Cloudflare Workers + Durable Objects (WebSocket Hibernation).
-# Step 1: local workerd verification only. Do not deploy from here until the
-# change has cleared review (see cf/README.md, "Deploying").
+# Production deployment configuration for https://pill.link.
 name = "pill-link"
 main = "src/index.ts"
 compatibility_date = "2026-11-20"
 workers_dev = false
 
-# Production domain. Kept off until the deploy is approved:
-# routes = [{ pattern = "pill.link", custom_domain = true }]
+# Production custom domain:
+routes = [{ pattern = "pill.link", custom_domain = true }]
 
 [vars]
 # The origin hubs sign into their proof. Each relay needs an origin of its
@@ -47,9 +46,9 @@ simple = { limit = 60, period = 60 }
 # hash, never a hub id or an address. Off until both the dataset below is
 # uncommented and the secret is set (`npx wrangler secret put
 # RELAY_METRICS_PEPPER`); with either missing nothing is written.
-# [[analytics_engine_datasets]]
-# binding = "RELAY_ANALYTICS"
-# dataset = "pill_relay_analytics"
+[[analytics_engine_datasets]]
+binding = "RELAY_ANALYTICS"
+dataset = "pill_relay_analytics"
 
 # Zero telemetry: no Workers Logs. Invocation logs would keep every request's
 # URL (full hub ids included) at Cloudflare for days.
