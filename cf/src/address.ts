@@ -113,3 +113,55 @@ export function pendingToEvict<P extends Pending>(
   const most = Math.max(...counts.values());
   return byAge.find((p) => counts.get(group(p)) === most);
 }
+
+/** An open device stream as the stream caps see it. */
+export interface OpenStream {
+  /** The address key it was opened from ({@link addressKey}). */
+  key: string;
+  /** When it opened. */
+  at: number;
+}
+
+/**
+ * The first of a caller's `tiers` already holding its share of `open`
+ * streams (`perAddress` × the tier's multiple, never more than `ceiling`),
+ * or undefined while the caller may open another.
+ */
+export function fullTier(
+  open: readonly OpenStream[],
+  tiers: readonly AddressTier[],
+  perAddress: number,
+  ceiling: number,
+): AddressTier | undefined {
+  const tiersOf = open.map((s) => keyTiers(s.key));
+  return tiers.find((tier) => {
+    const held = tiersOf.filter((ts) => ts.some((t) => t.key === tier.key)).length;
+    return held >= Math.min(perAddress * tier.times, ceiling);
+  });
+}
+
+/**
+ * Which open stream a hub at its stream cap gives up for a new one from
+ * `tiers`, if any: the oldest of the most crowded group (an IPv4 address, or
+ * an IPv6 /48), and only when that group holds strictly more streams than
+ * the caller's own. A caller whose group is already (one of) the most
+ * crowded is refused instead, so one address can never take the last stream
+ * from anyone with fewer, and rotating /64s inside one /48 buys nothing.
+ */
+export function streamToEvict<S extends OpenStream>(open: readonly S[], tiers: readonly AddressTier[]): S | undefined {
+  const group = (s: S) => keyTiers(s.key).at(-1)?.key ?? s.key;
+  const groups = open.map((s) => ({ s, g: group(s) }));
+  const counts = new Map<string, number>();
+  for (const { g } of groups) counts.set(g, (counts.get(g) ?? 0) + 1);
+  const own = tiers.at(-1)?.key;
+  const ownCount = own === undefined ? 0 : (counts.get(own) ?? 0);
+  let most = 0;
+  for (const [g, n] of counts) if (g !== own && n > most) most = n;
+  if (most <= ownCount) return undefined;
+  let victim: S | undefined;
+  for (const { s, g } of groups) {
+    if (g === own || counts.get(g) !== most) continue;
+    if (victim === undefined || s.at < victim.at) victim = s;
+  }
+  return victim;
+}

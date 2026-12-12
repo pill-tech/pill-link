@@ -41,6 +41,13 @@ name = "STATUS_LIMITER"
 namespace_id = "7103"
 simple = { limit = 60, period = 60 }
 
+# GET /pair/{hub_id}: a person opens a pairing link a few times at most; 60 a
+# minute per address bounds floods of redirects and pair_redirect points.
+[[ratelimits]]
+name = "PAIR_LIMITER"
+namespace_id = "7104"
+simple = { limit = 60, period = 60 }
+
 # Optional zero-knowledge metrics (src/metrics.ts, cf/README.md "Metrics"):
 # lifecycle points to Workers Analytics Engine, keyed by a peppered cohort
 # hash, never a hub id or an address. Off until both the dataset below is

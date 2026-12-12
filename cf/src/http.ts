@@ -24,7 +24,7 @@ export function withSecurityHeaders(response: Response, https: boolean): Respons
   out.headers.set("X-Content-Type-Options", "nosniff");
   out.headers.set("Referrer-Policy", "no-referrer");
   out.headers.set("X-Frame-Options", "DENY");
-  if (https) out.headers.set("Strict-Transport-Security", "max-age=31536000");
+  if (https) out.headers.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
   return out;
 }
 

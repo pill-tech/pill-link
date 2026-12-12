@@ -17,7 +17,7 @@ test("security headers on every plain answer, HSTS over HTTPS only", () => {
   assert.equal(plain.headers.get("referrer-policy"), "no-referrer");
   assert.equal(plain.headers.get("x-frame-options"), "DENY");
   assert.equal(plain.headers.get("strict-transport-security"), null);
-  assert.equal(withSecurityHeaders(text("x"), true).headers.get("strict-transport-security"), "max-age=31536000");
+  assert.equal(withSecurityHeaders(text("x"), true).headers.get("strict-transport-security"), "max-age=31536000; includeSubDomains");
 });
 
 test("addresses are limited per IPv4 address or IPv6 /64", () => {

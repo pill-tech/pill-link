@@ -6,6 +6,7 @@
 //   GET /                          plain text
 //   GET /healthz                   {"ok":true,"protocol":1,"version":"0.1.0"}
 //   GET /pair/{hub_id}             303 to PILL_LINK_APP_URL?relay=…&hub=…, or a short page
+//                                  (429 past PAIR_LIMITER, per address)
 //   GET /v1/hub/{hub_id}/status    {"online":bool}, CORS *, no-store
 //   WS  /v1/hub/connect/{hub_id}   the hub
 //   WS  /v1/tunnel/{hub_id}        a device
@@ -26,7 +27,12 @@ const ROOT_TEXT =
 const PAIR_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-function pair(env: Env, request: Request, hubId: string, ctx: ExecutionContext): Response {
+async function pair(env: Env, request: Request, hubId: string, ctx: ExecutionContext): Promise<Response> {
+  // Limited before anything else, a bad id included: the metrics point and
+  // the redirect are never free to flood.
+  if (!(await allowed(env.PAIR_LIMITER, request))) {
+    return text("too many pairing requests", 429, { "Cache-Control": "no-store" });
+  }
   if (!isHubId(hubId)) return text("bad hub id", 400);
   // The pairing funnel's first step: its cohort hash and country, off the
   // response's path. Only for someone opening the link: never HEAD, a link
@@ -53,7 +59,15 @@ function pair(env: Env, request: Request, hubId: string, ctx: ExecutionContext):
   return new Response(page, { headers: { "Content-Type": "text/html; charset=utf-8", ...headers } });
 }
 
-/** Whether a per-address limit (an optional rate limiting binding) lets this request through. */
+/**
+ * Whether a per-address limit (an optional rate limiting binding) lets this
+ * request through. Fails open on purpose: an unbound limiter, or one whose
+ * call throws (the binding is unavailable), lets the request through. These
+ * limits are a first line against floods, not a security boundary: every
+ * path behind them is bounded on its own (the Durable Object's caps and
+ * buckets, signature checks), and a Rate Limiting outage must not take
+ * pairing, status and tunnels down with it (cf/README.md).
+ */
 async function allowed(limiter: RateLimit | undefined, request: Request): Promise<boolean> {
   if (!limiter) return true;
   try {
@@ -81,7 +95,7 @@ async function route(request: Request, env: Env, ctx: ExecutionContext): Promise
   if (path === "/healthz") {
     return json({ ok: true, protocol: 1, version: VERSION }, 200, { "Cache-Control": "no-store" });
   }
-  if (parts.length === 3 && parts[1] === "pair") return pair(env, request, parts[2] ?? "", ctx);
+  if (parts.length === 3 && parts[1] === "pair") return await pair(env, request, parts[2] ?? "", ctx);
 
   // /v1/hub/{hub_id}/status
   if (parts.length === 5 && parts[1] === "v1" && parts[2] === "hub" && parts[4] === "status" && parts[3] !== "connect") {

@@ -24,13 +24,21 @@
 // goes to the hub only within the hub's credit and while the hub socket's own
 // buffer has room; a hub that drains nothing for the write timeout is dropped
 // (4014).
-// Everything held for one hub, both directions, is capped (4029).
+// What is held for one hub is capped per direction (4029): device → hub
+// and hub → device each have a budget of their own, so devices flooding a
+// hub that grants nothing can never starve (or end) the hub's own traffic
+// to other devices. A full device → hub budget gives up its largest queue.
+//
+// Open tunnels are capped per hub (`maxStreams`) and per address: an IPv4
+// address or IPv6 /64 holds at most MAX_STREAMS_PER_ADDRESS, its /56 twice
+// that and its /48 four times. A hub at its cap gives up the oldest tunnel
+// of the most crowded group to a caller from a less crowded one.
 
 import { DurableObject } from "cloudflare:workers";
 
-import { pendingToEvict } from "./address.ts";
+import { fullTier, pendingToEvict, streamToEvict } from "./address.ts";
 import { base64urlDecode, base64urlEncode, isHubAuth, randomBytes, verifyAuth } from "./auth.ts";
-import { addressKey, relayOrigin, requestAddressTiers } from "./http.ts";
+import { relayOrigin, requestAddressTiers } from "./http.ts";
 import { type Frame, FrameError, HEADER_LEN, dataCost, decode, encode, isSendable, sanitizeReason, sendable } from "./frame.ts";
 import {
   COUNTRY_HEADER,
@@ -58,6 +66,7 @@ export interface Env {
   HUB_CONNECT_LIMITER?: RateLimit;
   TUNNEL_LIMITER?: RateLimit;
   STATUS_LIMITER?: RateLimit;
+  PAIR_LIMITER?: RateLimit;
   /**
    * Optional zero-knowledge metrics (src/metrics.ts): a Workers Analytics
    * Engine dataset and the secret pepper of hub cohort hashes. Both or
@@ -138,8 +147,19 @@ const MAX_PENDING_HUBS = 16;
 const MAX_PENDING_PER_ADDRESS = 4;
 /** Device bytes (flow-control cost) held for one stream while the hub grants no credit. */
 const MAX_QUEUED_PER_STREAM = 1024 * 1024;
-/** Everything held for one hub, both directions (the Rust relay's per-hub share). */
-const MAX_HELD_PER_HUB = 4 * 1024 * 1024;
+/**
+ * Everything held for one hub, per direction (the Rust relay's 4 MiB
+ * per-hub share, split): device bytes waiting for the hub's credit or room,
+ * and hub bytes written to devices and not yet drained. Separate, so one
+ * direction filling up never refuses the other.
+ */
+export const MAX_HELD_FROM_DEVICES = 2 * 1024 * 1024;
+export const MAX_HELD_TO_DEVICES = 2 * 1024 * 1024;
+/**
+ * Open tunnels per hub from one address (IPv4, or IPv6 /64; twice that per
+ * /56 and four times per /48), never more than the hub's `maxStreams`.
+ */
+export const MAX_STREAMS_PER_ADDRESS = 32;
 /** Device data waits while the hub socket has this much unsent. */
 const MAX_HUB_BUFFERED = 1024 * 1024;
 /** Hub-bound credit is handed back once this much has drained to a device. */
@@ -249,6 +269,13 @@ type DeviceAttachment = {
   /** Of those, what the hub's heartbeat points have already reported. */
   hf?: number;
   hb?: number;
+  /**
+   * The address key it was opened from (IPv4, or IPv6 /64) and when, for
+   * the per-address cap and fair eviction. Absent on tunnels opened before
+   * they were kept: those count as one address ("unknown"), oldest first.
+   */
+  ip?: string;
+  at?: number;
 };
 
 type Attachment = HubAttachment | DeviceAttachment;
@@ -316,8 +343,10 @@ export function buffered(ws: Pick<WebSocket, "bufferedAmount">): number {
 export class HubRelay extends DurableObject<Env> {
   private readonly cfg: Config;
   private readonly flows = new Map<number, Flow>();
-  /** Bytes (flow-control cost) held for this hub, both directions. */
-  private held = 0;
+  /** Bytes (flow-control cost) queued for this hub from its devices (every flow's `queued`). */
+  private heldFromDevices = 0;
+  /** Bytes (flow-control cost) written to this hub's devices, not yet drained (every flow's `inflightCost`). */
+  private heldToDevices = 0;
   private pumpTimer: ReturnType<typeof setTimeout> | undefined;
   private pumpDelay = PUMP_MIN_MS;
   /** The hub socket's unsent bytes at the last beat, and when they last went down. */
@@ -427,17 +456,31 @@ export class HubRelay extends DurableObject<Env> {
     };
     const hub = this.hub();
     if (!hub) return refuse(CODE.HUB_OFFLINE, "hub offline");
-    // The cap first: a refused open spends no rate.
-    const open = this.ctx.getWebSockets(TAG_DEVICE).filter((ws) => (attachment(ws) as DeviceAttachment | null)?.s === "open");
-    if (open.length >= this.cfg.maxStreams) return refuse(CODE.LIMIT, "too many streams to this hub");
     const now = Date.now();
+    const tiers = requestAddressTiers(request);
+    const ip = tiers[0]?.key ?? "unknown";
+    // The caps first: a refused open spends no rate. A caller already
+    // holding its address's share is refused, never let evict. A hub at its
+    // cap admits a caller only by giving up the oldest tunnel of a group
+    // more crowded than the caller's own (decided here, done once the rates
+    // below let the caller in).
+    const open = this.openDevices().map((d) => ({ ...d, key: d.att.ip ?? "unknown", at: d.att.at ?? 0 }));
+    const ownFull = fullTier(open, tiers, MAX_STREAMS_PER_ADDRESS, this.cfg.maxStreams) !== undefined;
+    let evict: (typeof open)[number] | undefined;
+    if (open.length >= this.cfg.maxStreams) {
+      evict = ownFull ? undefined : streamToEvict(open, tiers);
+      if (!evict) return refuse(CODE.LIMIT, "too many streams to this hub");
+    } else if (ownFull) {
+      return refuse(CODE.LIMIT, "too many streams to this hub from this address");
+    }
     // Per address first, so one address flooding a hub uses up its own
     // opens and not the hub's for everyone else; then a ceiling for all.
-    if (!this.addressRate(addressKey(request), now)) {
+    if (!this.addressRate(ip, now)) {
       return refuse(CODE.LIMIT, "too many new streams to this hub from this address");
     }
     this.openRate ??= new Bucket(OPEN_PER_HUB.burst, OPEN_PER_HUB.everyMs, now);
     if (!this.openRate.take(now)) return refuse(CODE.LIMIT, "too many new streams to this hub");
+    if (evict) this.closeStream(evict.att.id, CODE.LIMIT, "evicted: hub at stream limit");
 
     const hubAtt = hub.att;
     let id = hubAtt.ns >>> 0;
@@ -449,14 +492,14 @@ export class HubRelay extends DurableObject<Env> {
     hub.ws.serializeAttachment(hubAtt);
 
     this.ctx.acceptWebSocket(server, [TAG_DEVICE, streamTag(id)]);
-    const devAtt: DeviceAttachment = { r: "dev", s: "open", id, cr: WINDOW, ow: 0, dr: 0 };
+    const devAtt: DeviceAttachment = { r: "dev", s: "open", id, cr: WINDOW, ow: 0, dr: 0, ip, at: now };
     if (this.metrics) Object.assign(devAtt, { mo: now, mf: 0, mb: 0, hf: 0, hb: 0 });
     server.serializeAttachment(devAtt);
     safeSend(hub.ws, encode({ kind: "open", stream: id, window: WINDOW }));
     if (this.metrics) {
       this.hubId = hubAtt.id;
       const country = cleanCountry(request.headers.get(COUNTRY_HEADER));
-      this.quietly(() => this.emit("tunnel_open", { activeClients: open.length + 1, country }));
+      this.quietly(() => this.emit("tunnel_open", { activeClients: open.length + (evict ? 0 : 1), country }));
     }
     // A hub that went quiet may be gone without a close: ask it.
     await this.probeIfQuiet(hub.ws, hubAtt);
@@ -716,7 +759,9 @@ export class HubRelay extends DurableObject<Env> {
     if (!device) return;
     const cost = dataCost(payload.length);
     if (device.att.ow + cost > WINDOW) return this.closeStream(stream, CODE.PROTOCOL, "data beyond the window");
-    if (this.held + cost > MAX_HELD_PER_HUB) return this.closeStream(stream, CODE.LIMIT, "relay buffer full");
+    // Only what the hub itself has in flight to devices counts here: devices
+    // flooding the other direction cannot end the hub's streams.
+    if (this.heldToDevices + cost > MAX_HELD_TO_DEVICES) return this.closeStream(stream, CODE.LIMIT, "relay buffer full");
     if (!safeSend(device.ws, payload.slice())) return this.closeStream(stream, CODE.GOING_AWAY, "device gone");
     device.att.ow += cost;
     if (this.metrics) countData(device.att, payload.length);
@@ -727,7 +772,7 @@ export class HubRelay extends DurableObject<Env> {
     flow.inflight.push(payload.length);
     flow.inflightBytes += payload.length;
     flow.inflightCost += cost;
-    this.held += cost;
+    this.heldToDevices += cost;
     this.kick();
   }
 
@@ -758,7 +803,7 @@ export class HubRelay extends DurableObject<Env> {
       if (att.cr < cost || !this.hubHasRoom(hub.ws, cost)) break;
       flow.queue.shift();
       flow.queued -= cost;
-      this.held -= cost;
+      this.heldFromDevices -= cost;
       att.cr -= cost;
       if (this.metrics) countData(att, next.length);
       safeSend(hub.ws, encode({ kind: "data", stream, payload: next }));
@@ -792,15 +837,38 @@ export class HubRelay extends DurableObject<Env> {
     }
     // No credit or no room: a browser cannot be pushed back on, so the
     // frame waits here, within bounds. Grants and the pump drain it.
-    if ((existing?.queued ?? 0) + cost > MAX_QUEUED_PER_STREAM || this.held + cost > MAX_HELD_PER_HUB) {
-      return this.closeStream(stream, CODE.LIMIT, "relay buffer full");
+    const wouldHold = (existing?.queued ?? 0) + cost;
+    if (wouldHold > MAX_QUEUED_PER_STREAM) return this.closeStream(stream, CODE.LIMIT, "relay buffer full");
+    while (this.heldFromDevices + cost > MAX_HELD_FROM_DEVICES) {
+      // The hub's device budget is full: the stream holding the most gives
+      // way, so one flooding device cannot keep the others from queueing.
+      // This stream goes itself when nothing else holds strictly more than
+      // it would.
+      const largest = this.largestQueue(stream);
+      if (largest === undefined || largest.queued <= wouldHold) {
+        return this.closeStream(stream, CODE.LIMIT, "relay buffer full");
+      }
+      const before = this.heldFromDevices;
+      this.closeStream(largest.stream, CODE.LIMIT, "relay buffer full");
+      // A queue whose device is already gone: drop what it holds all the same.
+      if (this.heldFromDevices === before) this.dropFlow(largest.stream);
     }
     const flow = this.flow(stream, now);
     if (flow.queue.length === 0) flow.queuedSince = now;
     flow.queue.push(bytes);
     flow.queued += cost;
-    this.held += cost;
+    this.heldFromDevices += cost;
     this.kick();
+  }
+
+  /** The stream other than `except` with the most device bytes queued, if any holds some. */
+  private largestQueue(except: number): { stream: number; queued: number } | undefined {
+    let largest: { stream: number; queued: number } | undefined;
+    for (const [stream, flow] of this.flows) {
+      if (stream === except || flow.queued === 0) continue;
+      if (largest === undefined || flow.queued > largest.queued) largest = { stream, queued: flow.queued };
+    }
+    return largest;
   }
 
   // ------------------------------------------------------------ the pump
@@ -865,7 +933,7 @@ export class HubRelay extends DurableObject<Env> {
         if (freedCost > 0) {
           flow.inflightBytes -= freedBytes;
           flow.inflightCost -= freedCost;
-          this.held -= freedCost;
+          this.heldToDevices -= freedCost;
           flow.progressAt = now;
           progressed = true;
           this.handBack(stream, device.ws, device.att, freedCost);
@@ -914,7 +982,8 @@ export class HubRelay extends DurableObject<Env> {
   private dropFlow(stream: number): void {
     const flow = this.flows.get(stream);
     if (!flow) return;
-    this.held -= flow.queued + flow.inflightCost;
+    this.heldFromDevices -= flow.queued;
+    this.heldToDevices -= flow.inflightCost;
     this.flows.delete(stream);
   }
 

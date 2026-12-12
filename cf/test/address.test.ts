@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { type Pending, addressKey, addressTiers, keyTiers, pendingToEvict } from "../src/address.ts";
+import { type OpenStream, type Pending, addressKey, addressTiers, fullTier, keyTiers, pendingToEvict, streamToEvict } from "../src/address.ts";
 
 test("IPv4 is one tier, as is anything that is not an address", () => {
   assert.deepEqual(addressTiers("203.0.113.9"), [{ key: "203.0.113.9", times: 1 }]);
@@ -140,4 +140,68 @@ test("a /48 rotating through its /64s never evicts a hub from elsewhere (N1)", (
   assert.ok(!evicted.includes("hub"));
   assert.ok(pending.length <= ROOM);
   assert.ok(evicted.length >= 10_000);
+});
+
+// ------------------------------------------------------------ open tunnels
+
+/** `n` open streams from `ip`, opened from `at` on, a millisecond apart. */
+function streams(ip: string, n: number, at = 0): (OpenStream & { id: string })[] {
+  return Array.from({ length: n }, (_, i) => ({ key: addressKey(ip), at: at + i, id: `${ip}#${i}` }));
+}
+
+test("fullTier: an IPv4 address holds 32, never more than the hub's cap", () => {
+  const tiers = addressTiers("203.0.113.9");
+  assert.equal(fullTier(streams("203.0.113.9", 31), tiers, 32, 256), undefined);
+  assert.deepEqual(fullTier(streams("203.0.113.9", 32), tiers, 32, 256), tiers[0]);
+  // Others' streams do not count against it.
+  assert.equal(fullTier([...streams("198.51.100.1", 200), ...streams("203.0.113.9", 31)], tiers, 32, 256), undefined);
+  // A hub cap below the share is the share.
+  assert.deepEqual(fullTier(streams("203.0.113.9", 8), tiers, 32, 8), tiers[0]);
+  assert.equal(fullTier(streams("203.0.113.9", 7), tiers, 32, 8), undefined);
+});
+
+test("fullTier: IPv6 holds 32 per /64, 64 per /56 and 128 per /48", () => {
+  const caller = "2001:db8:1:100::1";
+  const tiers = addressTiers(caller);
+  // Its own /64 full.
+  assert.deepEqual(fullTier(streams(caller, 32), tiers, 32, 4096), tiers[0]);
+  // Its /56 full through another /64 of it (2001:db8:1:1ff::/64 is in 2001:db8:1:100::/56).
+  const sameSlash56 = [...streams("2001:db8:1:1ff::1", 32), ...streams("2001:db8:1:1fe::1", 32)];
+  assert.deepEqual(fullTier(sameSlash56, tiers, 32, 4096), tiers[1]);
+  assert.equal(fullTier(sameSlash56.slice(1), tiers, 32, 4096), undefined);
+  // Its /48 full through other /56s of it.
+  const sameSlash48 = Array.from({ length: 4 }, (_, i) => streams(`2001:db8:1:${(i + 2).toString(16)}00::1`, 32)).flat();
+  assert.deepEqual(fullTier(sameSlash48, tiers, 32, 4096), tiers[2]);
+  assert.equal(fullTier(sameSlash48.slice(1), tiers, 32, 4096), undefined);
+  // Another /48 never counts.
+  assert.equal(fullTier(streams("2001:db8:2::1", 500), tiers, 32, 4096), undefined);
+});
+
+test("streamToEvict: the oldest of the most crowded group, only when it holds strictly more than the caller's", () => {
+  const flood = streams("203.0.113.9", 6, 100);
+  const others = streams("198.51.100.1", 2, 50);
+  // A newcomer (0 streams) evicts the flood's oldest, not the older streams of a smaller group.
+  assert.equal(streamToEvict([...others, ...flood], addressTiers("192.0.2.1"))?.id, "203.0.113.9#0");
+  // A caller from the smaller group too.
+  assert.equal(streamToEvict([...others, ...flood], addressTiers("198.51.100.1"))?.id, "203.0.113.9#0");
+  // The flood itself evicts nobody.
+  assert.equal(streamToEvict([...others, ...flood], addressTiers("203.0.113.9")), undefined);
+  // Equal groups: the caller is refused.
+  assert.equal(streamToEvict([...streams("198.51.100.1", 4), ...streams("203.0.113.9", 4)], addressTiers("203.0.113.9")), undefined);
+  // Two groups tied for most: the older stream of the two goes.
+  const a = streams("198.51.100.1", 3, 10);
+  const b = streams("203.0.113.9", 3, 5);
+  assert.equal(streamToEvict([...a, ...b], addressTiers("192.0.2.1"))?.id, "203.0.113.9#0");
+  assert.equal(streamToEvict([], addressTiers("192.0.2.1")), undefined);
+});
+
+test("streamToEvict: a /48 rotating through its /64s is one group, and its own /64s cannot evict each other", () => {
+  const rotating = Array.from({ length: 8 }, (_, i) => streams(`2001:db8:1:${i.toString(16)}::1`, 1, i)).flat();
+  // A caller from elsewhere evicts the /48's oldest.
+  assert.equal(streamToEvict(rotating, addressTiers("203.0.113.9"))?.id, "2001:db8:1:0::1#0");
+  // A fresh /64 of the same /48 does not.
+  assert.equal(streamToEvict(rotating, addressTiers("2001:db8:1:ff::1")), undefined);
+  // Tunnels opened before addresses were kept count as one "unknown" group.
+  const legacy = streams("unknown", 3);
+  assert.equal(streamToEvict([...legacy, ...streams("203.0.113.9", 1)], addressTiers("203.0.113.9"))?.id, "unknown#0");
 });
