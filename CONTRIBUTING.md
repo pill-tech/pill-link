@@ -48,10 +48,9 @@ TypeScript) and both relays (Rust and Cloudflare) pass.
 
 - [Conventional Commits](https://www.conventionalcommits.org/): `feat(server): …`, `fix(cf): …`,
   `docs: …`, `ci: …`.
-- Every commit's author and committer email must be
-  `12951142+Abdullah1738@users.noreply.github.com`; CI checks the whole history with
-  `scripts/check-commit-identity.sh`. Outside contributions are applied under that identity with
-  a `Co-authored-by:` trailer crediting you.
+- On `main`, every commit's author and committer email must be the maintainer's GitHub noreply
+  address (`scripts/check-commit-identity.sh`, run in CI). External contributions land through a
+  maintainer, so open a pull request as usual.
 - Every GitHub Action in `.github/workflows` is pinned to a full commit SHA, with its version in a
   comment.
 

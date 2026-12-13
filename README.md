@@ -122,7 +122,7 @@ Pick whichever fits; [docs/self-hosting.md](docs/self-hosting.md) walks through 
 | Cloudflare Workers + Durable Objects, no server | [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/pill-tech/pill-link/tree/main/cf) |
 | Fly.io | `fly launch --copy-config --no-deploy`, then [three more lines](docs/self-hosting.md#flyio) |
 | Render / Railway | [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/pill-tech/pill-link) / [`railway.toml`](railway.toml) |
-| Homebrew (macOS, Linux) | `brew install pill-tech/tap/pill-link && brew services start pill-link` |
+| Homebrew (macOS, Linux) | `brew install pill-tech/tap/pill-link`, set `PILL_LINK_PUBLIC_URL` in `$(brew --prefix)/etc/pill-link/pill-link.env`, then `brew services start pill-link` |
 | `install.sh`, then a launchd / systemd service | `curl -fsSL https://raw.githubusercontent.com/pill-tech/pill-link/main/install.sh \| sh` then `pill-link service install --public-url https://relay.example.com` |
 
 Every way runs **one instance** with **its own origin** (see below), behind TLS that passes
@@ -139,7 +139,7 @@ SHA-256 sums and GitHub build provenance.
    shows your relay's origin and asks you to confirm it before pairing. The `#k=…&t=…` fragment
    never reaches the relay.
 
-`PILL_LINK_PUBLIC_URL` must be the origin hubs dial (`https://<your host>`, no path): hubs sign it
+`PILL_LINK_PUBLIC_URL` must be the origin hubs dial (`https://<your host>`, no path and no trailing slash, which the Caddy in `docker-compose.yml` would read as a path): hubs sign it
 into their proof of key, and the relay refuses proofs signed for any other origin. It is required
 whenever the relay listens beyond loopback. On loopback it defaults to `http://<listen address>`,
 which is enough to try the relay locally without containers:

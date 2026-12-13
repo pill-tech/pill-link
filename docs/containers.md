@@ -5,7 +5,7 @@ Every release publishes a multi-arch image, `linux/amd64` and `linux/arm64`:
 | Tag | Moves |
 | --- | --- |
 | `ghcr.io/pill-tech/pill-link:latest` | with each stable release |
-| `ghcr.io/pill-tech/pill-link:v0.1` (and `:0.1`) | with each patch release of 0.1 |
+| `ghcr.io/pill-tech/pill-link:v0.1` (and `:0.1`) | with each patch release of 0.1, while 0.1 is the latest release line |
 | `ghcr.io/pill-tech/pill-link:v0.1.0` (and `:0.1.0`) | never |
 
 The image is `debian:bookworm-slim` with `ca-certificates` and the one `pill-link` binary. It runs
@@ -29,9 +29,11 @@ ports 80 and 443 are open:
 PILL_LINK_PUBLIC_URL=https://relay.example.com docker compose --profile tls up -d
 ```
 
-Caddy serves `PILL_LINK_PUBLIC_URL`, gets and renews its certificate, passes WebSockets through, and
-sets `X-Forwarded-For` to the client's address (it never forwards one a client sent). It keeps no
-access log. Certificates live in the `caddy_data` volume.
+Caddy serves `PILL_LINK_PUBLIC_URL` (scheme and host, no path and no trailing slash: with one,
+Caddy would proxy only `/`), gets and renews its certificate, passes WebSockets through, and sets
+`X-Forwarded-For` to the client's address (it never forwards one a client sent). It logs no request
+URLs (they carry hub ids): no access log, and its error logs, which would record a failed request
+while the relay is down, are off. Certificates live in the `caddy_data` volume.
 
 **Behind your own proxy** (nginx, Caddy, Traefik, a load balancer) on the same machine:
 
@@ -41,18 +43,21 @@ curl localhost:8080/healthz   # {"hubs":0,"ok":true,"protocol":1,"tunnels":0,"ve
 ```
 
 The relay is published on `127.0.0.1:8080` only, and reads the client's address from the
-`X-Forwarded-For` your proxy sets (its last entry). The proxy needs WebSockets on and idle timeouts
-above the relay's 20 s ping; see [self-hosting.md](self-hosting.md#your-own-tls-proxy).
+`X-Forwarded-For` your proxy sets (the last entry of its last line). A TCP (layer 4) proxy sets no
+header: set `PILL_LINK_CLIENT_IP_HEADER=` (empty) and the relay counts peers by their own address.
+The proxy needs WebSockets on and idle timeouts above the relay's 20 s ping; see
+[self-hosting.md](self-hosting.md#your-own-tls-proxy).
 
 | Variable | Default | |
 | --- | --- | --- |
-| `PILL_LINK_PUBLIC_URL` | required | the origin hubs dial |
+| `PILL_LINK_PUBLIC_URL` | required | the origin hubs dial: scheme and host, no path, no trailing slash |
 | `PILL_LINK_APP_URL` | `https://app.pill.link` | where pairing links send browsers |
-| `PILL_LINK_CLIENT_IP_HEADER` | `x-forwarded-for` | empty to count peers by their own address |
+| `PILL_LINK_CLIENT_IP_HEADER` | `x-forwarded-for` | empty for a TCP proxy, to count peers by their own address |
 | `PILL_LINK_METRICS_TOKEN` | unset | enables `/metrics` |
 | `PILL_LINK_BIND` / `PILL_LINK_PORT` | `127.0.0.1` / `8080` | where the relay is published on the host; `0.0.0.0` only for a proxy on another machine, and then trust its header only if nothing else can reach the port |
 | `PILL_LINK_IMAGE` | `ghcr.io/pill-tech/pill-link:latest` | pin a version, e.g. `ghcr.io/pill-tech/pill-link:v0.1.0` |
 | `CADDY_HTTP_PORT` / `CADDY_HTTPS_PORT` | `80` / `443` | `--profile tls` only |
+| `CADDY_IMAGE` | `caddy:2-alpine` | `--profile tls` only; pin a version, e.g. `caddy:2.10-alpine` |
 
 Upgrade with `docker compose pull && docker compose up -d` (add `--profile tls` if you use it).
 Hubs reconnect by themselves. `docker compose up -d --build` builds the image from source instead.

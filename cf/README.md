@@ -164,7 +164,7 @@ counted by length; their contents are never read.
 
 ## Develop and test
 
-Everything heavy runs on a Boat box, never on a laptop:
+From the repository root:
 
 ```sh
 (cd cf && npm ci && npm run typecheck && npm test)   # src and test types; frame codec, auth vs vectors, HTTP helpers,
@@ -217,11 +217,10 @@ point your hub at the relay and pair through it: [docs/self-hosting.md](../docs/
 
 ### pill.link
 
-Not from Step 1 of a change: a deploy waits for its review gate and the owner's go-ahead.
-`[env.production]` is `pill.link`: the Worker keeps its name `pill-link` (and so its Durable
+For the maintainers of `pill.link` only. `[env.production]` is `pill.link`: the Worker keeps its name `pill-link` (and so its Durable
 Objects), the `pill.link` custom domain, `PILL_LINK_PUBLIC_URL = "https://pill.link"` (exactly the
 origin hubs dial: it is what they sign, and two relays must never share an origin) and the metrics
-dataset. When approved:
+dataset. To deploy it:
 
 ```sh
 npm run build:production   # npx wrangler deploy --dry-run --env production --outdir dist-production

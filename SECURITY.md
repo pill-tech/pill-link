@@ -46,7 +46,9 @@ something other than what was released (checksums, signatures, image contents).
 - **Zero logs of content.** The relay stores nothing on disk. It logs short hub id prefixes and
   counts, never payloads, keys, tokens, full hub ids or pairing fragments (`#k=…&t=…` never leaves
   the browser). `/healthz` carries counts only; `/metrics` is off unless a bearer token is set. The
-  compose file's Caddy keeps no access log (request URLs carry hub ids).
+  compose file's Caddy logs no request URLs (they carry hub ids): no access log, and its error
+  logs, which would record a failed request while the relay is down, are off
+  (`docker/Caddyfile`, checked by `scripts/test-docker.sh`).
 - **Origin binding.** Hubs sign the relay's origin (scheme, host and port, never a path) into their
   proof of key, and the relay refuses a proof signed for any other origin, so a proof captured at
   one relay is useless at another. `PILL_LINK_PUBLIC_URL` must be exactly the origin hubs dial; it
@@ -60,5 +62,6 @@ something other than what was released (checksums, signatures, image contents).
   archive against the release's `SHA256SUMS.txt` before running it, and releases carry GitHub
   build provenance (`gh attestation verify <archive or oci://image> --repo pill-tech/pill-link`).
 - **Client addresses from proxies only when told.** The relay reads a client address header only
-  when `PILL_LINK_CLIENT_IP_HEADER` names one, and then takes its last entry, the one the trusted
-  proxy added. Only set it while the relay is reachable through that proxy alone.
+  when `PILL_LINK_CLIENT_IP_HEADER` names one, and then takes the last entry of its last line, the
+  one the trusted proxy added; an unreadable last line means the peer address, never an earlier
+  line. Only set it while the relay is reachable through that proxy alone (empty for a TCP proxy).

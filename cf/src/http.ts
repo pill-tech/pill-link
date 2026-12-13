@@ -57,8 +57,9 @@ function clientAddress(request: Request): string {
 }
 
 /**
- * The relay's own canonical origin: its public URL, else (local development)
- * the address it was reached at. A public URL that is not an origin (a path,
+ * The relay's own canonical origin: its public URL, else the address it was
+ * reached at (local development, and a self-hosted relay deployed as it is,
+ * on its workers.dev address). A public URL that is not an origin (a path,
  * user info) matches no hub's proof, so a misconfigured relay refuses every
  * hub (4001, "signed for another relay") rather than guess.
  */

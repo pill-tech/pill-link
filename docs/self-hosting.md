@@ -15,7 +15,7 @@ metadata, not secrecy.
 | [Cloudflare Workers](#cloudflare-workers--durable-objects) | no server at all; free tier covers a household | Cloudflare | [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/pill-tech/pill-link/tree/main/cf) |
 | [Fly.io](#flyio) | a managed machine near you | Fly | `fly launch --copy-config --no-deploy` |
 | [Render](#render) / [Railway](#railway) | a managed container from your fork | theirs | [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/pill-tech/pill-link) |
-| [Homebrew](#homebrew) | macOS or Linux, as a background service | yours | `brew install pill-tech/tap/pill-link && brew services start pill-link` |
+| [Homebrew](#homebrew) | macOS or Linux, as a background service | yours | `brew install pill-tech/tap/pill-link`, set `PILL_LINK_PUBLIC_URL` in `$(brew --prefix)/etc/pill-link/pill-link.env`, then `brew services start pill-link` |
 | [`install.sh`](#installsh-and-pill-link-service) + `pill-link service install` | any Linux or macOS host, no containers | yours | `curl -fsSL https://raw.githubusercontent.com/pill-tech/pill-link/main/install.sh \| sh` |
 | From source | hacking on it | yours | `cargo build --release -p pill-link-server` |
 
@@ -25,8 +25,8 @@ Three rules hold for every one of them:
   split-brain, with devices told the hub is offline while it is online on the other. Every template
   here pins one instance; keep it that way (README, "One machine per relay").
 - **One origin per relay.** `PILL_LINK_PUBLIC_URL` is the exact origin hubs dial (`https://` + host
-  + optional port, no path): hubs sign it into their proof of key, and the relay refuses proofs
-  signed for any other origin. Never serve two relays under one origin.
+  + optional port, no path and no trailing slash): hubs sign it into their proof of key, and the
+  relay refuses proofs signed for any other origin. Never serve two relays under one origin.
 - **WebSockets through TLS.** Hubs and screens hold WebSockets open; the proxy in front must pass
   them and keep idle connections longer than the relay's 20 s ping.
 
@@ -64,7 +64,10 @@ variable, upgrades and hardening are in [containers.md](containers.md#docker-com
 
 The relay reads the client's address from the header your proxy sets, so per-address limits count
 clients, not the proxy: set `PILL_LINK_CLIENT_IP_HEADER=x-forwarded-for` (the compose default) and
-make sure only the proxy can reach the relay's port.
+make sure only the proxy can reach the relay's port. The relay takes the last entry of the header's
+last line, the one your proxy added (HAProxy's `option forwardfor` adds a line of its own after any
+the client sent). A TCP (layer 4) proxy or load balancer sets no header: set
+`PILL_LINK_CLIENT_IP_HEADER=` (empty), and the relay counts peers by their own address.
 
 nginx:
 
@@ -89,12 +92,19 @@ server {
 }
 ```
 
-Caddy (`Caddyfile`):
+Caddy (`Caddyfile`). Caddy already sets `X-Forwarded-For` to the address it saw, dropping one a
+client sent. The global `log` keeps failed requests' URLs (which carry hub ids) out of its error
+logs while the relay is down:
 
 ```caddy
+{
+	log default {
+		exclude http.log.error http.handlers.reverse_proxy
+	}
+}
+
 relay.example.com {
 	reverse_proxy 127.0.0.1:8080 {
-		header_up X-Forwarded-For {remote_host}
 		flush_interval -1
 	}
 }
@@ -146,8 +156,9 @@ With your own domain, `fly certs add relay.example.com` and set `PILL_LINK_PUBLI
 [`render.yaml`](../render.yaml) is a one-instance Blueprint (a paid instance: the free plan sleeps,
 which would drop every hub). Use the Deploy to Render button above, or New > Blueprint on your fork,
 and fill in `PILL_LINK_PUBLIC_URL` (`https://<service>.onrender.com` or your domain) when asked.
-Check that per-address limits see client addresses (`PILL_LINK_CLIENT_IP_HEADER=x-forwarded-for`)
-before relying on them.
+Per-address limits read `CF-Connecting-IP` (`PILL_LINK_CLIENT_IP_HEADER=cf-connecting-ip`), the one
+address Render's Cloudflare edge saw, which a client cannot set; `X-Forwarded-For` there keeps
+whatever chain the client sent.
 
 ## Railway
 
@@ -192,7 +203,10 @@ pill-link service uninstall     # stop and remove the unit (pill-link.env is kep
 
 `service install` writes `~/.config/pill-link/pill-link.env` (mode 0600) and the unit
 (`~/Library/LaunchAgents/com.pill.pill-link.plist` or `~/.config/systemd/user/pill-link.service`),
-checks the settings the way the relay will, refusing ones it would refuse, and starts it. Run it
+checks the settings the way the relay will, refusing ones it would refuse, and starts it. Keep the
+file to plain `KEY=value` lines (quote a value with spaces or special characters, comments on lines
+of their own): `install` and `status` refuse, naming the line, anything systemd and a shell would
+read differently, such as `export KEY=…` or a comment after a value. Run it
 again with `--listen`, `--public-url` or `--app-url` to change one setting (the rest of the file,
 hand edits included, stays), or edit the file and restart. On a Linux server, run
 `sudo loginctl enable-linger "$(id -un)"` once so the service keeps running after you log out.
