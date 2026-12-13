@@ -1,0 +1,627 @@
+name: Release
+
+# Every job runs on GitHub-hosted runners: ubuntu-24.04, ubuntu-24.04-arm and
+# macos-15. A tag push (vX.Y.Z) builds the four release archives, publishes
+# them with SHA256SUMS.txt and SLSA build provenance, pushes the multi-arch
+# image to ghcr.io/pill-tech/pill-link, and updates the Homebrew tap.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (e.g. v0.1.0). Required to publish; optional with dry_run, which then builds the dispatched branch.
+        required: false
+        type: string
+      dry_run:
+        description: Build and smoke test every target and the image without publishing anything.
+        required: false
+        type: boolean
+        default: false
+      replace_assets:
+        description: Allow replacing the assets of an already published release.
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && (inputs.dry_run && format('dry-run-{0}', inputs.tag != '' && inputs.tag || github.ref_name) || inputs.tag) || github.ref_name }}
+  cancel-in-progress: false
+
+# Read-only by default; each publishing job asks for exactly what it writes.
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    name: Prepare (tag and version)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      sha: ${{ steps.meta.outputs.sha }}
+      dry_run: ${{ steps.meta.outputs.dry_run }}
+    env:
+      EVENT_NAME: ${{ github.event_name }}
+      REF_NAME: ${{ github.ref_name }}
+      INPUT_TAG: ${{ inputs.tag }}
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && 'true' || 'false' }}
+    steps:
+      - name: Validate tag format
+        run: |
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then TAG="$INPUT_TAG"; else TAG="$REF_NAME"; fi
+          if [[ "$DRY_RUN" != "true" && -z "$TAG" ]]; then
+            echo "::error::A tag is required to publish a release; set dry_run to build without one"
+            exit 1
+          fi
+          if [[ "$DRY_RUN" != "true" || -n "$TAG" ]]; then
+            if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::Tag '$TAG' does not match vMAJOR.MINOR.PATCH[-PRERELEASE]"
+              exit 1
+            fi
+          fi
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          persist-credentials: false
+
+      - name: Resolve tag and version
+        id: meta
+        run: |
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then TAG="$INPUT_TAG"; else TAG="$REF_NAME"; fi
+          CARGO_VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          if [[ "$DRY_RUN" == "true" && -z "$TAG" ]]; then
+            VERSION="$CARGO_VERSION"
+            TAG="v${CARGO_VERSION}"
+            if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::Cargo.toml version '$CARGO_VERSION' does not give a valid vMAJOR.MINOR.PATCH[-PRERELEASE] tag"
+              exit 1
+            fi
+          else
+            if ! git rev-parse --verify --quiet "refs/tags/${TAG}^{commit}" >/dev/null; then
+              echo "::error::Tag '$TAG' does not exist"
+              exit 1
+            fi
+            if [[ "$(git rev-parse HEAD)" != "$(git rev-parse "refs/tags/${TAG}^{commit}")" ]]; then
+              echo "::error::Checked-out commit is not the commit tagged '$TAG'"
+              exit 1
+            fi
+            VERSION="${TAG#v}"
+            if [[ "$VERSION" != "$CARGO_VERSION" ]]; then
+              echo "::error::Tag version '$VERSION' does not match Cargo.toml [workspace.package] version '$CARGO_VERSION'"
+              exit 1
+            fi
+          fi
+          if [[ "$VERSION" == *-* ]]; then PRERELEASE=true; else PRERELEASE=false; fi
+          SHA="$(git rev-parse HEAD)"
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "prerelease=$PRERELEASE"
+            echo "sha=$SHA"
+            echo "dry_run=$DRY_RUN"
+          } >> "$GITHUB_OUTPUT"
+          echo "Building $TAG (version $VERSION, prerelease $PRERELEASE, commit $SHA, dry run $DRY_RUN)"
+
+  build-macos:
+    name: Build ${{ matrix.target }}
+    needs: prepare
+    runs-on: macos-15
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TARGET: ${{ matrix.target }}
+      # The oldest macOS the binaries support.
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --locked -p pill-link-server --bin pill-link --target "$TARGET"
+
+      - name: Smoke test
+        run: |
+          BIN_PATH="target/${TARGET}/release/pill-link"
+          # macos-15 is Apple Silicon: the Intel build runs under Rosetta.
+          if [[ "$TARGET" == x86_64-* ]] && ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+            softwareupdate --install-rosetta --agree-to-license
+          fi
+          "$BIN_PATH" --help >/dev/null
+          OUT="$("$BIN_PATH" version)"
+          echo "$OUT"
+          if [[ "$OUT" != "pill-link ${VERSION}" ]]; then
+            echo "::error::Expected 'pill-link ${VERSION}', got '$OUT'"
+            exit 1
+          fi
+          lipo -info "$BIN_PATH"
+
+      - name: Package (tar.gz)
+        env:
+          COPYFILE_DISABLE: '1'
+        run: |
+          NAME="pill-link-${TAG}-${TARGET}"
+          mkdir -p "staging/${NAME}"
+          cp "target/${TARGET}/release/pill-link" README.md LICENSE THIRD_PARTY_NOTICES.md pill-link.env.example "staging/${NAME}/"
+          tar --uid 0 --gid 0 -C staging -czf "${NAME}.tar.gz" "${NAME}"
+          tar -tvzf "${NAME}.tar.gz"
+          echo "ASSET=${NAME}.tar.gz" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-${{ matrix.target }}
+          path: ${{ env.ASSET }}
+          if-no-files-found: error
+          retention-days: 7
+
+  # Linux binaries build inside ubuntu:22.04 (glibc 2.35), on the native
+  # runner for each architecture, so they run on Ubuntu 22.04, Debian 12 (and
+  # the debian:bookworm-slim release image) or newer.
+  build-linux:
+    name: Build ${{ matrix.target }}
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+    container:
+      # ubuntu:22.04, pinned by its multi-arch index digest like the actions above.
+      image: ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TARGET: ${{ matrix.target }}
+      MAX_GLIBC: '2.35'
+    steps:
+      # The bare image runs as root and has no sudo, curl or git.
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential pkg-config xz-utils tar gzip
+          getconf GNU_LIBC_VERSION
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --locked -p pill-link-server --bin pill-link --target "$TARGET"
+
+      - name: Check glibc symbol versions
+        run: |
+          BIN_PATH="target/${TARGET}/release/pill-link"
+          max="$(objdump -T "$BIN_PATH" | { grep -o 'GLIBC_[0-9][0-9.]*' || true; } | sed 's/^GLIBC_//' | sort -uV | tail -n 1)"
+          echo "Highest GLIBC symbol version: ${max:-none}"
+          if [[ -z "$max" ]]; then
+            echo "::error::No GLIBC symbol versions found in $BIN_PATH"
+            exit 1
+          fi
+          if [[ "$(printf '%s\n%s\n' "$max" "$MAX_GLIBC" | sort -V | tail -n 1)" != "$MAX_GLIBC" ]]; then
+            echo "::error::$BIN_PATH needs GLIBC_${max}, newer than GLIBC_${MAX_GLIBC}"
+            exit 1
+          fi
+
+      - name: Smoke test
+        run: |
+          BIN_PATH="target/${TARGET}/release/pill-link"
+          "$BIN_PATH" --help >/dev/null
+          OUT="$("$BIN_PATH" version)"
+          echo "$OUT"
+          if [[ "$OUT" != "pill-link ${VERSION}" ]]; then
+            echo "::error::Expected 'pill-link ${VERSION}', got '$OUT'"
+            exit 1
+          fi
+
+      - name: Package (tar.gz)
+        run: |
+          NAME="pill-link-${TAG}-${TARGET}"
+          mkdir -p "staging/${NAME}"
+          cp "target/${TARGET}/release/pill-link" README.md LICENSE THIRD_PARTY_NOTICES.md pill-link.env.example "staging/${NAME}/"
+          tar --owner=0 --group=0 --numeric-owner -C staging -czf "${NAME}.tar.gz" "${NAME}"
+          tar -tvzf "${NAME}.tar.gz"
+          echo "ASSET=${NAME}.tar.gz" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-${{ matrix.target }}
+          path: ${{ env.ASSET }}
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish GitHub release
+    needs: [prepare, build-macos, build-linux]
+    if: ${{ needs.prepare.outputs.dry_run != 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # create the release and upload its assets
+      id-token: write # sign the build provenance (Sigstore)
+      attestations: write # store the build provenance
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      SHA: ${{ needs.prepare.outputs.sha }}
+      PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+      REPLACE_ASSETS: ${{ github.event_name == 'workflow_dispatch' && inputs.replace_assets && 'true' || 'false' }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Check archives
+        run: |
+          missing=0
+          for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+            f="dist/pill-link-${TAG}-${target}.tar.gz"
+            [[ -s "$f" ]] || { echo "::error::Missing $f"; missing=1; }
+          done
+          shopt -s nullglob dotglob
+          files=(dist/*)
+          if [[ "${#files[@]}" -ne 4 ]]; then
+            echo "::error::Expected exactly 4 archives in dist/, found ${#files[@]}: ${files[*]}"
+            missing=1
+          fi
+          exit "$missing"
+
+      - name: Checksums
+        run: |
+          cd dist
+          LC_ALL=C sha256sum pill-link-* | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Verify tag still points at the built commit
+        run: |
+          if ! ref="$(gh api "repos/${GH_REPO}/git/ref/tags/${TAG}" --jq '.object.type + " " + .object.sha')"; then
+            echo "::error::Tag ${TAG} no longer exists on ${GH_REPO}; refusing to publish"
+            exit 1
+          fi
+          type="${ref%% *}"
+          obj="${ref#* }"
+          # Annotated tags point at a tag object; follow it (and any nested tags) to the commit.
+          for _ in 1 2 3 4 5; do
+            [[ "$type" == "tag" ]] || break
+            ref="$(gh api "repos/${GH_REPO}/git/tags/${obj}" --jq '.object.type + " " + .object.sha')"
+            type="${ref%% *}"
+            obj="${ref#* }"
+          done
+          if [[ "$type" != "commit" || "$obj" != "$SHA" ]]; then
+            echo "::error::Tag ${TAG} moved during the run (now ${type} ${obj}, built ${SHA}); refusing to publish"
+            exit 1
+          fi
+          echo "Tag ${TAG} -> ${SHA}"
+
+      # SLSA build provenance for every archive, signed by GitHub's OIDC
+      # identity: `gh attestation verify <archive> --repo pill-tech/pill-link`.
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/pill-link-*.tar.gz
+
+      - name: Publish
+        run: |
+          set +e
+          is_draft="$(gh release view "$TAG" --json isDraft --jq '.isDraft' 2>view-err.txt)"
+          rc=$?
+          set -e
+          if [[ "$rc" -ne 0 ]]; then
+            if grep -qi 'release not found' view-err.txt; then
+              echo "Creating release $TAG"
+              args=(--verify-tag --title "pill-link $TAG" --generate-notes)
+              if [[ "$PRERELEASE" == "true" ]]; then
+                args+=(--prerelease)
+              fi
+              gh release create "$TAG" dist/* "${args[@]}"
+              exit 0
+            fi
+            cat view-err.txt >&2
+            echo "::error::Could not read release ${TAG}"
+            exit 1
+          fi
+          if [[ "$is_draft" == "true" ]]; then
+            echo "Release $TAG is a draft; uploading assets and publishing"
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --verify-tag --draft=false --prerelease="$PRERELEASE"
+          elif [[ "$REPLACE_ASSETS" == "true" ]]; then
+            echo "Release $TAG is published; replacing assets (replace_assets=true)"
+            gh release upload "$TAG" dist/* --clobber
+          else
+            echo "::error::Release ${TAG} is already published. Re-run via workflow_dispatch with replace_assets=true to replace its assets."
+            exit 1
+          fi
+
+  docker:
+    name: Container image (ghcr.io)
+    # Real releases: only after the GitHub release is published. Dry runs: after build.
+    needs: [prepare, build-macos, build-linux, release]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.build-macos.result == 'success' && needs.build-linux.result == 'success' && (needs.prepare.outputs.dry_run == 'true' || needs.release.result == 'success') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write # push to ghcr.io/pill-tech/pill-link
+      id-token: write # sign the image provenance (Sigstore)
+      attestations: write # store the image provenance
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      SHA: ${{ needs.prepare.outputs.sha }}
+      PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+      DRY_RUN: ${{ needs.prepare.outputs.dry_run }}
+      IMAGE: ghcr.io/pill-tech/pill-link
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*-unknown-linux-gnu
+          path: dist
+          merge-multiple: true
+
+      - name: Prepare build context
+        run: |
+          rm -rf ctx
+          mkdir -p ctx/docker
+          for pair in amd64:x86_64-unknown-linux-gnu arm64:aarch64-unknown-linux-gnu; do
+            arch="${pair%%:*}"
+            target="${pair#*:}"
+            archive="dist/pill-link-${TAG}-${target}.tar.gz"
+            [[ -s "$archive" ]] || { echo "::error::Missing $archive"; exit 1; }
+            mkdir -p "x/${arch}" "ctx/linux/${arch}"
+            tar -xzf "$archive" -C "x/${arch}"
+            install -m 0755 "x/${arch}/pill-link-${TAG}-${target}/pill-link" "ctx/linux/${arch}/pill-link"
+          done
+          cp docker/Dockerfile.release ctx/docker/
+          find ctx -type f | sort
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # Floating tags (latest, vMAJOR.MINOR) move only for the repository's
+      # latest release, so re-running an older tag never rolls them back.
+      - name: Check if latest release
+        id: latest
+        run: |
+          is_latest=false
+          if [[ "$PRERELEASE" != "true" ]]; then
+            if [[ "$DRY_RUN" == "true" ]]; then
+              is_latest=true
+            else
+              latest="$(gh api "repos/${GH_REPO}/releases/latest" --jq '.tag_name')" || latest=""
+              if [[ -n "$TAG" && "$TAG" == "$latest" ]]; then
+                is_latest=true
+              else
+                echo "::notice::${TAG} is not the latest release (${latest:-none}); pushing only its version tags"
+              fi
+            fi
+          fi
+          echo "is_latest=${is_latest}" >> "$GITHUB_OUTPUT"
+          echo "is_latest=${is_latest}"
+
+      - name: Image tags
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: |
+            latest=false
+          # :vX.Y.Z and :X.Y.Z always; :vX.Y, :X.Y and :latest for the latest stable release.
+          tags: |
+            type=semver,pattern=v{{version}},value=${{ needs.prepare.outputs.tag }}
+            type=semver,pattern={{version}},value=${{ needs.prepare.outputs.tag }}
+            type=semver,pattern=v{{major}}.{{minor}},value=${{ needs.prepare.outputs.tag }},enable=${{ steps.latest.outputs.is_latest == 'true' && needs.prepare.outputs.prerelease != 'true' }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.prepare.outputs.tag }},enable=${{ steps.latest.outputs.is_latest == 'true' && needs.prepare.outputs.prerelease != 'true' }}
+            type=raw,value=latest,enable=${{ steps.latest.outputs.is_latest == 'true' && needs.prepare.outputs.prerelease != 'true' }}
+          labels: |
+            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+            org.opencontainers.image.revision=${{ needs.prepare.outputs.sha }}
+
+      - name: Build amd64 image for smoke test
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ctx
+          file: ctx/docker/Dockerfile.release
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: pill-link:smoke
+
+      - name: Smoke test image
+        run: |
+          OUT="$(docker run --rm pill-link:smoke version)"
+          echo "$OUT"
+          [[ "$OUT" == "pill-link ${VERSION}" ]] || { echo "::error::Expected 'pill-link ${VERSION}', got '$OUT'"; exit 1; }
+          [[ "$(docker run --rm --entrypoint id pill-link:smoke -u)" == "10001" ]] || { echo "::error::Image does not run as uid 10001"; exit 1; }
+          docker run -d --name smoke --read-only --cap-drop ALL -e PILL_LINK_PUBLIC_URL=https://relay.example.com pill-link:smoke
+          for _ in $(seq 1 30); do
+            if docker exec smoke pill-link healthcheck; then healthy=1; break; fi
+            sleep 1
+          done
+          docker logs smoke
+          docker rm -f smoke >/dev/null
+          [[ "${healthy:-0}" == 1 ]] || { echo "::error::Container never became healthy"; exit 1; }
+
+      - name: Verify tag still points at the built commit
+        if: ${{ needs.prepare.outputs.dry_run != 'true' }}
+        run: |
+          if ! ref="$(gh api "repos/${GH_REPO}/git/ref/tags/${TAG}" --jq '.object.type + " " + .object.sha')"; then
+            echo "::error::Tag ${TAG} no longer exists on ${GH_REPO}; refusing to publish"
+            exit 1
+          fi
+          type="${ref%% *}"
+          obj="${ref#* }"
+          for _ in 1 2 3 4 5; do
+            [[ "$type" == "tag" ]] || break
+            ref="$(gh api "repos/${GH_REPO}/git/tags/${obj}" --jq '.object.type + " " + .object.sha')"
+            type="${ref%% *}"
+            obj="${ref#* }"
+          done
+          if [[ "$type" != "commit" || "$obj" != "$SHA" ]]; then
+            echo "::error::Tag ${TAG} moved during the run (now ${type} ${obj}, built ${SHA}); refusing to publish"
+            exit 1
+          fi
+          echo "Tag ${TAG} -> ${SHA}"
+
+      - name: Log in to ghcr.io
+        if: ${{ needs.prepare.outputs.dry_run != 'true' }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build multi-arch image (pushed unless dry run)
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ctx
+          file: ctx/docker/Dockerfile.release
+          platforms: linux/amd64,linux/arm64
+          push: ${{ needs.prepare.outputs.dry_run != 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+      # `gh attestation verify oci://ghcr.io/pill-tech/pill-link:<tag> --repo pill-tech/pill-link`
+      - name: Attest image provenance
+        if: ${{ needs.prepare.outputs.dry_run != 'true' }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+  homebrew:
+    name: Homebrew formula
+    needs: [prepare, build-macos, build-linux, release]
+    # Real releases: after the GitHub release, stable tags only. Dry runs: after build.
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.build-macos.result == 'success' && needs.build-linux.result == 'success' && (needs.prepare.outputs.dry_run == 'true' || (needs.release.result == 'success' && needs.prepare.outputs.prerelease != 'true')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      DRY_RUN: ${{ needs.prepare.outputs.dry_run }}
+      TAP_REPO: pill-tech/homebrew-tap
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          (cd dist && LC_ALL=C sha256sum pill-link-* | LC_ALL=C sort -k2 > SHA256SUMS.txt)
+          if [[ "$DRY_RUN" != "true" ]]; then
+            # The formula must match what the release actually serves.
+            gh release download "$TAG" --pattern SHA256SUMS.txt --dir published
+            if ! diff -u published/SHA256SUMS.txt dist/SHA256SUMS.txt; then
+              echo "::error::Published SHA256SUMS.txt differs from the built archives"
+              exit 1
+            fi
+          fi
+          cat dist/SHA256SUMS.txt
+
+      - name: Render formula
+        run: |
+          scripts/render-homebrew-formula.sh --version "$VERSION" --checksums dist/SHA256SUMS.txt \
+            --repo "$GH_REPO" --output formula/Formula/pill-link.rb
+          ruby -c formula/Formula/pill-link.rb
+          cat formula/Formula/pill-link.rb
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: homebrew-formula
+          path: formula/Formula/pill-link.rb
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Update the tap
+        if: ${{ needs.prepare.outputs.dry_run != 'true' && needs.prepare.outputs.prerelease != 'true' }}
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          # Identity for the commit and for `git pull --rebase` on a push retry.
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: |
+          if [[ -z "$TAP_TOKEN" ]]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN is not set; skipping the ${TAP_REPO} update. The rendered formula is attached as the homebrew-formula artifact."
+            exit 0
+          fi
+          # Re-running an older tag must never downgrade the tap.
+          latest="$(gh api "repos/${GH_REPO}/releases/latest" --jq '.tag_name')" || latest=""
+          if [[ "$TAG" != "$latest" ]]; then
+            echo "::notice::${TAG} is not the latest release (${latest:-none}); leaving ${TAP_REPO} unchanged"
+            exit 0
+          fi
+          auth="$(printf 'x-access-token:%s' "$TAP_TOKEN" | base64 -w0)"
+          echo "::add-mask::${auth}"
+          git_auth() { git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}" "$@"; }
+          git_auth clone "https://github.com/${TAP_REPO}.git" tap
+          mkdir -p tap/Formula
+          cp formula/Formula/pill-link.rb tap/Formula/pill-link.rb
+          cd tap
+          git add Formula/pill-link.rb
+          if git diff --cached --quiet; then
+            echo "Formula already up to date for ${TAG}"
+            exit 0
+          fi
+          git commit -m "pill-link ${VERSION}"
+          if ! git_auth push origin HEAD; then
+            git_auth pull --rebase origin HEAD
+            git_auth push origin HEAD
+          fi
+          echo "Updated ${TAP_REPO} to pill-link ${VERSION}"

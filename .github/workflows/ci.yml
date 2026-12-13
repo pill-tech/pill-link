@@ -7,23 +7,59 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
+  commit-identity:
+    name: Commit identity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Test the guard
+        run: ./scripts/test-commit-identity.sh
+      - name: Every commit is Abdullah1738's noreply address
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_AFTER_SHA: ${{ github.event.after }}
+        run: ./scripts/check-commit-identity.sh
+
   rust:
-    runs-on: ubuntu-latest
+    name: Rust
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       RUSTFLAGS: -D warnings
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - run: rustup show active-toolchain
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
 
   web:
-    runs-on: ubuntu-latest
+    name: Web client
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      # setup-node v4 caches only when `cache:` is set, and it is not set here.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
       - run: npm ci
@@ -35,13 +71,17 @@ jobs:
       - run: ./scripts/interop.sh
 
   cf:
-    runs-on: ubuntu-latest
+    name: Cloudflare relay
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       # Zero telemetry: wrangler's usage metrics are on unless turned off.
       WRANGLER_SEND_METRICS: "false"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
       - run: npm ci
@@ -50,15 +90,43 @@ jobs:
         working-directory: cf
       - run: npm test
         working-directory: cf
-      - run: npx wrangler deploy --dry-run --outdir dist
+      - name: Bundle the self-hosted relay (what Deploy to Cloudflare deploys)
+        run: npx wrangler deploy --dry-run --outdir dist
+        working-directory: cf
+      - name: Bundle pill.link (--env production)
+        run: npx wrangler deploy --dry-run --env production --outdir dist-production
         working-directory: cf
       - run: npm ci
         working-directory: web
       - run: ./scripts/interop-cf.sh
 
-  docker:
-    runs-on: ubuntu-latest
+  packaging:
+    name: Packaging (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
     steps:
-      - uses: actions/checkout@v4
-      - run: docker build -t pill-link .
-      - run: docker run --rm pill-link --version
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Build pill-link
+        run: cargo build --locked -p pill-link-server --bin pill-link
+      - name: install.sh, Homebrew formula, env example, service CLI
+        env:
+          PILL_LINK_BIN: ${{ github.workspace }}/target/debug/pill-link
+          REQUIRE_RUBY: "1"
+        run: ./scripts/test-packaging.sh
+
+  docker:
+    name: Container image and compose
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: docker build -t pill-link:test .
+      - run: ./scripts/test-docker.sh pill-link:test
