@@ -1,0 +1,37 @@
+# Your own pill-link relay on Render: New > Blueprint, pick your fork of this
+# repository, and fill in PILL_LINK_PUBLIC_URL when Render asks for it:
+# https://<service name>.onrender.com, or your custom domain.
+#
+# ONE INSTANCE ONLY. The relay keeps which hub is connected where in memory:
+# a second instance behind the same name is split-brain (devices told 4004,
+# hub offline, for hubs online on the other). Keep numInstances at 1 and
+# never turn on autoscaling.
+services:
+  - type: web
+    name: pill-link
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    # Hubs hold WebSockets open around the clock: the free plan's sleep
+    # would drop them all.
+    plan: starter
+    numInstances: 1
+    healthCheckPath: /healthz
+    autoDeploy: false
+    envVars:
+      # The origin hubs dial and sign into their proof of key. Required: the
+      # relay will not start without it.
+      - key: PILL_LINK_PUBLIC_URL
+        sync: false
+      # Where pairing links (/pair/{hub_id}) send browsers: the Pill web app.
+      - key: PILL_LINK_APP_URL
+        value: https://app.pill.link
+      # Behind Render's proxy every peer is the proxy: without a client
+      # address header the per-address caps (8 hubs, 128 tunnels) would be
+      # shared by everyone. The relay reads the header's last entry, the one
+      # Render's proxy adds; check it on your service before relying on it.
+      - key: PILL_LINK_CLIENT_IP_HEADER
+        value: x-forwarded-for
+      - key: PILL_LINK_LOG_FORMAT
+        value: json
+      # The relay listens on 0.0.0.0:$PORT; Render sets PORT.

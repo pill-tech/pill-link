@@ -1,22 +1,69 @@
-# Your own relay in one command:
+# pill-link, your own relay for self-hosted Pill hubs.
+#
+# Behind your own TLS proxy (nginx, Caddy, a load balancer):
 #   PILL_LINK_PUBLIC_URL=https://relay.example.com docker compose up -d
-# Put it behind TLS (Caddy, a load balancer, Fly.io) and give hubs and
-# devices https://<your host>. See README.md, "Self-hosting".
+#   then proxy https://relay.example.com to 127.0.0.1:8080 (WebSockets on).
+#
+# With automatic HTTPS (Caddy and Let's Encrypt), on a machine whose DNS name
+# points here and whose ports 80 and 443 are open:
+#   PILL_LINK_PUBLIC_URL=https://relay.example.com docker compose --profile tls up -d
+#
+# Put the variables in a .env file next to this one to skip typing them.
+# docs/self-hosting.md has the details; README.md, "Self-hosting", the rules
+# (one machine per relay, one origin per relay).
 services:
   pill-link:
+    image: ${PILL_LINK_IMAGE:-ghcr.io/pill-tech/pill-link:latest}
+    # `docker compose up -d --build` builds from source instead of pulling.
     build: .
-    image: ghcr.io/pill-tech/pill-link:latest
+    pull_policy: missing
     restart: unless-stopped
     ports:
-      - "8080:8080"
+      # Loopback by default: the relay is reached through the proxy in front
+      # (Caddy below, or yours on this machine). Set PILL_LINK_BIND=0.0.0.0
+      # only for a proxy on another machine, and then see
+      # PILL_LINK_CLIENT_IP_HEADER.
+      - "${PILL_LINK_BIND:-127.0.0.1}:${PILL_LINK_PORT:-8080}:8080"
     environment:
       PILL_LINK_LISTEN: 0.0.0.0:8080
       # The origin hubs dial; they sign it into their proof of key. Required.
       PILL_LINK_PUBLIC_URL: ${PILL_LINK_PUBLIC_URL:?set PILL_LINK_PUBLIC_URL to this relay origin, e.g. https://relay.example.com}
-      # PILL_LINK_APP_URL: https://app.pill.dev/connect
-      # PILL_LINK_CLIENT_IP_HEADER: x-forwarded-for   # only behind a proxy that sets it
-      # PILL_LINK_METRICS_TOKEN: change-me-to-a-long-random-string
+      # Where pairing links (/pair/{hub_id}) send browsers: the Pill web app.
+      PILL_LINK_APP_URL: ${PILL_LINK_APP_URL:-https://app.pill.link}
+      # The proxy in front sets X-Forwarded-For; the relay counts per-address
+      # limits by its last entry. Only trust it while the port above is
+      # reachable through that proxy alone. Set it empty to use peer addresses.
+      PILL_LINK_CLIENT_IP_HEADER: ${PILL_LINK_CLIENT_IP_HEADER-x-forwarded-for}
+      # Optional: enables /metrics for `Authorization: Bearer <token>` (16+ chars).
+      PILL_LINK_METRICS_TOKEN: ${PILL_LINK_METRICS_TOKEN:-}
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    init: true
     stop_grace_period: 15s
+
+  # Automatic HTTPS: docker compose --profile tls up -d
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["tls"]
+    restart: unless-stopped
+    depends_on:
+      pill-link:
+        condition: service_healthy
+    ports:
+      - "${CADDY_HTTP_PORT:-80}:80"
+      - "${CADDY_HTTPS_PORT:-443}:443"
+      - "${CADDY_HTTPS_PORT:-443}:443/udp"
+    environment:
+      PILL_LINK_PUBLIC_URL: ${PILL_LINK_PUBLIC_URL:?set PILL_LINK_PUBLIC_URL to this relay origin, e.g. https://relay.example.com}
+    volumes:
+      - ./docker/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+
+volumes:
+  caddy_data:
+  caddy_config:

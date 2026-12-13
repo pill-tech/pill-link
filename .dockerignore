@@ -2,3 +2,7 @@ target
 web/node_modules
 .git
 *.offbox-pulled
+cf/node_modules
+cf/.wrangler
+cf/dist
+cf/dist-production

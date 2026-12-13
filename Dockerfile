@@ -1,4 +1,7 @@
 # syntax=docker/dockerfile:1
+# Builds the relay from source. Releases publish a prebuilt multi-arch image
+# instead (ghcr.io/pill-tech/pill-link, from docker/Dockerfile.release); the
+# runtime stage below matches it.
 
 # --- build ---------------------------------------------------------------
 FROM rust:1-slim-bookworm AS build
@@ -9,10 +12,22 @@ RUN cargo build --release --locked -p pill-link-server --bin pill-link \
  && cp target/release/pill-link /pill-link
 
 # --- run -----------------------------------------------------------------
-FROM debian:bookworm-slim
-RUN useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin pill-link
+FROM debian:bookworm-slim AS runtime
+ARG PILL_LINK_UID=10001
+LABEL org.opencontainers.image.title="pill-link" \
+      org.opencontainers.image.description="Zero-knowledge relay for self-hosted Pill hubs" \
+      org.opencontainers.image.source="https://github.com/pill-tech/pill-link" \
+      org.opencontainers.image.url="https://pill.link" \
+      org.opencontainers.image.licenses="MIT"
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid "${PILL_LINK_UID}" pill-link \
+    && useradd --system --uid "${PILL_LINK_UID}" --gid "${PILL_LINK_UID}" \
+        --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin pill-link
 COPY --from=build /pill-link /usr/local/bin/pill-link
-USER pill-link
+RUN /usr/local/bin/pill-link version
+USER 10001:10001
 ENV PILL_LINK_LISTEN=0.0.0.0:8080 \
     PILL_LINK_LOG_FORMAT=json \
     RUST_LOG=info

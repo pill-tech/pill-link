@@ -1,0 +1,25 @@
+# Your own pill-link relay on Railway: New Project > Deploy from GitHub repo
+# (your fork of this repository), then under Variables set
+#   PILL_LINK_PUBLIC_URL = https://<your service>.up.railway.app   (required)
+#   PILL_LINK_APP_URL    = https://app.pill.link
+#   PILL_LINK_CLIENT_IP_HEADER = x-real-ip   (set by Railway's edge, never by the client)
+# and under Settings > Networking, Generate Domain. The relay listens on
+# 0.0.0.0:$PORT; Railway sets PORT.
+#
+# ONE REPLICA ONLY. The relay keeps which hub is connected where in memory:
+# a second replica is split-brain (devices told 4004, hub offline, for hubs
+# online on the other).
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "Dockerfile"
+
+[deploy]
+numReplicas = 1
+healthcheckPath = "/healthz"
+healthcheckTimeout = 60
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 10
+# No overlap between the old and the new deployment (two at once would be
+# split-brain); hubs reconnect by themselves within seconds.
+overlapSeconds = 0
+drainingSeconds = 15

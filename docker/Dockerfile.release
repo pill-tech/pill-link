@@ -1,0 +1,34 @@
+# syntax=docker/dockerfile:1
+# Release image from binaries already built and smoke-tested by the release
+# workflow (.github/workflows/release.yml). Build context layout:
+#   linux/amd64/pill-link, linux/arm64/pill-link
+#   docker/Dockerfile.release
+# The runtime stage matches the `runtime` stage of the root Dockerfile, which
+# builds the same image from source.
+
+FROM debian:bookworm-slim
+ARG TARGETARCH
+ARG PILL_LINK_UID=10001
+LABEL org.opencontainers.image.title="pill-link" \
+      org.opencontainers.image.description="Zero-knowledge relay for self-hosted Pill hubs" \
+      org.opencontainers.image.source="https://github.com/pill-tech/pill-link" \
+      org.opencontainers.image.url="https://pill.link" \
+      org.opencontainers.image.licenses="MIT"
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid "${PILL_LINK_UID}" pill-link \
+    && useradd --system --uid "${PILL_LINK_UID}" --gid "${PILL_LINK_UID}" \
+        --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin pill-link
+COPY linux/${TARGETARCH}/pill-link /usr/local/bin/pill-link
+RUN chmod 0755 /usr/local/bin/pill-link \
+    && /usr/local/bin/pill-link version
+
+USER 10001:10001
+ENV PILL_LINK_LISTEN=0.0.0.0:8080 \
+    PILL_LINK_LOG_FORMAT=json \
+    RUST_LOG=info
+EXPOSE 8080
+STOPSIGNAL SIGTERM
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 CMD ["pill-link", "healthcheck"]
+ENTRYPOINT ["pill-link"]

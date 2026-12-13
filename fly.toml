@@ -1,31 +1,36 @@
-# The hosted relay at pill.link runs on Fly.io.
-# Set the metrics token as a secret: `fly secrets set PILL_LINK_METRICS_TOKEN=…`.
+# Your own pill-link relay on Fly.io (docs/self-hosting.md, "Fly.io"):
+#
+#   fly launch --copy-config --no-deploy --name <app>     # pick a free app name
+#   fly secrets set PILL_LINK_PUBLIC_URL=https://<app>.fly.dev
+#   fly deploy --ha=false
+#   fly scale count 1
+#
+# PILL_LINK_PUBLIC_URL is the origin hubs dial and sign into their proof of
+# key; the relay will not start without it. With a custom domain
+# (`fly certs add relay.example.com`), set it to https://relay.example.com.
 #
 # ONE MACHINE ONLY. The relay keeps its routing table (which hub is connected
 # where) in memory, so a hub on one machine is invisible to a device that
 # lands on another: two machines means split-brain, with devices told 4004
-# (hub offline) for hubs that are online elsewhere. Deploy and scale with
-#
-#   fly deploy --ha=false
-#   fly scale count 1
-#
-# and never let Fly start a second machine (auto_start_machines = false
-# below). Scaling past one machine needs routing by hub id first: a
-# `fly-replay` header that sends `/v1/tunnel/{hub_id}` to the machine holding
-# that hub (see README.md, "Scaling past one machine").
-app = "pill-link"
+# (hub offline) for hubs that are online elsewhere. Hence `--ha=false`,
+# `fly scale count 1`, and auto_start_machines = false below. Scaling past
+# one machine needs routing by hub id first: a `fly-replay` header that sends
+# `/v1/tunnel/{hub_id}` to the machine holding that hub (README.md,
+# "One machine per relay").
+app = "pill-link-relay"
 primary_region = "fra"
 kill_signal = "SIGTERM"
 kill_timeout = "15s"
 
 [build]
-  dockerfile = "Dockerfile"
+  # The prebuilt release image; `dockerfile = "Dockerfile"` builds from source instead.
+  image = "ghcr.io/pill-tech/pill-link:latest"
 
 [env]
   PILL_LINK_LISTEN = "0.0.0.0:8080"
-  # Hubs sign this origin into their proof of key; it must be the address
-  # they dial.
-  PILL_LINK_PUBLIC_URL = "https://pill.link"
+  # Where pairing links (/pair/{hub_id}) send browsers: the Pill web app.
+  PILL_LINK_APP_URL = "https://app.pill.link"
+  # Fly's proxy sets this to the client's address; the per-address limits read it.
   PILL_LINK_CLIENT_IP_HEADER = "fly-client-ip"
   PILL_LINK_LOG_FORMAT = "json"
   RUST_LOG = "info"
