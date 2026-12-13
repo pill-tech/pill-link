@@ -8,13 +8,18 @@ use std::time::Duration;
 use pill_link_server::Config;
 use tracing_subscriber::EnvFilter;
 
+mod service;
+
 const HELP: &str = "\
 pill-link: a zero-knowledge relay for self-hosted Pill hubs
 
 USAGE:
     pill-link              serve (settings from PILL_LINK_* variables)
     pill-link healthcheck  exit 0 when the relay on PILL_LINK_LISTEN answers /healthz
-    pill-link --version
+    pill-link service ...  run in the background: install, status, uninstall, print
+                           (launchd on macOS, systemd --user on Linux; see `pill-link service --help`)
+    pill-link version      print the version (also --version, -V)
+    pill-link help         this help (also --help, -h)
 
 SETTINGS (environment):
     PILL_LINK_LISTEN                 address to listen on (default 0.0.0.0:8080, or 0.0.0.0:$PORT)
@@ -61,11 +66,12 @@ fn main() -> ExitCode {
             print!("{HELP}");
             ExitCode::SUCCESS
         }
-        Some("-V" | "--version") => {
+        Some("-V" | "--version" | "version") => {
             println!("pill-link {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         Some("healthcheck") => healthcheck(),
+        Some("service") => service::main(&args[1..]),
         Some(other) => {
             eprintln!("pill-link: unknown argument {other:?}; see --help");
             ExitCode::from(2)
@@ -138,6 +144,15 @@ async fn shutdown_signal() {
 /// A container health check with no curl: GET /healthz on the local port.
 fn healthcheck() -> ExitCode {
     let port = Config::from_env().map(|c| c.listen.port()).unwrap_or(8080);
+    if probe_healthz(port) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// Whether a relay on 127.0.0.1:`port` answers `/healthz` with `"ok":true`.
+fn probe_healthz(port: u16) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let answer = (|| -> std::io::Result<String> {
         let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
@@ -147,8 +162,5 @@ fn healthcheck() -> ExitCode {
         stream.take(64 * 1024).read_to_string(&mut answer)?;
         Ok(answer)
     })();
-    match answer {
-        Ok(answer) if answer.starts_with("HTTP/1.1 200") && answer.contains("\"ok\":true") => ExitCode::SUCCESS,
-        _ => ExitCode::FAILURE,
-    }
+    matches!(answer, Ok(answer) if answer.starts_with("HTTP/1.1 200") && answer.contains("\"ok\":true"))
 }
