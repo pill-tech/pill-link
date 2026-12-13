@@ -144,7 +144,7 @@ jobs:
           BIN_PATH="target/${TARGET}/release/pill-link"
           # macos-15 is Apple Silicon: the Intel build runs under Rosetta.
           if [[ "$TARGET" == x86_64-* ]] && ! arch -x86_64 /usr/bin/true 2>/dev/null; then
-            softwareupdate --install-rosetta --agree-to-license
+            sudo softwareupdate --install-rosetta --agree-to-license
           fi
           "$BIN_PATH" --help >/dev/null
           OUT="$("$BIN_PATH" version)"
@@ -413,6 +413,8 @@ jobs:
             install -m 0755 "x/${arch}/pill-link-${TAG}-${target}/pill-link" "ctx/linux/${arch}/pill-link"
           done
           cp docker/Dockerfile.release ctx/docker/
+          # The image keeps the license notices in /usr/share/doc/pill-link/.
+          cp LICENSE THIRD_PARTY_NOTICES.md ctx/
           find ctx -type f | sort
 
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
@@ -474,6 +476,9 @@ jobs:
           echo "$OUT"
           [[ "$OUT" == "pill-link ${VERSION}" ]] || { echo "::error::Expected 'pill-link ${VERSION}', got '$OUT'"; exit 1; }
           [[ "$(docker run --rm --entrypoint id pill-link:smoke -u)" == "10001" ]] || { echo "::error::Image does not run as uid 10001"; exit 1; }
+          for f in LICENSE THIRD_PARTY_NOTICES.md; do
+            docker run --rm --entrypoint cat pill-link:smoke "/usr/share/doc/pill-link/$f" | cmp -s - "$f" || { echo "::error::Image lacks /usr/share/doc/pill-link/$f"; exit 1; }
+          done
           docker run -d --name smoke --read-only --cap-drop ALL -e PILL_LINK_PUBLIC_URL=https://relay.example.com pill-link:smoke
           for _ in $(seq 1 30); do
             if docker exec smoke pill-link healthcheck; then healthy=1; break; fi

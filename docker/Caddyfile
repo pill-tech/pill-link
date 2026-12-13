@@ -1,22 +1,29 @@
 # Automatic HTTPS in front of the relay, for `docker compose --profile tls up -d`.
 #
-# The site address is PILL_LINK_PUBLIC_URL itself (https://relay.example.com):
-# Caddy gets and renews a Let's Encrypt certificate for its host as soon as
-# DNS points that name at this machine and ports 80 and 443 reach it.
-# WebSockets (hubs and screens) pass through as they are.
+# The site address is PILL_LINK_PUBLIC_URL itself (https://relay.example.com,
+# no path and no trailing slash: with one, Caddy would proxy only "/"). Caddy
+# gets and renews a Let's Encrypt certificate for its host as soon as DNS
+# points that name at this machine and ports 80 and 443 reach it. WebSockets
+# (hubs and screens) pass through as they are.
 #
-# Zero logs: no `log` directive, so Caddy keeps no access log (request URLs
-# carry hub ids). Its own process log has certificate events only.
+# Zero logs of requests: no `log` directive in the site, so no access log, and
+# the global `log` below drops the two loggers that would otherwise write a
+# failed request with its URL (which carries the hub id) while the relay is
+# down: http.log.error (every 5xx) and http.handlers.reverse_proxy (upstream
+# errors). What is left is Caddy's startup and certificate events.
 {
 	admin off
+	log default {
+		exclude http.log.error http.handlers.reverse_proxy
+	}
 }
 
 {$PILL_LINK_PUBLIC_URL} {
+	# Caddy sets X-Forwarded-For to the address it saw and drops any a client
+	# sent (it trusts no proxy in front of it), so the relay's per-address
+	# limits (PILL_LINK_CLIENT_IP_HEADER=x-forwarded-for, the compose default)
+	# count real clients and cannot be planted.
 	reverse_proxy pill-link:8080 {
-		# The relay counts per-address limits by this header
-		# (PILL_LINK_CLIENT_IP_HEADER=x-forwarded-for, the compose default).
-		# Set, never appended: a client cannot plant its own address in it.
-		header_up X-Forwarded-For {remote_host}
 		# Relayed frames go out as soon as they arrive.
 		flush_interval -1
 	}

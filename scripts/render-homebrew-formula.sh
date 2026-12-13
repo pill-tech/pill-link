@@ -160,8 +160,9 @@ class PillLink < Formula
       PILL_LINK_LISTEN (127.0.0.1:8080), then start it:
         brew services start pill-link
 
-      Or run it as your own launchd/systemd service instead:
-        pill-link service install --public-url https://relay.example.com
+      Or run it as your own launchd/systemd service instead (opt_bin keeps
+      the path stable across brew upgrades):
+        pill-link service install --binary #{opt_bin}/pill-link --public-url https://relay.example.com
     EOS
   end
 

@@ -28,10 +28,12 @@ services:
         value: https://app.pill.link
       # Behind Render's proxy every peer is the proxy: without a client
       # address header the per-address caps (8 hubs, 128 tunnels) would be
-      # shared by everyone. The relay reads the header's last entry, the one
-      # Render's proxy adds; check it on your service before relying on it.
+      # shared by everyone. Render's edge is Cloudflare, which sets
+      # CF-Connecting-IP to the one address it saw (a client cannot set it),
+      # while X-Forwarded-For keeps whatever chain the client sent.
       - key: PILL_LINK_CLIENT_IP_HEADER
-        value: x-forwarded-for
+        value: cf-connecting-ip
       - key: PILL_LINK_LOG_FORMAT
         value: json
-      # The relay listens on 0.0.0.0:$PORT; Render sets PORT.
+      # The image sets no PILL_LINK_LISTEN, so the relay listens on
+      # 0.0.0.0:$PORT, the port Render sets and checks.

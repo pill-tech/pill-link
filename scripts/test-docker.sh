@@ -3,13 +3,14 @@
 #
 #   scripts/test-docker.sh [IMAGE]    (default: pill-link:test, built from ./Dockerfile when missing)
 #
-# Checks the image (version, uid 10001, OCI labels, refusing to start without
-# PILL_LINK_PUBLIC_URL, a hardened run answering /healthz and `pill-link
-# healthcheck`, a clean SIGTERM stop), the release image built from a prebuilt
-# binary (docker/Dockerfile.release), and both compose modes: plain (relay on
-# loopback only) and `--profile tls` (Caddy in front: HTTP, WebSocket upgrades,
-# and an X-Forwarded-For a client cannot plant). Set SKIP_TLS=1 to skip the
-# Caddy part (it pulls caddy:2-alpine).
+# Checks the image (version, uid 10001, OCI labels, license notices, refusing
+# to start without PILL_LINK_PUBLIC_URL, a hardened run answering /healthz and
+# `pill-link healthcheck`, listening on $PORT, a clean SIGTERM stop), the
+# release image built from a prebuilt binary (docker/Dockerfile.release), and
+# both compose modes: plain (relay on loopback only) and `--profile tls` (Caddy
+# in front: HTTP, WebSocket upgrades, an X-Forwarded-For a client cannot plant,
+# and no request URL in Caddy's logs even while the relay is down). Set
+# SKIP_TLS=1 to skip the Caddy part (it pulls caddy:2-alpine).
 #
 # Needs docker with compose v2, and curl. Creates and removes its own
 # containers, images, volumes and compose projects.
@@ -26,7 +27,7 @@ CUR=""                                  # container whose logs a failure prints
 PROJECTS=()
 
 cleanup() {
-	docker rm -f "$ID" "$ID-ro" "$ID-nopub" "$ID-rel" >/dev/null 2>&1 || true
+	docker rm -f "$ID" "$ID-ro" "$ID-nopub" "$ID-rel" "$ID-port" >/dev/null 2>&1 || true
 	local p
 	for p in ${PROJECTS[@]+"${PROJECTS[@]}"}; do
 		docker compose -p "$p" -f "$ROOT/docker-compose.yml" --profile tls down -v --remove-orphans >/dev/null 2>&1 || true
@@ -113,7 +114,23 @@ done
 [[ "$(docker image inspect -f '{{ json .Config.Healthcheck.Test }}' "$IMAGE")" == '["CMD","pill-link","healthcheck"]' ]] ||
 	fail "HEALTHCHECK runs pill-link healthcheck"
 [[ "$(docker image inspect -f '{{ json .Config.Entrypoint }}' "$IMAGE")" == '["pill-link"]' ]] || fail "ENTRYPOINT pill-link"
-pass "image: $OUT, uid/gid 10001, OCI labels, SIGTERM, HEALTHCHECK, ENTRYPOINT"
+if docker image inspect -f '{{ json .Config.Env }}' "$IMAGE" | grep -q PILL_LINK_LISTEN; then
+	fail "the image sets no PILL_LINK_LISTEN (it would hide a platform's PORT)"
+fi
+# notices IMAGE: LICENSE and THIRD_PARTY_NOTICES.md ship in the image, 0644,
+# the same as in the repository.
+notices() {
+	local f
+	for f in LICENSE THIRD_PARTY_NOTICES.md; do
+		docker run --rm --entrypoint cat "$1" "/usr/share/doc/pill-link/$f" >"$WORK/$f" ||
+			fail "$1 has /usr/share/doc/pill-link/$f"
+		cmp -s "$WORK/$f" "$ROOT/$f" || fail "$1: /usr/share/doc/pill-link/$f matches the repository's"
+		[[ "$(docker run --rm --entrypoint stat "$1" -c '%a' "/usr/share/doc/pill-link/$f")" == 644 ]] ||
+			fail "$1: /usr/share/doc/pill-link/$f is 0644"
+	done
+}
+notices "$IMAGE"
+pass "image: $OUT, uid/gid 10001, OCI labels, SIGTERM, HEALTHCHECK, ENTRYPOINT, no PILL_LINK_LISTEN, license notices"
 
 # Beyond loopback the relay needs its public origin, which hubs sign.
 code=0
@@ -152,6 +169,21 @@ docker rm -f "$ID-ro" >/dev/null
 CUR=""
 pass "hardened run: /healthz, healthcheck, Docker health, WebSocket 101, /pair 303, clean SIGTERM exit"
 
+# Platforms that set PORT (Render, Railway, Cloud Run): the relay listens on
+# it, and the healthcheck finds it there.
+CUR="$ID-port"
+docker run -d --name "$ID-port" -p 127.0.0.1::18094 --read-only --cap-drop ALL \
+	-e PORT=18094 -e PILL_LINK_PUBLIC_URL=https://relay.example.com "$IMAGE" >/dev/null
+PORT="$(docker port "$ID-port" 18094/tcp | head -n 1 | sed 's/.*://')"
+wait_healthz "http://127.0.0.1:$PORT/healthz" || fail "listens on \$PORT (18094)"
+docker exec "$ID-port" pill-link healthcheck || fail "pill-link healthcheck finds the relay on \$PORT"
+if docker exec "$ID-port" bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080' 2>/dev/null; then
+	fail "with PORT set, nothing listens on 8080"
+fi
+docker rm -f "$ID-port" >/dev/null
+CUR=""
+pass "with PORT=18094 the relay listens there and pill-link healthcheck finds it"
+
 # --- release image: docker/Dockerfile.release around a prebuilt binary ------
 ARCH="$(docker version -f '{{ .Server.Arch }}')"
 mkdir -p "$WORK/ctx/linux/$ARCH" "$WORK/ctx/docker"
@@ -159,10 +191,12 @@ cid="$(docker create "$IMAGE")"
 docker cp "$cid:/usr/local/bin/pill-link" "$WORK/ctx/linux/$ARCH/pill-link" >/dev/null
 docker rm "$cid" >/dev/null
 cp "$ROOT/docker/Dockerfile.release" "$WORK/ctx/docker/"
+cp "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.md" "$WORK/ctx/"
 docker build -q --build-arg "TARGETARCH=$ARCH" -f "$WORK/ctx/docker/Dockerfile.release" \
 	-t "$RELEASE_IMAGE" "$WORK/ctx" >/dev/null || fail "build docker/Dockerfile.release"
 [[ "$(docker run --rm "$RELEASE_IMAGE" version)" == "$OUT" ]] || fail "release image version"
 [[ "$(docker run --rm --entrypoint id "$RELEASE_IMAGE" -u)" == 10001 ]] || fail "release image uid 10001"
+notices "$RELEASE_IMAGE"
 for f in Labels StopSignal Healthcheck Entrypoint Env ExposedPorts User; do
 	a="$(docker image inspect -f "{{ json .Config.$f }}" "$IMAGE")"
 	b="$(docker image inspect -f "{{ json .Config.$f }}" "$RELEASE_IMAGE")"
@@ -176,7 +210,7 @@ wait_healthz "http://127.0.0.1:$PORT/healthz" || fail "release image answers /he
 docker exec "$ID-rel" pill-link healthcheck || fail "release image healthcheck"
 docker rm -f "$ID-rel" >/dev/null
 CUR=""
-pass "release image (docker/Dockerfile.release, $ARCH): same config as the source image, healthy"
+pass "release image (docker/Dockerfile.release, $ARCH): same config and notices as the source image, healthy"
 
 # --- compose: plain mode ----------------------------------------------------
 export PILL_LINK_IMAGE="$IMAGE"
@@ -230,10 +264,22 @@ else
 	# runs out.
 	codes="$(status_codes "http://127.0.0.1:18092/v1/hub/$HUB_ID/status" 30 localhost)"
 	[[ "$codes" == "200 429 " ]] || fail "a client cannot plant X-Forwarded-For through Caddy (got $codes)"
-	if docker logs "$CUR" 2>&1 | grep -q "$HUB_ID"; then fail "Caddy logged a request URL (hub id)"; fi
+	# The relay down (a crash, or `compose up -d` recreating it) while Caddy
+	# stays up: requests fail with 502, and Caddy's error logs, which carry
+	# the request URL and so the hub id, stay off.
+	compose "$P" --profile tls stop pill-link >/dev/null 2>&1 || fail "stop pill-link behind Caddy"
+	for path in "/v1/hub/$HUB_ID/status" "/v1/hub/connect/$HUB_ID" "/v1/tunnel/$HUB_ID" "/pair/$HUB_ID"; do
+		code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -H 'Host: localhost' "http://127.0.0.1:18092$path")"
+		[[ "$code" == 502 ]] || fail "with the relay down, Caddy answers 502 for $path (got $code)"
+	done
+	[[ "$(ws_status "http://127.0.0.1:18092/v1/tunnel/$HUB_ID" localhost)" == 502 ]] ||
+		fail "with the relay down, a WebSocket upgrade through Caddy gets 502"
+	docker logs "$CUR" >"$WORK/caddy.log" 2>&1
+	if grep -q "$HUB_ID" "$WORK/caddy.log"; then fail "Caddy logged a request URL (hub id)" "$WORK/caddy.log"; fi
+	if grep -qi 'unnecessary header_up' "$WORK/caddy.log"; then fail "Caddy warns about the Caddyfile" "$WORK/caddy.log"; fi
 	compose "$P" --profile tls down -v >/dev/null 2>&1
 	CUR=""
-	pass "compose --profile tls: Caddy proxies HTTP and WebSockets, overwrites X-Forwarded-For, logs no URLs"
+	pass "compose --profile tls: Caddy proxies HTTP and WebSockets, overwrites X-Forwarded-For, logs no URLs (relay up or down)"
 fi
 
 printf '\n%d docker checks passed\n' "$PASS"

@@ -50,7 +50,7 @@ sha256() {
 
 TARGETS=(aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu)
 
-# make_release TAG [MODE]; MODE: good (default), badsum, nosum, badbin (binary fails to run)
+# make_release TAG [MODE]; MODE: good (default), badsum, nosum, dupsum, badbin (binary fails to run)
 make_release() {
 	local tag="$1" mode="${2:-good}" version="${1#v}"
 	local dir="$WORK/srv/releases/download/$tag"
@@ -91,6 +91,12 @@ EOF
 	nosum)
 		: >"$dir/SHA256SUMS.txt"
 		;;
+	dupsum)
+		# Every archive listed twice: the installer must refuse, not pick one.
+		cp "$dir/SHA256SUMS.txt" "$dir/SHA256SUMS.tmp"
+		cat "$dir/SHA256SUMS.tmp" >>"$dir/SHA256SUMS.txt"
+		rm -f "$dir/SHA256SUMS.tmp"
+		;;
 	esac
 }
 
@@ -99,6 +105,7 @@ make_release v9.8.8 badsum
 make_release v9.8.9 nosum
 make_release v10.0.0-rc.1
 make_release v9.9.0 badbin
+make_release v9.9.1 dupsum
 
 # --- fake GitHub release server ---------------------------------------------
 mkdir -p "$WORK/py"
@@ -252,6 +259,27 @@ fi
 grep -q "no entry for" "$LOG" || fail "missing entry reported" "$LOG"
 [[ ! -e "$WORK/bin-nosum/pill-link" ]] || fail "nothing installed without checksum" "$LOG"
 pass "missing checksum entry rejected"
+
+# 5b. Two entries for the archive: fails closed with its own message.
+LOG="$WORK/log5b"
+if run_install dupsum sh "$INSTALL_SH" --version v9.9.1 --dir "$WORK/bin-dupsum" >"$LOG" 2>&1; then
+	fail "duplicate checksum entries must fail" "$LOG"
+fi
+grep -q "has more than one entry for" "$LOG" || fail "duplicate entry reported as such" "$LOG"
+if grep -q "checksum mismatch" "$LOG"; then fail "duplicate entry is not reported as a mismatch" "$LOG"; fi
+[[ ! -e "$WORK/bin-dupsum/pill-link" ]] || fail "nothing installed with duplicate checksums" "$LOG"
+pass "duplicate checksum entries rejected"
+
+# 5c. A relative XDG_CONFIG_HOME is ignored (the XDG spec; pill-link service
+#     does the same): the example goes to ~/.config/pill-link.
+LOG="$WORK/log5c"
+if ! (cd "$WORK" && run_install relxdg env XDG_CONFIG_HOME=relative/xdg sh "$INSTALL_SH" --version v9.8.7 \
+	--dir "$WORK/bin-relxdg") >"$LOG" 2>&1; then
+	fail "install with a relative XDG_CONFIG_HOME" "$LOG"
+fi
+[[ -f "$WORK/home-relxdg/.config/pill-link/pill-link.env.example" ]] || fail "relative XDG_CONFIG_HOME ignored" "$LOG"
+if find "$WORK" -path '*relative/xdg*' | grep -q .; then fail "nothing written under the relative XDG_CONFIG_HOME" "$LOG"; fi
+pass "relative XDG_CONFIG_HOME ignored"
 
 # 6. Invalid version, unknown release, unknown option, --help.
 LOG="$WORK/log6"

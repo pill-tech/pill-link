@@ -152,7 +152,7 @@ setup_downloader() {
 
 download() {
 	if [ "$DOWNLOADER" = curl ]; then
-		curl --proto "$CURL_PROTO" --tlsv1.2 -fsSL --retry 3 -o "$2" "$1"
+		curl --proto "$CURL_PROTO" --proto-redir "$CURL_PROTO" --tlsv1.2 -fsSL --retry 3 -o "$2" "$1"
 	else
 		# shellcheck disable=SC2086 # WGET_FLAGS is a list of flags without spaces
 		wget -q $WGET_FLAGS -O "$2" "$1"
@@ -162,7 +162,7 @@ download() {
 # Print the final URL after redirects (no API call, so no rate limit).
 effective_url() {
 	if [ "$DOWNLOADER" = curl ]; then
-		curl --proto "$CURL_PROTO" --tlsv1.2 -fsSL --retry 3 -o /dev/null -w '%{url_effective}' "$1"
+		curl --proto "$CURL_PROTO" --proto-redir "$CURL_PROTO" --tlsv1.2 -fsSL --retry 3 -o /dev/null -w '%{url_effective}' "$1"
 	else
 		# GNU wget prints "Location: <url> [following]"; keep only the URL.
 		# shellcheck disable=SC2086 # WGET_FLAGS is a list of flags without spaces
@@ -333,7 +333,7 @@ main() {
 	case "$expected" in
 	"") die "SHA256SUMS.txt has no entry for $ASSET" ;;
 	*"
-	"*) die "SHA256SUMS.txt has more than one entry for $ASSET" ;;
+"*) die "SHA256SUMS.txt has more than one entry for $ASSET" ;;
 	esac
 	if ! printf '%s\n' "$expected" | grep -Eq '^[0-9a-f]{64}$'; then
 		die "SHA256SUMS.txt entry for $ASSET is not a SHA-256"
@@ -381,11 +381,16 @@ main() {
 
 	CONFIG_DIR=""
 	if [ -f "$SRC_DIR/pill-link.env.example" ]; then
-		if [ -n "${XDG_CONFIG_HOME:-}" ]; then
-			CONFIG_DIR="$XDG_CONFIG_HOME/pill-link"
-		elif [ -n "${HOME:-}" ]; then
-			CONFIG_DIR="$HOME/.config/pill-link"
-		fi
+		# XDG_CONFIG_HOME counts only when absolute (the XDG spec, and what
+		# `pill-link service` reads).
+		case "${XDG_CONFIG_HOME:-}" in
+		/*) CONFIG_DIR="$XDG_CONFIG_HOME/pill-link" ;;
+		*)
+			if [ -n "${HOME:-}" ]; then
+				CONFIG_DIR="$HOME/.config/pill-link"
+			fi
+			;;
+		esac
 		if [ -n "$CONFIG_DIR" ]; then
 			# The settings may hold a metrics token: owner only.
 			(umask 077 && mkdir -p "$CONFIG_DIR")

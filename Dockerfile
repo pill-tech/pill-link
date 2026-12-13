@@ -26,10 +26,14 @@ RUN apt-get update \
     && useradd --system --uid "${PILL_LINK_UID}" --gid "${PILL_LINK_UID}" \
         --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin pill-link
 COPY --from=build /pill-link /usr/local/bin/pill-link
+# License notices travel with the binary (BSD-3-Clause and Apache-2.0 ask for it).
+COPY LICENSE THIRD_PARTY_NOTICES.md /usr/share/doc/pill-link/
+RUN chmod 0644 /usr/share/doc/pill-link/LICENSE /usr/share/doc/pill-link/THIRD_PARTY_NOTICES.md
 RUN /usr/local/bin/pill-link version
 USER 10001:10001
-ENV PILL_LINK_LISTEN=0.0.0.0:8080 \
-    PILL_LINK_LOG_FORMAT=json \
+# No PILL_LINK_LISTEN: the relay listens on 0.0.0.0:$PORT when a platform
+# sets PORT (Render, Railway, Cloud Run), else on 0.0.0.0:8080.
+ENV PILL_LINK_LOG_FORMAT=json \
     RUST_LOG=info
 EXPOSE 8080
 STOPSIGNAL SIGTERM

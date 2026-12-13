@@ -26,13 +26,15 @@ services:
       - "${PILL_LINK_BIND:-127.0.0.1}:${PILL_LINK_PORT:-8080}:8080"
     environment:
       PILL_LINK_LISTEN: 0.0.0.0:8080
-      # The origin hubs dial; they sign it into their proof of key. Required.
+      # The origin hubs dial; they sign it into their proof of key. Required:
+      # scheme and host (and port), no path and no trailing slash.
       PILL_LINK_PUBLIC_URL: ${PILL_LINK_PUBLIC_URL:?set PILL_LINK_PUBLIC_URL to this relay origin, e.g. https://relay.example.com}
       # Where pairing links (/pair/{hub_id}) send browsers: the Pill web app.
       PILL_LINK_APP_URL: ${PILL_LINK_APP_URL:-https://app.pill.link}
       # The proxy in front sets X-Forwarded-For; the relay counts per-address
-      # limits by its last entry. Only trust it while the port above is
-      # reachable through that proxy alone. Set it empty to use peer addresses.
+      # limits by the last entry of its last line. Only trust it while the
+      # port above is reachable through that proxy alone. Set it empty for a
+      # TCP (layer 4) proxy, which sets no header, to use peer addresses.
       PILL_LINK_CLIENT_IP_HEADER: ${PILL_LINK_CLIENT_IP_HEADER-x-forwarded-for}
       # Optional: enables /metrics for `Authorization: Bearer <token>` (16+ chars).
       PILL_LINK_METRICS_TOKEN: ${PILL_LINK_METRICS_TOKEN:-}
@@ -44,7 +46,7 @@ services:
 
   # Automatic HTTPS: docker compose --profile tls up -d
   caddy:
-    image: caddy:2-alpine
+    image: ${CADDY_IMAGE:-caddy:2-alpine}
     profiles: ["tls"]
     restart: unless-stopped
     depends_on:
