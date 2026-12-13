@@ -1,18 +1,36 @@
-# pill.link relay on Cloudflare Workers + Durable Objects (WebSocket Hibernation).
-# Production deployment configuration for https://pill.link.
-name = "pill-link"
+# pill-link relay on Cloudflare Workers + Durable Objects (WebSocket Hibernation).
+#
+# Two deployments, one file:
+#
+#   Your own relay (the top level below; what the "Deploy to Cloudflare"
+#   button and a bare `npx wrangler deploy` deploy): a Worker named
+#   pill-link-relay on your account's workers.dev subdomain, no custom domain.
+#
+#   pill.link itself ([env.production] at the bottom):
+#     npx wrangler deploy --env production      (npm run deploy:production)
+#
+# Wrangler does not carry vars, Durable Object bindings, rate limits or
+# Analytics Engine datasets into an environment, so [env.production] repeats
+# them. test/deploy.test.ts checks the two stay in step.
+name = "pill-link-relay"
 main = "src/index.ts"
 compatibility_date = "2026-11-20"
-workers_dev = false
-
-# Production custom domain:
-routes = [{ pattern = "pill.link", custom_domain = true }]
+# Served at https://pill-link-relay.<your subdomain>.workers.dev. To use your
+# own domain instead, add
+#   routes = [{ pattern = "relay.example.com", custom_domain = true }]
+# set PILL_LINK_PUBLIC_URL below to https://relay.example.com, and set
+# workers_dev = false so the relay has one origin.
+workers_dev = true
+preview_urls = false
 
 [vars]
-# The origin hubs sign into their proof. Each relay needs an origin of its
-# own (docs/protocol.md): never serve two relays under one.
-PILL_LINK_PUBLIC_URL = "https://pill.link"
-# Where /pair/{hub_id} sends browsers.
+# The origin hubs sign into their proof. Left unset, the relay uses the
+# origin it is reached at (its workers.dev address). Set it once the relay
+# has a custom domain. Each relay needs an origin of its own
+# (docs/protocol.md): never serve two relays under one.
+#   PILL_LINK_PUBLIC_URL = "https://relay.example.com"
+# Where /pair/{hub_id} sends browsers: the Pill web app, which shows the
+# relay's origin before it pairs.
 PILL_LINK_APP_URL = "https://app.pill.link"
 
 [[durable_objects.bindings]]
@@ -48,20 +66,68 @@ name = "PAIR_LIMITER"
 namespace_id = "7104"
 simple = { limit = 60, period = 60 }
 
-# Optional zero-knowledge metrics (src/metrics.ts, cf/README.md "Metrics"):
-# lifecycle points to Workers Analytics Engine, keyed by a peppered cohort
-# hash, never a hub id or an address. Off until both the dataset below is
-# uncommented and the secret is set (`npx wrangler secret put
-# RELAY_METRICS_PEPPER`); with either missing nothing is written.
-[[analytics_engine_datasets]]
-binding = "RELAY_ANALYTICS"
-dataset = "pill_relay_analytics"
-
 # Zero telemetry: no Workers Logs. Invocation logs would keep every request's
 # URL (full hub ids included) at Cloudflare for days.
 [observability]
 enabled = false
 
 [observability.logs]
+enabled = false
+invocation_logs = false
+
+# ---------------------------------------------------------------------------
+# pill.link: npx wrangler deploy --env production
+# ---------------------------------------------------------------------------
+[env.production]
+# The Worker that serves pill.link keeps its name (and so its Durable Objects).
+name = "pill-link"
+workers_dev = false
+preview_urls = false
+routes = [{ pattern = "pill.link", custom_domain = true }]
+
+[env.production.vars]
+# The origin hubs sign into their proof. Each relay needs an origin of its
+# own (docs/protocol.md): never serve two relays under one.
+PILL_LINK_PUBLIC_URL = "https://pill.link"
+# Where /pair/{hub_id} sends browsers.
+PILL_LINK_APP_URL = "https://app.pill.link"
+
+[[env.production.durable_objects.bindings]]
+name = "HUB_RELAY"
+class_name = "HubRelay"
+
+[[env.production.ratelimits]]
+name = "HUB_CONNECT_LIMITER"
+namespace_id = "7101"
+simple = { limit = 30, period = 60 }
+
+[[env.production.ratelimits]]
+name = "TUNNEL_LIMITER"
+namespace_id = "7102"
+simple = { limit = 120, period = 60 }
+
+[[env.production.ratelimits]]
+name = "STATUS_LIMITER"
+namespace_id = "7103"
+simple = { limit = 60, period = 60 }
+
+[[env.production.ratelimits]]
+name = "PAIR_LIMITER"
+namespace_id = "7104"
+simple = { limit = 60, period = 60 }
+
+# Optional zero-knowledge metrics (src/metrics.ts, cf/README.md "Metrics"):
+# lifecycle points to Workers Analytics Engine, keyed by a peppered cohort
+# hash, never a hub id or an address. Nothing is written until the secret is
+# set too (`npx wrangler secret put RELAY_METRICS_PEPPER --env production`).
+# Self-hosted relays leave it out: add the same block at the top level to use it.
+[[env.production.analytics_engine_datasets]]
+binding = "RELAY_ANALYTICS"
+dataset = "pill_relay_analytics"
+
+[env.production.observability]
+enabled = false
+
+[env.production.observability.logs]
 enabled = false
 invocation_logs = false

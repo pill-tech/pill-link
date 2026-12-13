@@ -1,9 +1,12 @@
 # pill.link on Cloudflare Workers + Durable Objects
 
 The pill.link relay (protocol v1, [`docs/protocol.md`](../docs/protocol.md)) as a Cloudflare
-Worker and one Durable Object per hub, on the WebSocket Hibernation API. It hosts `pill.link`.
-The Rust relay in [`crates/server`](../crates/server) stays the self-hosted one, and the way out
-of Cloudflare: both speak the same protocol to the same clients.
+Worker and one Durable Object per hub, on the WebSocket Hibernation API. It hosts `pill.link`, and
+deploys to your own Cloudflare account in one click (see [Deploying](#deploying)). The Rust relay
+in [`crates/server`](../crates/server) runs anywhere else, and is the way out of Cloudflare: both
+speak the same protocol to the same clients.
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/pill-tech/pill-link/tree/main/cf)
 
 ```text
              ┌─────────────── Worker (stateless, every edge) ───────────────┐
@@ -104,10 +107,12 @@ Optional, off by default, and zero-knowledge. `src/metrics.ts` writes a few life
 hub to the Workers Analytics Engine dataset `pill_relay_analytics`, for weekly active hubs, cohort
 retention (D1/D7/D30/D90) and the pairing funnel. It runs only when **both** are set:
 
-- the `RELAY_ANALYTICS` binding (the commented `[[analytics_engine_datasets]]` stanza in
-  `wrangler.toml`), and
-- the `RELAY_METRICS_PEPPER` secret (`npx wrangler secret put RELAY_METRICS_PEPPER`): random, at
-  least 32 characters once surrounding whitespace is trimmed (for example `openssl rand -hex 32`).
+- the `RELAY_ANALYTICS` binding (`[[env.production.analytics_engine_datasets]]` in
+  `wrangler.toml`; a self-hosted relay has none unless you add the same block at the top level),
+  and
+- the `RELAY_METRICS_PEPPER` secret (`npx wrangler secret put RELAY_METRICS_PEPPER --env
+  production`): random, at least 32 characters once surrounding whitespace is trimmed (for example
+  `openssl rand -hex 32`).
 
 With either missing, or a pepper shorter than 32 characters or only whitespace (self-hosted,
 `wrangler dev`, the unit tests), nothing is written and nothing changes. There is no fallback to a raw
@@ -170,7 +175,8 @@ Everything heavy runs on a Boat box, never on a laptop:
                                                      # buffer budgets, the /pair limiter (fail-open),
                                                      # metrics: no-op without binding or pepper, cohort hash,
                                                      # buckets, every lifecycle point, a spoofed country
-(cd cf && npx wrangler deploy --dry-run --outdir dist)  # bundles without deploying
+(cd cf && npx wrangler deploy --dry-run --outdir dist)  # bundles the self-hosted relay without deploying
+(cd cf && npm run build:production)                     # the same for pill.link (--env production)
 PILL_LINK_LIVE_SLOW=1 ./scripts/interop-cf.sh          # wrangler dev + a Rust echo hub + live tests
 ```
 
@@ -188,13 +194,44 @@ both ways after 15 s of quiet.
 
 ## Deploying
 
+`wrangler.toml` holds two deployments. `test/deploy.test.ts` keeps them apart and in step.
+
+### Your own relay
+
+The top level of `wrangler.toml` is a self-hosted relay: the Worker `pill-link-relay` with its
+`HubRelay` Durable Object and the edge rate limits, on your account's `workers.dev` subdomain, with
+no custom domain and no metrics. It is what the Deploy to Cloudflare button above and a bare
+`npx wrangler deploy` deploy:
+
+```sh
+npm ci && npx wrangler login
+npx wrangler deploy        # https://pill-link-relay.<your subdomain>.workers.dev
+```
+
+`PILL_LINK_PUBLIC_URL` is left unset, so the relay's origin is the address it is reached at, its
+`workers.dev` one. To serve it on a domain of yours instead, add
+`routes = [{ pattern = "relay.example.com", custom_domain = true }]` at the top level, set
+`PILL_LINK_PUBLIC_URL = "https://relay.example.com"` under `[vars]` and `workers_dev = false` (one
+origin per relay), and deploy again. Check the zone has Network Error Logging off (below). Then
+point your hub at the relay and pair through it: [docs/self-hosting.md](../docs/self-hosting.md#connect-pill-to-your-relay).
+
+### pill.link
+
 Not from Step 1 of a change: a deploy waits for its review gate and the owner's go-ahead.
-`wrangler.toml` keeps the `pill.link` custom domain commented out. When approved: uncomment the
-route, check `PILL_LINK_PUBLIC_URL` is exactly the origin hubs dial (it is what they sign, and two
-relays must never share an origin), then `npx wrangler deploy`. Hubs on the old self-hosted
-relay keep working there; hubs need a `pill-link-client` built from `81f7b3e` on (it dials
-`/v1/hub/connect/{hub_id}`) before they move to this one: re-vendor pill-link in Pill and roll the
-hub out first.
+`[env.production]` is `pill.link`: the Worker keeps its name `pill-link` (and so its Durable
+Objects), the `pill.link` custom domain, `PILL_LINK_PUBLIC_URL = "https://pill.link"` (exactly the
+origin hubs dial: it is what they sign, and two relays must never share an origin) and the metrics
+dataset. When approved:
+
+```sh
+npm run build:production   # npx wrangler deploy --dry-run --env production --outdir dist-production
+npm run deploy:production  # npx wrangler deploy --env production
+```
+
+Never deploy production without `--env production`: a bare deploy is the self-hosted relay, a
+separate Worker named `pill-link-relay`. Hubs on the old self-hosted relay keep working there; hubs
+need a `pill-link-client` built from `81f7b3e` on (it dials `/v1/hub/connect/{hub_id}`) before they
+move to this one: re-vendor pill-link in Pill and roll the hub out first.
 
 Before cutover, also check the `pill.link` zone has Network Error Logging off (zero telemetry: with
 it on, browsers report failed URLs, hub ids included, to Cloudflare, and keep the policy for up to

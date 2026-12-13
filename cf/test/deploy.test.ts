@@ -1,0 +1,114 @@
+// The two deployments wrangler.toml holds: a self-hosted relay at the top
+// level (what the "Deploy to Cloudflare" button and a bare `wrangler deploy`
+// deploy, on the deployer's own workers.dev subdomain) and pill.link in
+// [env.production]. A self-hoster must never get the pill.link route, and
+// production must keep every binding the top level has, since Wrangler does
+// not carry vars, Durable Objects, rate limits or datasets into an
+// environment.
+
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+
+type Table = Map<string, string>;
+type Toml = { tables: Map<string, Table>; arrays: Map<string, Table[]> };
+
+/** Enough TOML for wrangler.toml: tables, arrays of tables, one-line values; comments left out. */
+function parse(file: string): Toml {
+  const tables = new Map<string, Table>([["", new Map()]]);
+  const arrays = new Map<string, Table[]>();
+  let current = tables.get("")!;
+  for (const raw of readFileSync(new URL(`../${file}`, import.meta.url), "utf8").split("\n")) {
+    const line = raw.replace(/\s+#.*$/, "").trim();
+    if (line === "" || line.startsWith("#")) continue;
+    const array = /^\[\[([^\]]+)\]\]$/.exec(line);
+    if (array) {
+      const name = array[1]!.trim();
+      current = new Map();
+      arrays.set(name, [...(arrays.get(name) ?? []), current]);
+      continue;
+    }
+    const table = /^\[([^\]]+)\]$/.exec(line);
+    if (table) {
+      const name = table[1]!.trim();
+      current = tables.get(name) ?? new Map();
+      tables.set(name, current);
+      continue;
+    }
+    const pair = /^([A-Za-z0-9_."-]+)\s*=\s*(.*)$/.exec(line);
+    assert.ok(pair, `${file}: unreadable line ${JSON.stringify(raw)}`);
+    current.set(pair[1]!.replace(/"/g, ""), pair[2]!.trim());
+  }
+  return { tables, arrays };
+}
+
+const toml = parse("wrangler.toml");
+const top = toml.tables.get("")!;
+const prod = toml.tables.get("env.production");
+const unquote = (v: string | undefined) => v?.replace(/^"(.*)"$/, "$1");
+const normal = (blocks: Table[] | undefined) =>
+  (blocks ?? []).map((b) => Object.fromEntries([...b].map(([k, v]) => [k, v.replace(/\s+/g, "")])));
+
+test("the top level is a self-hosted relay: workers.dev, no route, no pill.link origin", () => {
+  assert.equal(unquote(top.get("name")), "pill-link-relay");
+  assert.notEqual(unquote(top.get("name")), "pill-link", "a bare deploy must never replace the pill.link Worker");
+  assert.equal(top.get("workers_dev"), "true");
+  assert.ok(!top.has("routes") && !top.has("route"), "no route at the top level: it would be every self-hoster's");
+  const vars = toml.tables.get("vars")!;
+  assert.equal(vars.has("PILL_LINK_PUBLIC_URL"), false, "unset: the relay uses its own workers.dev origin");
+  assert.equal(unquote(vars.get("PILL_LINK_APP_URL")), "https://app.pill.link");
+  assert.equal(toml.arrays.has("analytics_engine_datasets"), false, "self-hosted relays write no metrics by default");
+  const source = readFileSync(new URL("../wrangler.toml", import.meta.url), "utf8");
+  const uncommented = source.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+  const prodStart = uncommented.indexOf("[env.production]");
+  assert.ok(prodStart > 0);
+  assert.doesNotMatch(uncommented.slice(0, prodStart), /"pill\.link"|\/\/pill\.link"/, "pill.link appears only under [env.production]");
+});
+
+test("[env.production] is pill.link: its custom domain, its origin, its Worker name", () => {
+  assert.ok(prod, "[env.production] exists");
+  assert.equal(unquote(prod.get("name")), "pill-link");
+  assert.equal(prod.get("workers_dev"), "false");
+  assert.equal(prod.get("routes")?.replace(/\s+/g, ""), '[{pattern="pill.link",custom_domain=true}]');
+  const vars = toml.tables.get("env.production.vars")!;
+  assert.equal(unquote(vars.get("PILL_LINK_PUBLIC_URL")), "https://pill.link");
+  assert.equal(unquote(vars.get("PILL_LINK_APP_URL")), "https://app.pill.link");
+  const envs = [...toml.tables.keys(), ...toml.arrays.keys()]
+    .filter((k) => k.startsWith("env."))
+    .map((k) => k.split(".")[1]);
+  assert.deepEqual([...new Set(envs)], ["production"], "one environment only");
+});
+
+test("[env.production] repeats every binding the top level has", () => {
+  assert.deepEqual(
+    normal(toml.arrays.get("env.production.durable_objects.bindings")),
+    normal(toml.arrays.get("durable_objects.bindings")),
+  );
+  assert.deepEqual(normal(toml.arrays.get("durable_objects.bindings")), [{ name: '"HUB_RELAY"', class_name: '"HubRelay"' }]);
+  assert.deepEqual(normal(toml.arrays.get("env.production.ratelimits")), normal(toml.arrays.get("ratelimits")));
+  assert.equal(toml.arrays.get("ratelimits")?.length, 4);
+  assert.deepEqual(normal(toml.arrays.get("env.production.analytics_engine_datasets")), [
+    { binding: '"RELAY_ANALYTICS"', dataset: '"pill_relay_analytics"' },
+  ]);
+  // Migrations are inherited: one list, at the top level, for both.
+  assert.equal(toml.arrays.has("env.production.migrations"), false);
+  assert.deepEqual(normal(toml.arrays.get("migrations")), [{ tag: '"v1"', new_sqlite_classes: '["HubRelay"]' }]);
+});
+
+test("both deployments keep Workers Logs and invocation logs off", () => {
+  for (const prefix of ["", "env.production."]) {
+    assert.equal(toml.tables.get(`${prefix}observability`)?.get("enabled"), "false", prefix);
+    assert.equal(toml.tables.get(`${prefix}observability.logs`)?.get("enabled"), "false", prefix);
+    assert.equal(toml.tables.get(`${prefix}observability.logs`)?.get("invocation_logs"), "false", prefix);
+  }
+});
+
+test("package.json: the button's default deploy is the self-hosted one; production is named", () => {
+  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
+    scripts: Record<string, string>;
+  };
+  // The Deploy to Cloudflare button runs `deploy` when there is one, else
+  // `npx wrangler deploy`: either way the top level, never production.
+  assert.ok(!(pkg.scripts.deploy ?? "").includes("production"));
+  assert.equal(pkg.scripts["deploy:production"], "wrangler deploy --env production");
+});
