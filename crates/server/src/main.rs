@@ -1,7 +1,7 @@
 //! `pill-link`: the relay server.
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -141,19 +141,33 @@ async fn shutdown_signal() {
     }
 }
 
-/// A container health check with no curl: GET /healthz on the local port.
+/// A container health check with no curl: GET /healthz where the relay
+/// listens (PILL_LINK_LISTEN, or 0.0.0.0:$PORT).
 fn healthcheck() -> ExitCode {
-    let port = Config::from_env().map(|c| c.listen.port()).unwrap_or(8080);
-    if probe_healthz(port) {
+    let listen = Config::from_env()
+        .map(|c| c.listen)
+        .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 8080)));
+    if probe_healthz(probe_addr(listen)) {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     }
 }
 
-/// Whether a relay on 127.0.0.1:`port` answers `/healthz` with `"ok":true`.
-fn probe_healthz(port: u16) -> bool {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+/// The address to reach a relay listening on `listen` from this machine: a
+/// wildcard bind (`0.0.0.0`, `[::]`) is reached on loopback of the same
+/// family; a specific address (`[::1]`, one interface) as it is.
+fn probe_addr(listen: SocketAddr) -> SocketAddr {
+    let ip = match listen.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    SocketAddr::new(ip, listen.port())
+}
+
+/// Whether a relay at `addr` answers `/healthz` with `"ok":true`.
+fn probe_healthz(addr: SocketAddr) -> bool {
     let answer = (|| -> std::io::Result<String> {
         let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
         stream.set_read_timeout(Some(Duration::from_secs(3)))?;
@@ -163,4 +177,24 @@ fn probe_healthz(port: u16) -> bool {
         Ok(answer)
     })();
     matches!(answer, Ok(answer) if answer.starts_with("HTTP/1.1 200") && answer.contains("\"ok\":true"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_addr_reaches_wildcard_binds_on_loopback_and_keeps_specific_ones() {
+        let addr = |s: &str| s.parse::<SocketAddr>().unwrap();
+        assert_eq!(probe_addr(addr("0.0.0.0:8080")), addr("127.0.0.1:8080"));
+        assert_eq!(probe_addr(addr("[::]:18094")), addr("[::1]:18094"));
+        assert_eq!(probe_addr(addr("[::1]:8080")), addr("[::1]:8080"));
+        assert_eq!(probe_addr(addr("127.0.0.1:9090")), addr("127.0.0.1:9090"));
+        assert_eq!(probe_addr(addr("192.0.2.7:8080")), addr("192.0.2.7:8080"));
+        // SocketAddr's Display brackets IPv6, so `http://{addr}/healthz` is a URL.
+        assert_eq!(
+            format!("http://{}/healthz", probe_addr(addr("[::]:1"))),
+            "http://[::1]:1/healthz"
+        );
+    }
 }

@@ -32,6 +32,9 @@ pub const DEFAULT_APP_URL: &str = "https://app.pill.link";
 /// What a new env file listens on: loopback, so the relay is only reached
 /// through the TLS proxy in front of it, and needs no public URL to start.
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:8080";
+/// Where `status` looks for a relay whose settings it cannot read.
+const DEFAULT_PROBE: std::net::SocketAddr =
+    std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 8080);
 
 /// The settings `service install` writes into the env file, in this order.
 const MANAGED_KEYS: [&str; 3] = ["PILL_LINK_LISTEN", "PILL_LINK_PUBLIC_URL", "PILL_LINK_APP_URL"];
@@ -273,9 +276,7 @@ fn env_bare(value: &str) -> bool {
 /// treat specially there). Refuses line breaks and NULs, and keys that are
 /// not shell variable names.
 pub fn env_line(key: &str, value: &str) -> Result<String, String> {
-    let valid_key = key.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    if !valid_key {
+    if !is_var_name(key) {
         return Err(format!("not a variable name: {key:?}"));
     }
     if value.contains(['\n', '\r', '\0']) {
@@ -294,56 +295,90 @@ pub fn env_line(key: &str, value: &str) -> Result<String, String> {
     Ok(format!("{key}=\"{quoted}\""))
 }
 
-/// The key a line assigns, if it is an assignment (`KEY=…` or
-/// `export KEY=…`).
-fn assigned_key(line: &str) -> Option<&str> {
-    let line = line.trim_start();
-    let line = line.strip_prefix("export ").map(str::trim_start).unwrap_or(line);
-    let (key, _) = line.split_once('=')?;
-    let valid = !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    valid.then_some(key)
+/// Whether `key` is a shell variable name (`[A-Za-z_][A-Za-z0-9_]*`).
+fn is_var_name(key: &str) -> bool {
+    key.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// Reads an env file's assignments as the service manager would, for the
-/// subset this module writes and people usually type: comments, blank lines,
-/// `export`, bare values, and single- or double-quoted ones. A later
-/// assignment wins. An inline ` #` comment ends a bare value, as in a shell
-/// (systemd would keep it as part of the value, so the files never use one).
-pub fn parse_env(text: &str) -> BTreeMap<String, String> {
+/// The key a line assigns, if it is a plain `KEY=…` assignment.
+fn assigned_key(line: &str) -> Option<&str> {
+    let (key, _) = line.trim().split_once('=')?;
+    is_var_name(key).then_some(key)
+}
+
+/// One line's value, read the way both systemd's `EnvironmentFile=` and a
+/// POSIX shell (`set -a; . file`) read it, or why the two would disagree.
+fn env_value(raw: &str) -> Result<String, &'static str> {
+    if let Some(inner) = raw.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = inner.chars();
+        loop {
+            match chars.next() {
+                None => return Err("a double quote is never closed"),
+                Some('"') => break,
+                Some('\\') => match chars.next() {
+                    Some(n @ ('\\' | '"' | '$' | '`')) => out.push(n),
+                    _ => return Err("a backslash in double quotes escapes only \\, \", $ or `"),
+                },
+                Some('$' | '`') => return Err("a shell would expand an unescaped $ or ` in double quotes"),
+                Some(c) => out.push(c),
+            }
+        }
+        if !chars.as_str().is_empty() {
+            return Err("something follows the closing quote");
+        }
+        return Ok(out);
+    }
+    if let Some(inner) = raw.strip_prefix('\'') {
+        let (value, rest) = inner.split_once('\'').ok_or("a single quote is never closed")?;
+        if !rest.is_empty() {
+            return Err("something follows the closing quote");
+        }
+        return Ok(value.to_owned());
+    }
+    if raw.contains(char::is_whitespace) {
+        return Err("an unquoted value holds a space (a shell ends the value there, and reads ` #` as a comment)");
+    }
+    if raw.is_empty() || env_bare(raw) {
+        return Ok(raw.to_owned());
+    }
+    Err("an unquoted value holds a character a shell treats specially; put the value in double quotes")
+}
+
+/// Reads an env file's assignments, refusing (with the line number) any
+/// line systemd's `EnvironmentFile=` and a POSIX shell would read
+/// differently: `export`, `;` comments, inline comments, unquoted spaces or
+/// special characters, unclosed quotes, and lines that are not `KEY=value`.
+/// Blank lines and `#` comment lines are skipped; a later assignment wins.
+/// Errors never quote the value (it may be a token).
+pub fn parse_env(text: &str) -> Result<BTreeMap<String, String>, String> {
     let mut vars = BTreeMap::new();
-    for line in text.lines() {
+    for (n, line) in text.lines().enumerate() {
+        let n = n + 1;
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let Some(key) = assigned_key(trimmed) else { continue };
-        let raw = trimmed.split_once('=').map(|(_, v)| v).unwrap_or("").trim();
-        let value = if let Some(inner) = raw.strip_prefix('"') {
-            let mut out = String::new();
-            let mut chars = inner.chars();
-            while let Some(c) = chars.next() {
-                match c {
-                    '"' => break,
-                    '\\' => match chars.next() {
-                        Some(n @ ('\\' | '"' | '$' | '`')) => out.push(n),
-                        Some(n) => {
-                            out.push('\\');
-                            out.push(n);
-                        }
-                        None => out.push('\\'),
-                    },
-                    c => out.push(c),
-                }
-            }
-            out
-        } else if let Some(inner) = raw.strip_prefix('\'') {
-            inner.split_once('\'').map(|(v, _)| v).unwrap_or(inner).to_owned()
-        } else {
-            raw.split(" #").next().unwrap_or("").trim_end().to_owned()
+        let refuse = |why: &str| format!("line {n}: {why}");
+        if trimmed.starts_with(';') {
+            return Err(refuse("`;` starts a comment for systemd but not for a shell; use `#`"));
+        }
+        if trimmed.starts_with("export ") || trimmed.starts_with("export\t") {
+            return Err(refuse("systemd does not read `export KEY=value`; remove `export`"));
+        }
+        let Some((key, raw)) = trimmed.split_once('=') else {
+            return Err(refuse("not a KEY=value line"));
         };
+        if !is_var_name(key) {
+            return Err(refuse(
+                "not a KEY=value line (KEY is letters, digits and _, with no space before =)",
+            ));
+        }
+        let value = env_value(raw).map_err(|why| refuse(&format!("{key}: {why}")))?;
         vars.insert(key.to_owned(), value);
     }
-    vars
+    Ok(vars)
 }
 
 /// `text` with each of `updates` set: an existing assignment of the key is
@@ -351,6 +386,8 @@ pub fn parse_env(text: &str) -> BTreeMap<String, String> {
 /// for both readers), and a missing one is appended. Every other line,
 /// comments included, is kept as it was.
 pub fn update_env(text: &str, updates: &[(&str, &str)]) -> Result<String, String> {
+    // A line the two readers disagree on is never rewritten or kept quietly.
+    parse_env(text)?;
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     for (key, value) in updates {
         let new = env_line(key, value)?;
@@ -719,7 +756,7 @@ pub fn prepare_env_file(path: &Path, opts: &Options) -> Result<Config, String> {
         Err(e) => return Err(format!("reading {}: {e}", path.display())),
     };
     let text = match &existing {
-        Some(text) => update_env(text, &updates)?,
+        Some(text) => update_env(text, &updates).map_err(|e| format!("{}: {e}", path.display()))?,
         None => {
             // A new file always names where to listen and where pairing
             // links go, so they are there to edit.
@@ -733,7 +770,9 @@ pub fn prepare_env_file(path: &Path, opts: &Options) -> Result<Config, String> {
             new_env_file(&all)?
         }
     };
-    let config = check_env(&parse_env(&text)).map_err(|e| format!("{}: {e}", path.display()))?;
+    let config = parse_env(&text)
+        .and_then(|vars| check_env(&vars))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     if existing.as_deref() != Some(text.as_str()) {
         if let Some(dir) = path.parent() {
             private_dir(dir)?;
@@ -874,19 +913,26 @@ fn status(opts: &Options) -> Result<bool, String> {
         None => default_env_file(&home),
     };
     let vars = match std::fs::read_to_string(&env_file) {
-        Ok(text) => {
-            println!("env file: {}", env_file.display());
-            parse_env(&text)
-        }
+        Ok(text) => match parse_env(&text) {
+            Ok(vars) => {
+                println!("env file: {}", env_file.display());
+                vars
+            }
+            Err(e) => {
+                println!("env file: {} (invalid, {e})", env_file.display());
+                BTreeMap::new()
+            }
+        },
         Err(_) => {
             println!("env file: {} (missing)", env_file.display());
             BTreeMap::new()
         }
     };
-    let port = check_env(&vars).map(|c| c.listen.port()).unwrap_or(8080);
-    let healthy = crate::probe_healthz(port);
+    let listen = check_env(&vars).map(|c| c.listen).unwrap_or(DEFAULT_PROBE);
+    let addr = crate::probe_addr(listen);
+    let healthy = crate::probe_healthz(addr);
     println!(
-        "health: {} (http://127.0.0.1:{port}/healthz)",
+        "health: {} (http://{addr}/healthz)",
         if healthy { "ok" } else { "not answering" }
     );
     Ok(healthy)
@@ -1164,7 +1210,11 @@ mod tests {
             "ünïcödé",
         ] {
             let line = env_line("K", value).unwrap();
-            assert_eq!(parse_env(&line).get("K").map(String::as_str), Some(value), "{line}");
+            assert_eq!(
+                parse_env(&line).unwrap().get("K").map(String::as_str),
+                Some(value),
+                "{line}"
+            );
         }
     }
 
@@ -1214,27 +1264,109 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Hand-written lines in the subset both readers agree on.
+    const SHARED: &str = "\
+# a comment
+   # an indented comment
+
+PILL_LINK_LISTEN=0.0.0.0:8080
+  PILL_LINK_PUBLIC_URL=https://relay.example.com
+PILL_LINK_APP_URL='https://app.pill.link/x?a=1&b=2'
+PILL_LINK_METRICS_TOKEN=\"tok \\$en\\\\with \\\"quotes\\\" and 'apostrophes'\"
+PILL_LINK_RATE_TUNNEL=120/60
+PILL_LINK_CLIENT_IP_HEADER=
+PILL_LINK_LOG_FORMAT=\"\"
+PILL_LINK_LISTEN=127.0.0.1:9090
+";
+
     #[test]
-    fn parse_env_reads_comments_export_quotes_and_inline_comments() {
-        let vars = parse_env(
-            "# a comment\n\
-             \n\
-             PILL_LINK_LISTEN=0.0.0.0:8080 # inline comment\n\
-             export PILL_LINK_PUBLIC_URL=\"https://relay.example.com\"\n\
-             PILL_LINK_APP_URL='https://app.pill.link'\n\
-             not an assignment\n\
-             PILL_LINK_LISTEN=127.0.0.1:9090\n\
-             #PILL_LINK_METRICS_TOKEN=commented-out\n",
-        );
+    fn parse_env_reads_the_subset_systemd_and_a_shell_share() {
+        let vars = parse_env(SHARED).unwrap();
         assert_eq!(
             vars.get("PILL_LINK_LISTEN").unwrap(),
             "127.0.0.1:9090",
             "a later line wins"
         );
         assert_eq!(vars.get("PILL_LINK_PUBLIC_URL").unwrap(), "https://relay.example.com");
-        assert_eq!(vars.get("PILL_LINK_APP_URL").unwrap(), "https://app.pill.link");
-        assert!(!vars.contains_key("PILL_LINK_METRICS_TOKEN"));
-        assert_eq!(vars.len(), 3);
+        assert_eq!(
+            vars.get("PILL_LINK_APP_URL").unwrap(),
+            "https://app.pill.link/x?a=1&b=2"
+        );
+        assert_eq!(
+            vars.get("PILL_LINK_METRICS_TOKEN").unwrap(),
+            r#"tok $en\with "quotes" and 'apostrophes'"#
+        );
+        assert_eq!(vars.get("PILL_LINK_RATE_TUNNEL").unwrap(), "120/60");
+        assert_eq!(vars.get("PILL_LINK_CLIENT_IP_HEADER").unwrap(), "");
+        assert_eq!(vars.get("PILL_LINK_LOG_FORMAT").unwrap(), "");
+        assert_eq!(vars.len(), 7);
+    }
+
+    /// A real POSIX shell reads the shared subset exactly as `parse_env` does.
+    #[cfg(unix)]
+    #[test]
+    fn parse_env_agrees_with_a_real_shell() {
+        let dir = temp_dir("shared");
+        let file = dir.join("shared.env");
+        std::fs::write(&file, SHARED).unwrap();
+        let vars = parse_env(SHARED).unwrap();
+        let keys: Vec<&String> = vars.keys().collect();
+        let script = format!(
+            "set -a; . {}; set +a; printf '%s\\0' {}",
+            sh_quote(&display(&file)),
+            keys.iter().map(|k| format!("\"${k}\"")).collect::<Vec<_>>().join(" ")
+        );
+        let out = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&script)
+            .env_clear()
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let got: Vec<String> = String::from_utf8(out.stdout)
+            .unwrap()
+            .split('\0')
+            .map(str::to_owned)
+            .collect();
+        let want: Vec<String> = vars.values().cloned().collect();
+        assert_eq!(&got[..want.len()], &want[..]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn parse_env_refuses_what_systemd_and_a_shell_read_differently() {
+        for (text, line, why) in [
+            (
+                "A=1\nexport PILL_LINK_PUBLIC_URL=https://relay.example.com\n",
+                2,
+                "export",
+            ),
+            ("PILL_LINK_LISTEN=127.0.0.1:8080 # behind nginx\n", 1, "space"),
+            ("A=1\n\n; a comment\n", 3, "`;`"),
+            ("not an assignment\n", 1, "not a KEY=value"),
+            ("PILL LINK=1\n", 1, "not a KEY=value"),
+            ("K =1\n", 1, "not a KEY=value"),
+            ("K=a b\n", 1, "space"),
+            ("K=a;b\n", 1, "double quotes"),
+            ("K=$HOME\n", 1, "double quotes"),
+            ("K=~/x\n", 1, "double quotes"),
+            ("K=a\\\n", 1, "double quotes"),
+            ("K=it's\n", 1, "double quotes"),
+            ("K=\"open\n", 1, "never closed"),
+            ("K='open\n", 1, "never closed"),
+            ("K=\"a\"b\n", 1, "follows the closing quote"),
+            ("K='a' # c\n", 1, "follows the closing quote"),
+            ("K=\"$HOME\"\n", 1, "expand"),
+            ("K=\"`id`\"\n", 1, "expand"),
+            ("K=\"a\\nb\"\n", 1, "backslash"),
+        ] {
+            let err = parse_env(text).unwrap_err();
+            assert!(err.starts_with(&format!("line {line}: ")), "{text:?}: {err}");
+            assert!(err.contains(why), "{text:?}: {err}");
+        }
+        // The value is never quoted back (it may be a token).
+        let err = parse_env("PILL_LINK_METRICS_TOKEN=secret value-123\n").unwrap_err();
+        assert!(!err.contains("secret") && !err.contains("value-123"), "{err}");
     }
 
     #[test]
@@ -1244,7 +1376,7 @@ mod tests {
 PILL_LINK_LISTEN=0.0.0.0:8080
 # PILL_LINK_PUBLIC_URL=https://commented.example
 PILL_LINK_METRICS_TOKEN=keep-me-0123456789
-export PILL_LINK_LISTEN=0.0.0.0:9999
+PILL_LINK_LISTEN=0.0.0.0:9999
 ";
         let after = update_env(
             before,
@@ -1267,6 +1399,13 @@ PILL_LINK_PUBLIC_URL=https://relay.example.com
         // Nothing to change: the same text.
         assert_eq!(update_env(&after, &[]).unwrap(), after);
         assert!(update_env("", &[("K", "a\nb")]).is_err());
+        // A line the readers disagree on is refused, not rewritten or kept.
+        let err = update_env(
+            "PILL_LINK_LISTEN=0.0.0.0:8080\nexport PILL_LINK_LISTEN=0.0.0.0:9999\n",
+            &[("PILL_LINK_LISTEN", "127.0.0.1:8080")],
+        )
+        .unwrap_err();
+        assert!(err.starts_with("line 2: ") && err.contains("export"), "{err}");
     }
 
     #[test]
@@ -1277,7 +1416,7 @@ PILL_LINK_PUBLIC_URL=https://relay.example.com
         ])
         .unwrap();
         assert!(text.starts_with("# pill-link settings"));
-        let config = check_env(&parse_env(&text)).unwrap();
+        let config = check_env(&parse_env(&text).unwrap()).unwrap();
         assert_eq!(config.listen.to_string(), "127.0.0.1:8080");
         assert_eq!(config.app_url.as_deref(), Some("https://app.pill.link"));
     }
@@ -1362,6 +1501,19 @@ PILL_LINK_PUBLIC_URL=https://relay.example.com
         let err = prepare_env_file(&fresh, &opts).unwrap_err();
         assert!(err.contains("PILL_LINK_PUBLIC_URL"), "{err}");
         assert!(!fresh.exists());
+        // A hand edit systemd would read differently is refused, naming the
+        // file and the line, and the file is left as it was.
+        let edited = format!("{text}export PILL_LINK_METRICS_TOKEN=a-long-enough-token-123\n");
+        std::fs::write(&env, &edited).unwrap();
+        let opts = Options {
+            app_url: Some("https://app.pill.link".into()),
+            ..Options::default()
+        };
+        let err = prepare_env_file(&env, &opts).unwrap_err();
+        let line = edited.lines().count();
+        assert!(err.contains(&format!("{}: line {line}: ", env.display())), "{err}");
+        assert!(err.contains("export"), "{err}");
+        assert_eq!(std::fs::read_to_string(&env).unwrap(), edited);
         // No temp files left behind.
         let leftovers: Vec<_> = std::fs::read_dir(env.parent().unwrap())
             .unwrap()

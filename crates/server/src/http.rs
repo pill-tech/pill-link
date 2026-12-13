@@ -28,7 +28,11 @@ fn raw_client_ip(config: &Config, headers: &HeaderMap, peer: SocketAddr) -> IpAd
     config
         .client_ip_header
         .as_ref()
-        .and_then(|name| headers.get(name))
+        // The last line of the header, never an earlier one: a proxy that
+        // adds its own line (HAProxy's `option forwardfor`) puts it after
+        // any line the client sent. An unreadable last line means the peer,
+        // not a fallback to a line the client may have written.
+        .and_then(|name| headers.get_all(name).iter().next_back())
         .and_then(|value| value.to_str().ok())
         // X-Forwarded-For style lists: the last hop is the one the trusted
         // proxy added.
@@ -226,6 +230,37 @@ mod tests {
         );
 
         headers.insert("x-forwarded-for", HeaderValue::from_static("garbage"));
+        assert_eq!(client_ip(&config, &headers, peer), peer.ip());
+    }
+
+    #[test]
+    fn client_ip_reads_the_last_header_line_never_an_earlier_one() {
+        let peer: SocketAddr = "10.1.1.1:5000".parse().unwrap();
+        let config = Config {
+            client_ip_header: Some("x-forwarded-for".parse().unwrap()),
+            ..Config::default()
+        };
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+
+        // The client's own line first, the proxy's line after it.
+        let mut headers = HeaderMap::new();
+        headers.append("x-forwarded-for", HeaderValue::from_static("198.51.100.66"));
+        headers.append("x-forwarded-for", HeaderValue::from_static("203.0.113.7"));
+        assert_eq!(client_ip(&config, &headers, peer), ip("203.0.113.7"));
+
+        // A multi-hop last line: its last entry.
+        let mut headers = HeaderMap::new();
+        headers.append(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.66, 198.51.100.67"),
+        );
+        headers.append("x-forwarded-for", HeaderValue::from_static("192.0.2.1, 203.0.113.8"));
+        assert_eq!(client_ip(&config, &headers, peer), ip("203.0.113.8"));
+
+        // An unreadable last line means the peer, not the earlier line.
+        let mut headers = HeaderMap::new();
+        headers.append("x-forwarded-for", HeaderValue::from_static("198.51.100.66"));
+        headers.append("x-forwarded-for", HeaderValue::from_static("not-an-address"));
         assert_eq!(client_ip(&config, &headers, peer), peer.ip());
     }
 
