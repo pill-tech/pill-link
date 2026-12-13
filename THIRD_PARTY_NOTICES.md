@@ -129,8 +129,8 @@ Resolved by `Cargo.lock` but not compiled into the macOS and Linux releases.
 | Crate | Version | License |
 | --- | --- | --- |
 | [`r-efi`](https://github.com/r-efi/r-efi) | 5.3.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later |
-| [`wasi`](https://github.com/bytecodealliance/wasi) | 0.11.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
-| [`wasip2`](https://github.com/bytecodealliance/wasi-rs) | 1.0.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
+| [`wasi`](https://github.com/bytecodealliance/wasi) | 0.11.1+wasi-snapshot-preview1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
+| [`wasip2`](https://github.com/bytecodealliance/wasi-rs) | 1.0.1+wasi-0.2.4 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | [`windows-link`](https://github.com/microsoft/windows-rs) | 0.2.1 | MIT OR Apache-2.0 |
 | [`windows-sys`](https://github.com/microsoft/windows-rs) | 0.61.2 | MIT OR Apache-2.0 |
 | [`wit-bindgen`](https://github.com/bytecodealliance/wit-bindgen) | 0.46.0 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
