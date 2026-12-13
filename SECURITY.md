@@ -1,0 +1,64 @@
+# Security Policy
+
+## Reporting a vulnerability
+
+Email **security@pill.dev**. Please do not open a public GitHub issue or pull request for a
+security vulnerability.
+
+Include the version or commit, the component (the Rust relay `crates/server`, the Cloudflare relay
+`cf/`, the Rust client `crates/client`, the browser client `web/`, the protocol in
+`docs/protocol.md`, or the packaging: images, `install.sh`, the Homebrew formula), steps to
+reproduce, and the impact. We acknowledge reports within three business days and coordinate
+disclosure once a fix is ready.
+
+## Supported versions
+
+`pill-link` is pre-1.0. Security fixes ship on `main`, in the latest release, and in the
+`ghcr.io/pill-tech/pill-link:latest` image.
+
+## Threat model in brief
+
+The relay is treated as **hostile**. A compromised relay, or whoever runs one, cannot:
+
+- read anything a hub and a screen say to each other (X25519 handshake signed by the hub's Ed25519
+  key, then ChaCha20-Poly1305 with keys the relay never sees);
+- change, drop, replay or reorder a message without detection;
+- pose as a hub, register as its `hub_id`, or route a screen to another hub unnoticed (screens
+  check the hub's key from their pairing link);
+- open recorded traffic later (every stream has its own ephemeral keys).
+
+It can refuse or delay service, and it sees metadata: which hub ids are online, when screens
+connect and from which addresses, and how much data moves. The full analysis is in
+[`docs/protocol.md`](docs/protocol.md#threat-model).
+
+A report that the relay can do any of the first list is a vulnerability in scope. So is anything
+that lets one hub or client starve or take over another's connections, a crash or unbounded memory
+growth from a remote peer, a way around an origin binding below, or packaging that installs or runs
+something other than what was released (checksums, signatures, image contents).
+
+## Invariants the code keeps
+
+- **Zero telemetry.** The relay and the clients send nothing anywhere on their own: no analytics,
+  crash reports or update checks. The Cloudflare relay runs with Workers Logs and invocation logs
+  off (`cf/wrangler.toml`, checked by `cf/test/metrics.test.ts` and `cf/test/deploy.test.ts`), and
+  its optional metrics (`cf/README.md`, "Metrics") are off unless both a binding and a pepper are
+  set, and key points by a peppered cohort hash, never a hub id or an address.
+- **Zero logs of content.** The relay stores nothing on disk. It logs short hub id prefixes and
+  counts, never payloads, keys, tokens, full hub ids or pairing fragments (`#k=…&t=…` never leaves
+  the browser). `/healthz` carries counts only; `/metrics` is off unless a bearer token is set. The
+  compose file's Caddy keeps no access log (request URLs carry hub ids).
+- **Origin binding.** Hubs sign the relay's origin (scheme, host and port, never a path) into their
+  proof of key, and the relay refuses a proof signed for any other origin, so a proof captured at
+  one relay is useless at another. `PILL_LINK_PUBLIC_URL` must be exactly the origin hubs dial; it
+  refuses a path. Give every relay an origin of its own, and never serve two relays under one origin
+  at different paths: each would accept the other's proofs.
+- **One machine per relay.** Routing lives in memory. Two instances behind one name are
+  split-brain (devices told the hub is offline), not a security hole, but every deploy template
+  here pins one instance.
+- **Least privilege when packaged.** The images run as uid 10001 with no login shell, and the compose
+  file adds a read-only root, no capabilities and `no-new-privileges`. `install.sh` verifies every
+  archive against the release's `SHA256SUMS.txt` before running it, and releases carry GitHub
+  build provenance (`gh attestation verify <archive or oci://image> --repo pill-tech/pill-link`).
+- **Client addresses from proxies only when told.** The relay reads a client address header only
+  when `PILL_LINK_CLIENT_IP_HEADER` names one, and then takes its last entry, the one the trusted
+  proxy added. Only set it while the relay is reachable through that proxy alone.

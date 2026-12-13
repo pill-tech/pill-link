@@ -5,7 +5,11 @@ anywhere, with no open ports and no VPN, while the relay itself can never read a
 
 `https://pill.link` is the hosted relay. This repository is that relay, the Rust client library
 hubs and devices use, and a small TypeScript client for browsers. Run your own instance in one
-command (see [Self-hosting](#self-hosting)).
+command (see [Self-hosting](#self-hosting)):
+
+```sh
+PILL_LINK_PUBLIC_URL=https://relay.example.com docker compose --profile tls up -d
+```
 
 ```
   screen / node ──wss──►┐                       ┌◄──wss── pill-hub (your machine)
@@ -62,9 +66,12 @@ for the full analysis.
 | `crates/protocol` (`pill-link-protocol`) | Hub identity (`HubKey`, `HubId`), the hub challenge-response, control messages and multiplexed frames |
 | `crates/crypto` (`pill-link-crypto`) | The end-to-end handshake and framing: X25519, HKDF-SHA256, ChaCha20-Poly1305, Ed25519 hub authentication |
 | `crates/client` (`pill-link-client`) | Both tunnel ends for Rust: `HubConnection` / `serve()` for hubs, `connect_device()` for screens and nodes, `PairingLink` |
-| `crates/server` (`pill-link-server`) | The relay: the `pill-link` binary, built on axum and tokio, with no database |
+| `crates/server` (`pill-link-server`) | The relay: the `pill-link` binary, built on axum and tokio, with no database, and `pill-link service` (launchd / systemd) |
 | `web/src/tunnel.ts` | Browser client (WebCrypto with a bundled ChaCha20-Poly1305), with no dependencies |
 | `web/test/vectors.json` | Test vectors the Rust and TypeScript sides both check against |
+| `cf/` | The same relay on Cloudflare Workers + Durable Objects: it serves `pill.link`, and deploys to your account in one click |
+| `docker-compose.yml`, `docker/`, `Dockerfile` | The container image and the compose setup, with optional Caddy auto-TLS ([docs/containers.md](docs/containers.md)) |
+| `install.sh`, `fly.toml`, `render.yaml`, `railway.toml` | Native installs and one-click deploy templates ([docs/self-hosting.md](docs/self-hosting.md)) |
 
 ### Using the Rust client
 
@@ -105,19 +112,37 @@ It needs WebCrypto X25519 and Ed25519 (current Chrome, Edge, Firefox and Safari;
 
 ## Self-hosting
 
-```sh
-PILL_LINK_PUBLIC_URL=https://relay.example.com docker compose up -d   # builds and runs the relay on :8080
-curl localhost:8080/healthz # {"hubs":0,"ok":true,"protocol":1,"tunnels":0,"version":"0.1.0"}
-```
+Pick whichever fits; [docs/self-hosting.md](docs/self-hosting.md) walks through each one.
 
-Put TLS in front of it (Caddy, nginx, a cloud load balancer, or Fly.io with the included
-`fly.toml`) and point hubs and screens at `https://<your host>`. WebSockets must pass through,
-with idle timeouts above the relay's 20 s ping.
+| Way | One command |
+| --- | --- |
+| Docker Compose with automatic HTTPS (Caddy + Let's Encrypt) | `PILL_LINK_PUBLIC_URL=https://relay.example.com docker compose --profile tls up -d` |
+| Docker Compose behind your own proxy (relay on `127.0.0.1:8080`) | `PILL_LINK_PUBLIC_URL=https://relay.example.com docker compose up -d` |
+| [Apple Containers](docs/containers.md#apple-containers-macos-26) (macOS 26) | `container run -d --name pill-link -p 8080:8080 -e PILL_LINK_PUBLIC_URL=https://relay.example.com ghcr.io/pill-tech/pill-link:latest` |
+| Cloudflare Workers + Durable Objects, no server | [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/pill-tech/pill-link/tree/main/cf) |
+| Fly.io | `fly launch --copy-config --no-deploy`, then [three more lines](docs/self-hosting.md#flyio) |
+| Render / Railway | [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/pill-tech/pill-link) / [`railway.toml`](railway.toml) |
+| Homebrew (macOS, Linux) | `brew install pill-tech/tap/pill-link && brew services start pill-link` |
+| `install.sh`, then a launchd / systemd service | `curl -fsSL https://raw.githubusercontent.com/pill-tech/pill-link/main/install.sh \| sh` then `pill-link service install --public-url https://relay.example.com` |
+
+Every way runs **one instance** with **its own origin** (see below), behind TLS that passes
+WebSockets with idle timeouts above the relay's 20 s ping. Release archives and images carry
+SHA-256 sums and GitHub build provenance.
+
+### Connect Pill to it
+
+1. **Point `pill-hub` at your relay.** In the hub's connection settings, turn the relay on and set
+   its address to `https://relay.example.com` (the hub's `relay_url`). The hub dials out to it and
+   proves its key for exactly that origin.
+2. **Pair through it.** Open a pairing link made through the relay on the new screen:
+   `https://relay.example.com/pair/<hub_id>#k=…&t=…` sends the browser to `app.pill.link`, which
+   shows your relay's origin and asks you to confirm it before pairing. The `#k=…&t=…` fragment
+   never reaches the relay.
 
 `PILL_LINK_PUBLIC_URL` must be the origin hubs dial (`https://<your host>`, no path): hubs sign it
 into their proof of key, and the relay refuses proofs signed for any other origin. It is required
 whenever the relay listens beyond loopback. On loopback it defaults to `http://<listen address>`,
-which is enough to try the relay locally without Docker:
+which is enough to try the relay locally without containers:
 
 ```sh
 cargo build --release -p pill-link-server
@@ -138,7 +163,9 @@ The relay keeps its routing table in memory: a hub is reachable only through the
 connected to. Run **exactly one** instance behind a hostname. Two instances behind one name are
 split-brain: a device that lands on the wrong one is told 4004 (hub offline) while the hub is
 online on the other. On Fly.io the included `fly.toml` disables auto-start; deploy with
-`fly deploy --ha=false` and keep `fly scale count 1`.
+`fly deploy --ha=false` and keep `fly scale count 1`. `render.yaml` and `railway.toml` pin one
+instance too. (The Cloudflare relay in `cf/` has no such limit: each hub lives in one Durable
+Object.)
 
 Scaling past one machine needs routing by hub id first, for example a `fly-replay` answer that
 sends `/v1/tunnel/{hub_id}` to the machine holding that hub's connection. Until then, scale up
@@ -188,7 +215,9 @@ with the machine's memory: each tunnel or hub costs about 80 KiB plus what it qu
 
 ### Settings
 
-All settings come from environment variables; `pill-link --help` lists them.
+All settings come from environment variables; `pill-link --help` lists them, and
+[`pill-link.env.example`](pill-link.env.example) is a starting file for `pill-link service` and
+`docker run --env-file`.
 
 | Variable | Default | |
 | --- | --- | --- |
@@ -239,10 +268,16 @@ cargo clippy --workspace --all-targets -- -D warnings
 (cd web && npm ci && npm run typecheck && npm test)
 ./scripts/interop.sh                     # the TypeScript client through a real relay to a Rust hub
 ./scripts/interop-cf.sh                  # the same, and more, through the Cloudflare relay in workerd
+./scripts/test-packaging.sh              # install.sh, the Homebrew formula, the service CLI
+./scripts/test-docker.sh                 # the image and both compose modes
 ```
 
+[CONTRIBUTING.md](CONTRIBUTING.md) has the full list and the commit rules;
+[SECURITY.md](SECURITY.md) how to report a vulnerability.
+
 `cf/` is the same relay on Cloudflare Workers + Durable Objects (WebSocket Hibernation), which
-hosts `pill.link`; this Rust relay stays the self-hosted one. See [`cf/README.md`](cf/README.md).
+hosts `pill.link` and deploys to your own Cloudflare account in one click; this Rust relay is the
+one to run anywhere else. See [`cf/README.md`](cf/README.md).
 
 The end-to-end tests run the real relay with real hubs and devices. They include one that records
 every byte on the wire through a TCP proxy, unmasks each WebSocket frame, and checks that no
@@ -253,4 +288,5 @@ To change the wire format, update `docs/protocol.md`, regenerate the vectors wit
 
 ## License
 
-MIT, the same as Pill. See [LICENSE](LICENSE).
+MIT, the same as Pill. See [LICENSE](LICENSE); the release binaries' dependencies are listed in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
