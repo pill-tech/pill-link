@@ -20,7 +20,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid "${PILL_LINK_UID}" pill-link \
     && useradd --system --uid "${PILL_LINK_UID}" --gid "${PILL_LINK_UID}" \
-        --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin pill-link
+        --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin pill-link \
+    && install -d -m 0755 /usr/share/doc/pill-link
 COPY --chmod=0755 linux/${TARGETARCH}/pill-link /usr/local/bin/pill-link
 # License notices travel with the binary (BSD-3-Clause and Apache-2.0 ask for it).
 COPY --chmod=0644 LICENSE THIRD_PARTY_NOTICES.md /usr/share/doc/pill-link/
