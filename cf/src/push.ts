@@ -363,27 +363,45 @@ export async function fcmAssertion(clientEmail: string, privateKey: string, nowM
 }
 
 // In-isolate caches: one entry each, keyed by the credentials they were made
-// from, the pending promise shared so concurrent pushes make one token.
-let apnsCache: { fingerprint: string; madeAt: number; token: Promise<string> } | null = null;
-let fcmCache: { fingerprint: string; expiresAt: number; token: Promise<{ token: string; expiresAt: number }> } | null = null;
+// from. Only settled tokens are kept, never a pending promise: a Worker
+// request's fetch is cancelled when its client goes away, and a promise
+// shared across requests would then never settle (or settle in a context
+// that is gone), wedging every later push in the isolate. Two cold pushes
+// at once may each make a token; the first one kept wins.
+let apnsCache: { fingerprint: string; madeAt: number; token: string } | null = null;
+let fcmCache: { fingerprint: string; expiresAt: number; token: string } | null = null;
 
-/** Forgets cached provider tokens (tests; and after a provider says one is bad). */
+/** Forgets cached provider tokens (tests). */
 export function resetPushCaches(): void {
   apnsCache = null;
   fcmCache = null;
 }
 
-function cachedApnsJwt(env: PushEnv, nowMs: number): Promise<string> {
-  const fingerprint = `${env.APNS_KEY_ID}\0${env.APNS_TEAM_ID}\0${env.APNS_KEY_P8}`;
-  if (apnsCache && apnsCache.fingerprint === fingerprint && nowMs - apnsCache.madeAt < APNS_JWT_TTL_MS && nowMs >= apnsCache.madeAt) {
-    return apnsCache.token;
-  }
-  const entry = { fingerprint, madeAt: nowMs, token: apnsJwt(env.APNS_KEY_P8!, env.APNS_KEY_ID!, env.APNS_TEAM_ID!, nowMs) };
-  apnsCache = entry;
-  entry.token.catch(() => {
-    if (apnsCache === entry) apnsCache = null;
-  });
-  return entry.token;
+function apnsFingerprint(env: PushEnv): string {
+  return `${env.APNS_KEY_ID}\0${env.APNS_TEAM_ID}\0${env.APNS_KEY_P8}`;
+}
+
+function freshApns(fingerprint: string, nowMs: number): string | null {
+  const c = apnsCache;
+  return c && c.fingerprint === fingerprint && nowMs >= c.madeAt && nowMs - c.madeAt < APNS_JWT_TTL_MS ? c.token : null;
+}
+
+async function cachedApnsJwt(env: PushEnv, nowMs: number): Promise<string> {
+  const fingerprint = apnsFingerprint(env);
+  const cached = freshApns(fingerprint, nowMs);
+  if (cached) return cached;
+  const token = await apnsJwt(env.APNS_KEY_P8!, env.APNS_KEY_ID!, env.APNS_TEAM_ID!, nowMs);
+  // Another push may have kept one meanwhile: use it, so the isolate keeps
+  // presenting one provider token (Apple refuses frequent token changes).
+  const kept = freshApns(fingerprint, nowMs);
+  if (kept) return kept;
+  apnsCache = { fingerprint, madeAt: nowMs, token };
+  return token;
+}
+
+/** Forgets the APNs token Apple refused, unless another push has already replaced it. */
+function dropApnsToken(token: string): void {
+  if (apnsCache?.token === token) apnsCache = null;
 }
 
 async function fetchFcmToken(env: PushEnv, deps: PushDeps, nowMs: number): Promise<{ token: string; expiresAt: number }> {
@@ -395,7 +413,10 @@ async function fetchFcmToken(env: PushEnv, deps: PushDeps, nowMs: number): Promi
     redirect: "manual",
     signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
   });
-  if (!answer.ok) throw new Error(`token endpoint ${answer.status}`);
+  if (!answer.ok) {
+    await answer.body?.cancel().catch(() => {});
+    throw new Error(`token endpoint ${answer.status}`);
+  }
   const body = (await answer.json()) as { access_token?: unknown; expires_in?: unknown };
   if (typeof body.access_token !== "string" || body.access_token === "" || /[\r\n]/.test(body.access_token)) {
     throw new Error("no access token");
@@ -406,21 +427,19 @@ async function fetchFcmToken(env: PushEnv, deps: PushDeps, nowMs: number): Promi
 
 async function cachedFcmToken(env: PushEnv, deps: PushDeps, nowMs: number): Promise<string> {
   const fingerprint = `${env.FCM_CLIENT_EMAIL}\0${env.FCM_PRIVATE_KEY}`;
-  if (fcmCache && fcmCache.fingerprint === fingerprint && (fcmCache.expiresAt === 0 || nowMs < fcmCache.expiresAt)) {
-    return (await fcmCache.token).token;
-  }
-  const entry = { fingerprint, expiresAt: 0, token: fetchFcmToken(env, deps, nowMs) };
-  fcmCache = entry;
-  try {
-    const made = await entry.token;
-    entry.expiresAt = made.expiresAt;
-    // A token that is already inside its margin is used once, never kept.
-    if (made.expiresAt <= nowMs && fcmCache === entry) fcmCache = null;
-    return made.token;
-  } catch (err) {
-    if (fcmCache === entry) fcmCache = null;
-    throw err;
-  }
+  const c = fcmCache;
+  if (c && c.fingerprint === fingerprint && nowMs < c.expiresAt) return c.token;
+  // This request's own grant: a failure or cancellation here touches no
+  // other request, and nothing is cached until it has settled.
+  const made = await fetchFcmToken(env, deps, nowMs);
+  // A token already inside its margin is used once, never kept.
+  if (made.expiresAt > nowMs) fcmCache = { fingerprint, expiresAt: made.expiresAt, token: made.token };
+  return made.token;
+}
+
+/** Forgets the FCM access token Google refused, unless another push has already replaced it. */
+function dropFcmToken(token: string): void {
+  if (fcmCache?.token === token) fcmCache = null;
 }
 
 // ---------------------------------------------------------------- providers
@@ -489,6 +508,8 @@ export interface Delivery {
   request: PushSendRequest;
   collapseId: string | null;
   topic: string;
+  /** Whether the hub named the topic (false: the relay's default). */
+  topicChosen: boolean;
 }
 
 export async function sendApns(env: PushEnv, deps: PushDeps, d: Delivery): Promise<PushResult> {
@@ -535,11 +556,17 @@ export async function sendApns(env: PushEnv, deps: PushDeps, d: Delivery): Promi
   }
   const reason = reasonWord(((await readJson(answer)) as { reason?: unknown } | null)?.reason);
   if (answer.status === 410 || (answer.status === 400 && reason !== undefined && APNS_BAD_TOKEN.has(reason))) {
+    // A topic the relay chose itself (its default) says nothing about the
+    // token: a misordered APNS_ALLOWED_TOPICS must not make hubs forget
+    // every iOS token.
+    if (reason === "DeviceTokenNotForTopic" && !d.topicChosen) {
+      return { ok: false, status: 502, error: "provider_rejected", reason };
+    }
     return INVALID_TOKEN;
   }
   if (answer.status === 429) return { ok: false, status: 429, error: "provider_throttled", reason, retryAfter: retryAfter(answer) };
   if (answer.status === 403 && (reason === "ExpiredProviderToken" || reason === "InvalidProviderToken")) {
-    apnsCache = null;
+    dropApnsToken(jwt);
     return { ok: false, status: 502, error: "provider_auth", reason };
   }
   if (answer.status >= 500) return { ok: false, status: 502, error: "provider_unavailable", reason, retryAfter: retryAfter(answer) };
@@ -588,17 +615,20 @@ export async function sendFcm(env: PushEnv, deps: PushDeps, d: Delivery): Promis
   const status = reasonWord(error?.status);
   const reason = codes[0] ?? status;
   const message = typeof error?.message === "string" ? error.message : "";
+  // Only what Firebase says to delete a token for: UNREGISTERED, or an
+  // INVALID_ARGUMENT about the registration token. A bare 404 is
+  // project-level and SENDER_ID_MISMATCH is a credentials mix-up: dropping
+  // on those would make hubs forget every Android token after one bad
+  // secret rotation.
   if (
-    answer.status === 404 ||
     codes.includes("UNREGISTERED") ||
-    codes.includes("SENDER_ID_MISMATCH") ||
     (answer.status === 400 && (codes.includes("INVALID_ARGUMENT") || status === "INVALID_ARGUMENT") && /registration token/i.test(message))
   ) {
     return INVALID_TOKEN;
   }
   if (answer.status === 429) return { ok: false, status: 429, error: "provider_throttled", reason, retryAfter: retryAfter(answer) };
   if (answer.status === 401) {
-    fcmCache = null;
+    dropFcmToken(token);
     return { ok: false, status: 502, error: "provider_auth", reason };
   }
   if (answer.status >= 500) return { ok: false, status: 502, error: "provider_unavailable", reason, retryAfter: retryAfter(answer) };
@@ -678,7 +708,13 @@ export async function handlePush(request: Request, env: PushEnv, ctx: PushContex
   if (check.topic !== null && !topics.includes(check.topic)) return refuse(403, "topic_not_allowed");
   // Keyed by hub as well as by address: one hub cannot spray from many addresses.
   if (!(await allowed(env.PUSH_LIMITER, `hub:${check.hubId}`))) return refuse(429, "rate_limited");
-  const delivery: Delivery = { hubId: check.hubId, request: parsed, collapseId: check.collapseId, topic: check.topic ?? topics[0]! };
+  const delivery: Delivery = {
+    hubId: check.hubId,
+    request: parsed,
+    collapseId: check.collapseId,
+    topic: check.topic ?? topics[0]!,
+    topicChosen: check.topic !== null,
+  };
   const result = parsed.provider === "apns" ? await sendApns(env, deps, delivery) : await sendFcm(env, deps, delivery);
   if (result.ok) ctx.waitUntil(emitHubMetric(env, check.hubId, { event: "push_wake", country: edgeCountry(request) }));
   return respond(result);

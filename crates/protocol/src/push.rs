@@ -129,8 +129,10 @@ impl PushPriority {
     }
 }
 
-/// The body of `POST /v1/push/send`. Unknown fields are refused.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The body of `POST /v1/push/send`. Unknown fields are refused. Its
+/// `Debug` shows `<redacted>` for the device token and the envelope, so a
+/// stray `{:?}` in a hub or a dispatcher cannot leak them.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PushSendRequest {
     /// [`PUSH_VERSION`].
@@ -201,7 +203,8 @@ impl PushSendResponse {
 }
 
 /// What a hub pushes: everything but the origin, the clock and the nonce.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Its `Debug` redacts the device token and the envelope.
+#[derive(Clone, PartialEq, Eq)]
 pub struct PushParams {
     /// APNs or FCM.
     pub provider: PushProvider,
@@ -219,6 +222,42 @@ pub struct PushParams {
     pub collapse_id: Option<String>,
     /// Optional APNs topic.
     pub topic: Option<String>,
+}
+
+const REDACTED: &str = "<redacted>";
+
+impl std::fmt::Debug for PushSendRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PushSendRequest")
+            .field("v", &self.v)
+            .field("origin", &self.origin)
+            .field("hub_key", &self.hub_key)
+            .field("ts", &self.ts)
+            .field("provider", &self.provider)
+            .field("environment", &self.environment)
+            .field("device_token", &REDACTED)
+            .field("ciphertext", &REDACTED)
+            .field("collapse_id", &self.collapse_id)
+            .field("priority", &self.priority)
+            .field("ttl_secs", &self.ttl_secs)
+            .field("topic", &self.topic)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for PushParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PushParams")
+            .field("provider", &self.provider)
+            .field("environment", &self.environment)
+            .field("priority", &self.priority)
+            .field("ttl_secs", &self.ttl_secs)
+            .field("device_token", &REDACTED)
+            .field("ciphertext", &REDACTED)
+            .field("collapse_id", &self.collapse_id)
+            .field("topic", &self.topic)
+            .finish()
+    }
 }
 
 /// Everything the push signature covers.
@@ -427,8 +466,8 @@ fn decode_fixed<const N: usize>(text: &str) -> Result<[u8; N], PushError> {
     bytes.try_into().map_err(|_| PushError::Malformed)
 }
 
-/// A push whose signature checked out.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A push whose signature checked out. Its `Debug` redacts the envelope.
+#[derive(Clone, PartialEq, Eq)]
 pub struct VerifiedPush {
     /// The hub's key.
     pub hub_key: HubKey,
@@ -436,6 +475,16 @@ pub struct VerifiedPush {
     pub hub_id: HubId,
     /// The envelope's raw bytes.
     pub ciphertext: Vec<u8>,
+}
+
+impl std::fmt::Debug for VerifiedPush {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedPush")
+            .field("hub_key", &self.hub_key)
+            .field("hub_id", &self.hub_id)
+            .field("ciphertext", &REDACTED)
+            .finish()
+    }
 }
 
 impl PushSendRequest {
@@ -860,6 +909,22 @@ mod tests {
         assert_eq!(PushError::BadKey.status(), 401);
         assert_eq!(PushError::BadToken.status(), 400);
         assert_eq!(PushError::Malformed.to_string(), "malformed");
+    }
+
+    #[test]
+    fn debug_never_shows_the_token_or_the_envelope() {
+        let p = params();
+        let r = good();
+        let v = r.verify(ORIGIN, NOW).unwrap();
+        for shown in [format!("{p:?}"), format!("{r:?}"), format!("{r:#?}"), format!("{v:?}")] {
+            assert!(shown.contains("<redacted>"), "{shown}");
+            assert!(!shown.contains(APNS_TOKEN), "{shown}");
+            assert!(!shown.contains("a1a1a1a1"), "{shown}");
+            assert!(!shown.contains(&r.ciphertext), "{shown}");
+            assert!(!shown.contains(&r.sig), "{shown}");
+            // Bytes of the envelope as a list would show "0, 1, 2".
+            assert!(!shown.contains("0, 1, 2"), "{shown}");
+        }
     }
 
     #[test]

@@ -117,7 +117,8 @@ Every answer is JSON with `Cache-Control: no-store`.
 | 401 | `wrong_origin`, `stale_timestamp`, `bad_key`, `bad_signature` | The hub's proof failed. Check the hub's clock and the relay address it signs for. |
 | 403 | `topic_not_allowed` | The topic is not in the relay's allowlist. |
 | 405 | `method_not_allowed` | The method is not `POST`. The answer has `Allow: POST`. |
-| 410 | `{"ok":false,"error":"invalid_token","drop_token":true}` | The token is dead (uninstalled app, expired token, wrong app or environment). **Forget it.** |
+| 408 | `timeout` | The body did not arrive in time: the self-hosted relay gives it as long as the headers (`PILL_LINK_HEADER_TIMEOUT_SECS`, 10 s by default). |
+| 410 | `{"ok":false,"error":"invalid_token","drop_token":true}` | The provider says the token is dead (uninstalled app, expired token, another app's token). **Forget it.** Only answers that are about the token itself give this (below); a credentials or configuration problem on the relay never does. |
 | 413 | `too_large`, `payload_too_large` | The body is over 8 KiB, or the envelope does not fit the provider's 4 KiB. |
 | 415 | `unsupported_media_type` | The body is not `application/json`. |
 | 429 | `rate_limited`, `provider_throttled` | The relay's limit (per address, then per hub) or the provider's. Honour `Retry-After` when it is present. |
@@ -148,10 +149,16 @@ The hub id `h` tells the device which hub's keys open the envelope.
   The Notification Service Extension decrypts the envelope and replaces the
   generic text before it is shown.
 - Body for `silent`: `{"aps":{"content-available":1},"pill":{"v":1,"ct":"<ciphertext>","h":"<hub_id>"}}`.
-- Answers: `410`, or `400` with `BadDeviceToken`, `Unregistered` or
-  `DeviceTokenNotForTopic`, become relay `410 invalid_token`. A `403` with
-  `ExpiredProviderToken` or `InvalidProviderToken` makes the relay sign a new
-  provider token.
+- Answers:
+  - `410`, or `400` with `BadDeviceToken` or `Unregistered`, become relay
+    `410 invalid_token`.
+  - `400 DeviceTokenNotForTopic` does too, but only when the hub named the
+    topic. When the relay used its default topic, it is relay `502
+    provider_rejected`: a misordered `APNS_ALLOWED_TOPICS` must not make
+    hubs forget every iOS token.
+  - A `403` with `ExpiredProviderToken` or `InvalidProviderToken` makes the
+    relay sign a new provider token, unless another push has already
+    replaced the one Apple refused.
 
 **FCM HTTP v1** (`https://fcm.googleapis.com/v1/projects/<project>/messages:send`),
 with an OAuth2 access token from an RS256 JWT bearer grant (scope
@@ -165,17 +172,28 @@ with an OAuth2 access token from an RS256 JWT bearer grant (scope
 ```
 
 `priority` is `HIGH` for `high` and `NORMAL` otherwise. `collapse_key` is
-left out without a `collapse_id`. These FCM answers become relay `410
-invalid_token`: `404` / `UNREGISTERED`, `SENDER_ID_MISMATCH`, and `400
-INVALID_ARGUMENT` about the registration token. A `401` makes the relay
-fetch a new access token.
+left out without a `collapse_id`.
+
+Only the answers Firebase says to delete a token for become relay `410
+invalid_token`: an `UNREGISTERED` error code, or a `400 INVALID_ARGUMENT`
+about the registration token. A bare `404` (the project or API) and
+`SENDER_ID_MISMATCH` (a service account or project from another Firebase
+project) are relay `502 provider_rejected` with the `reason`: one bad
+secret rotation must not make hubs forget every Android token. A `401`
+makes the relay fetch a new access token, unless another push has already
+replaced the one Google refused.
 
 ## Running it
 
 **pill.link / Cloudflare (`cf/`).** The Worker signs provider tokens with
 WebCrypto alone (no npm runtime dependency). It caches them in the isolate:
 an APNs JWT for 50 minutes, an FCM access token until 120 s before it
-expires. Credentials are secrets. They are never committed and never
+expires. Only settled tokens are cached, never a grant in progress: a
+Worker request's subrequests are cancelled when its client goes away, so
+a grant shared across requests could wedge every later push in the
+isolate. Two cold pushes at once may each make a token; the first kept
+wins. Workers Logs, invocation logs and traces are off in both
+deployments (a push's APNs subrequest URL holds the device token). Credentials are secrets. They are never committed and never
 written as `[vars]`:
 
 ```sh
@@ -203,7 +221,14 @@ same way (`PILL_LINK_RATE_PUSH`, `PILL_LINK_PUSH_TOPICS`). It has no APNs or
 FCM sender of its own: it hands checked pushes to a `PushDispatcher` set by
 an embedder (`Config::push`). Without one, it answers 503
 `push_not_configured` once the signature checks out. `DiscardPushes`
-accepts and drops pushes for local development.
+accepts and drops pushes for local development. The body gets the same
+deadline as the headers (`header_read_timeout`), so a client that sends
+headers and then stalls is cut off with 408 instead of holding a
+connection slot.
+
+The `Debug` output of `PushSendRequest`, `PushParams`, `VerifiedPush` and
+`PushDelivery` shows `<redacted>` for the device token and the envelope,
+so a stray `{:?}` in a hub or a dispatcher cannot leak them.
 
 **Hub (`pill-link-client`).**
 

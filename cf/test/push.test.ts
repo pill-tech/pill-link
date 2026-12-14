@@ -223,6 +223,15 @@ async function verifyJwt(jwt: string, key: CryptoKey, algorithm: Parameters<type
   };
 }
 
+/** Waits (polling) until `check` holds: never a fixed sleep. */
+async function until(check: () => boolean, what = "condition"): Promise<void> {
+  const deadline = Date.now() + 5000;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
 // Nothing in this module may log: a log line would hold a token or a hub id.
 const consoleMethods = ["log", "info", "warn", "error", "debug", "trace"] as const;
 const saved = new Map<string, unknown>();
@@ -619,7 +628,8 @@ test("APNs answers: 410 and bad-token 400s drop the token; 429 passes Retry-Afte
   const cases: [Response, number, Record<string, unknown>][] = [
     [jsonAnswer(410, { reason: "Unregistered", timestamp: 1 }), 410, { ok: false, error: "invalid_token", drop_token: true }],
     [jsonAnswer(400, { reason: "BadDeviceToken" }), 410, { ok: false, error: "invalid_token", drop_token: true }],
-    [jsonAnswer(400, { reason: "DeviceTokenNotForTopic" }), 410, { ok: false, error: "invalid_token", drop_token: true }],
+    // The relay chose the topic (its default): not the token's fault.
+    [jsonAnswer(400, { reason: "DeviceTokenNotForTopic" }), 502, { ok: false, error: "provider_rejected", reason: "DeviceTokenNotForTopic" }],
     [jsonAnswer(400, { reason: "PayloadTooLarge" }), 502, { ok: false, error: "provider_rejected", reason: "PayloadTooLarge" }],
     [jsonAnswer(429, { reason: "TooManyRequests" }, { "Retry-After": "30" }), 429, { ok: false, error: "provider_throttled", reason: "TooManyRequests" }],
     [jsonAnswer(503, { reason: "ServiceUnavailable" }), 502, { ok: false, error: "provider_unavailable", reason: "ServiceUnavailable" }],
@@ -633,6 +643,15 @@ test("APNs answers: 410 and bad-token 400s drop the token; 429 passes Retry-Afte
     assert.deepEqual(await answer.json(), body);
     if (status === 429) assert.equal(answer.headers.get("retry-after"), "30");
   }
+  // A topic the hub named itself that the token is not for: drop it.
+  const named = await handlePush(
+    post(await signed({ topic: "dev.pill.app" })),
+    env,
+    ctx(),
+    network(() => jsonAnswer(400, { reason: "DeviceTokenNotForTopic" })).deps,
+  );
+  assert.equal(named.status, 410);
+  assert.deepEqual(await named.json(), { ok: false, error: "invalid_token", drop_token: true });
   // ExpiredProviderToken: 502 now, and the next push signs a fresh token.
   const clock = { now: NOW };
   let replies = [jsonAnswer(403, { reason: "ExpiredProviderToken" }), ok()];
@@ -748,7 +767,11 @@ test("FCM answers: UNREGISTERED and bad registration tokens drop the token; 401 
       410,
       { ok: false, error: "invalid_token", drop_token: true },
     ],
-    [err(403, "PERMISSION_DENIED", "SENDER_ID_MISMATCH"), 410, { ok: false, error: "invalid_token", drop_token: true }],
+    // A credentials mix-up and a bare 404 are the project's, never the token's.
+    [err(403, "PERMISSION_DENIED", "SENDER_ID_MISMATCH"), 502, { ok: false, error: "provider_rejected", reason: "SENDER_ID_MISMATCH" }],
+    [err(404, "NOT_FOUND", undefined, "Requested entity was not found."), 502, { ok: false, error: "provider_rejected", reason: "NOT_FOUND" }],
+    [new Response("Not Found", { status: 404 }), 502, { ok: false, error: "provider_rejected" }],
+    [err(400, "INVALID_ARGUMENT", "UNREGISTERED", "x"), 410, { ok: false, error: "invalid_token", drop_token: true }],
     [
       err(400, "INVALID_ARGUMENT", "INVALID_ARGUMENT", "Invalid value at 'message.android.ttl'"),
       502,
@@ -772,6 +795,140 @@ test("FCM answers: UNREGISTERED and bad registration tokens drop the token; 401 
   assert.deepEqual(await first.json(), { ok: false, error: "provider_auth", reason: "THIRD_PARTY_AUTH_ERROR" });
   assert.equal((await handlePush(post(await fcm()), env, ctx(), net.deps)).status, 200);
   assert.equal(net.grants(), 2);
+});
+
+test("FCM: a grant that hangs or is cancelled never wedges the isolate's later pushes", async () => {
+  // The first push's grant hangs (its client went away mid-grant); the
+  // second push must neither wait on it nor inherit its failure.
+  let release: ((r: Response) => void) | null = null;
+  let abort: ((e: unknown) => void) | null = null;
+  let grants = 0;
+  const net = network((call) => {
+    if (call.url === FCM_TOKEN_URL) {
+      grants++;
+      if (grants === 1) {
+        return new Promise<Response>((resolve, reject) => {
+          release = resolve;
+          abort = reject;
+        });
+      }
+      return jsonAnswer(200, { access_token: `ya29.token-${grants}`, expires_in: 3600 });
+    }
+    return ok();
+  });
+  const req = await signed({ provider: "fcm", device_token: FCM_TOKEN });
+  const hung = handlePush(post(req), configured(), ctx(), net.deps);
+  await until(() => grants === 1, "the first grant");
+  const second = await Promise.race([
+    handlePush(post(req), configured(), ctx(), net.deps),
+    new Promise<Response>((_, reject) => setTimeout(() => reject(new Error("waited on another push's grant")), 2000)),
+  ]);
+  assert.equal(second.status, 200);
+  assert.equal(net.calls.at(-1)!.headers.authorization, "Bearer ya29.token-2");
+  // The orphaned grant is cancelled: that push fails alone.
+  abort!(new DOMException("The operation was aborted", "AbortError"));
+  assert.deepEqual(await (await hung).json(), { ok: false, error: "provider_auth" });
+  // The settled token is still cached and used.
+  assert.equal((await handlePush(post(req), configured(), ctx(), net.deps)).status, 200);
+  assert.equal(grants, 2);
+  void release;
+});
+
+test("FCM: a grant that settles after its push gave up does not replace a newer token", async () => {
+  const clock = { now: NOW };
+  const pending: ((r: Response) => void)[] = [];
+  let grants = 0;
+  const net = network((call) => {
+    if (call.url === FCM_TOKEN_URL) {
+      grants++;
+      const n = grants;
+      if (n === 1) return new Promise<Response>((resolve) => pending.push(resolve));
+      return jsonAnswer(200, { access_token: `ya29.token-${n}`, expires_in: 3600 });
+    }
+    return ok();
+  }, clock);
+  const req = await signed({ provider: "fcm", device_token: FCM_TOKEN });
+  const late = handlePush(post(req), configured(), ctx(), net.deps);
+  await until(() => grants === 1, "the first grant");
+  assert.equal((await handlePush(post(req), configured(), ctx(), net.deps)).status, 200);
+  pending[0]!(jsonAnswer(200, { access_token: "ya29.token-late", expires_in: 3600 }));
+  assert.equal((await late).status, 200);
+  // Whichever settled last is a good token; nothing is left pending.
+  const before = grants;
+  assert.equal((await handlePush(post(req), configured(), ctx(), net.deps)).status, 200);
+  assert.equal(grants, before, "a settled token is reused");
+});
+
+test("FCM: a refused grant's body is cancelled, not left to stall", async () => {
+  let cancelled = false;
+  const net = network((call) => {
+    if (call.url === FCM_TOKEN_URL) {
+      const body = new ReadableStream({
+        pull(controller) {
+          controller.enqueue(new TextEncoder().encode("{"));
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      return new Response(body, { status: 400 });
+    }
+    return ok();
+  });
+  const answer = await handlePush(post(await signed({ provider: "fcm", device_token: FCM_TOKEN })), configured(), ctx(), net.deps);
+  assert.equal(answer.status, 502);
+  assert.ok(cancelled, "the token endpoint's body was cancelled");
+});
+
+test("provider auth errors forget only the token that was refused", async () => {
+  // APNs: push A presents token 1 and is answered late with
+  // ExpiredProviderToken, after push B (50 minutes on) made and kept
+  // token 2. A must not throw token 2 away.
+  const clock = { now: NOW };
+  let holdFirst: ((r: Response) => void) | null = null;
+  let sends = 0;
+  const net = network(() => {
+    sends++;
+    if (sends === 1) return new Promise<Response>((resolve) => (holdFirst = resolve));
+    return ok();
+  }, clock);
+  const env = configured();
+  const a = handlePush(post(await signed()), env, ctx(), net.deps);
+  await until(() => sends === 1, "the first APNs send");
+  clock.now = NOW + APNS_JWT_TTL_MS;
+  assert.equal((await handlePush(post(await signed({ ts: clock.now })), env, ctx(), net.deps)).status, 200);
+  const tokenB = net.calls[1]!.headers.authorization;
+  assert.notEqual(net.calls[0]!.headers.authorization, tokenB);
+  holdFirst!(jsonAnswer(403, { reason: "ExpiredProviderToken" }));
+  assert.equal((await a).status, 502);
+  await handlePush(post(await signed({ ts: clock.now })), env, ctx(), net.deps);
+  assert.equal(net.calls[2]!.headers.authorization, tokenB, "B's token survives A's refusal");
+
+  // FCM: the same, for an access token Google refused.
+  resetPushCaches();
+  let holdSend: ((r: Response) => void) | null = null;
+  let fcmSends = 0;
+  let grants = 0;
+  const fcmNet = network((call) => {
+    if (call.url === FCM_TOKEN_URL) {
+      grants++;
+      return jsonAnswer(200, { access_token: `ya29.token-${grants}`, expires_in: 3600 });
+    }
+    fcmSends++;
+    if (fcmSends === 1) return new Promise<Response>((resolve) => (holdSend = resolve));
+    return ok();
+  }, clock);
+  const req = () => signed({ provider: "fcm", device_token: FCM_TOKEN, ts: clock.now });
+  const c = handlePush(post(await req()), env, ctx(), fcmNet.deps);
+  await until(() => fcmSends === 1, "the first FCM send");
+  // Token 1 expires: push D makes and keeps token 2.
+  clock.now += 3600_000;
+  assert.equal((await handlePush(post(await req()), env, ctx(), fcmNet.deps)).status, 200);
+  holdSend!(jsonAnswer(401, { error: { status: "UNAUTHENTICATED" } }));
+  assert.equal((await c).status, 502);
+  await handlePush(post(await req()), env, ctx(), fcmNet.deps);
+  assert.equal(grants, 2, "token 2 is still cached");
+  assert.equal(fcmNet.calls.at(-1)!.headers.authorization, "Bearer ya29.token-2");
 });
 
 test("FCM: a failed token grant is a 502 and is not cached", async () => {

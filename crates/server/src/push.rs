@@ -28,8 +28,9 @@ use crate::http::client_ip;
 use crate::metrics::Metrics;
 use crate::relay::Relay;
 
-/// A push whose signature checked out, for a dispatcher to deliver.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A push whose signature checked out, for a dispatcher to deliver. Its
+/// `Debug` leaves out the device token and the envelope.
+#[derive(Clone, PartialEq, Eq)]
 pub struct PushDelivery {
     /// The hub that signed it; devices know their hub by it (`h` in the payload).
     pub hub_id: HubId,
@@ -37,6 +38,16 @@ pub struct PushDelivery {
     pub request: PushSendRequest,
     /// The APNs topic: the request's, or the relay's default.
     pub topic: String,
+}
+
+impl std::fmt::Debug for PushDelivery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PushDelivery")
+            .field("hub_id", &self.hub_id)
+            .field("request", &self.request)
+            .field("topic", &self.topic)
+            .finish()
+    }
 }
 
 /// What became of a push.
@@ -132,8 +143,13 @@ pub(crate) async fn send(
     if !json {
         return refuse(&relay, StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type");
     }
-    let Ok(bytes) = to_bytes(body, MAX_PUSH_BODY).await else {
-        return refuse(&relay, StatusCode::PAYLOAD_TOO_LARGE, "too_large");
+    // The body gets the same deadline as the headers: headers sent, then
+    // nothing, must not hold a connection slot (5,500 relay-wide, 256 per
+    // address) for good.
+    let bytes = match tokio::time::timeout(relay.config.header_read_timeout, to_bytes(body, MAX_PUSH_BODY)).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => return refuse(&relay, StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
+        Err(_) => return refuse(&relay, StatusCode::REQUEST_TIMEOUT, "timeout"),
     };
     handle(&relay, &bytes, unix_ms()).await
 }

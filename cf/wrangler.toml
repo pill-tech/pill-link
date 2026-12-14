@@ -90,6 +90,10 @@ enabled = false
 enabled = false
 invocation_logs = false
 
+# No traces either: a push's APNs subrequest URL holds the device token.
+[observability.traces]
+enabled = false
+
 # ---------------------------------------------------------------------------
 # pill.link: npx wrangler deploy --env production
 # ---------------------------------------------------------------------------
@@ -151,3 +155,6 @@ enabled = false
 [env.production.observability.logs]
 enabled = false
 invocation_logs = false
+
+[env.production.observability.traces]
+enabled = false

@@ -176,3 +176,78 @@ async fn pushes_are_limited_per_address() {
     );
     relay.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_stalled_body_is_cut_off_with_408() {
+    let dispatcher = recorder(PushOutcome::Delivered);
+    let relay = relay_with(Some(dispatcher.clone()), |c| {
+        c.header_read_timeout = Duration::from_millis(300);
+    })
+    .await;
+    let addr = relay.addr();
+    // Headers sent in full, then a promise of 8 KiB that never comes.
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "POST /v1/push/send HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: 8192\r\n\r\n{{\"v\":"
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    let started = std::time::Instant::now();
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut out))
+        .await
+        .expect("the relay answers and closes instead of waiting for good")
+        .unwrap();
+    let out = String::from_utf8_lossy(&out);
+    assert!(out.starts_with("HTTP/1.1 408"), "{out}");
+    assert!(out.contains("\"error\":\"timeout\""), "{out}");
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(dispatcher.seen.lock().unwrap().is_empty());
+    relay.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_slow_drip_body_is_cut_off_too() {
+    let relay = relay_with(Some(recorder(PushOutcome::Delivered)), |c| {
+        c.header_read_timeout = Duration::from_millis(400);
+    })
+    .await;
+    let addr = relay.addr();
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "POST /v1/push/send HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: 64\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    // A byte every 100 ms: each read is quick, the whole body is not.
+    let drip = tokio::spawn(async move {
+        for _ in 0..64 {
+            if stream.write_all(b" ").await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let mut out = Vec::new();
+        let _ = stream.read_to_end(&mut out).await;
+        String::from_utf8_lossy(&out).into_owned()
+    });
+    let out = tokio::time::timeout(Duration::from_secs(10), drip)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(out.starts_with("HTTP/1.1 408"), "{out}");
+    relay.shutdown().await.unwrap();
+}
+
+#[test]
+fn a_delivery_never_shows_its_token_or_envelope_in_debug() {
+    let identity = HubIdentity::from_secret_bytes(&[3; 32]);
+    let request = identity.sign_push("https://pill.link", &params(), unix_ms()).unwrap();
+    let delivery = PushDelivery {
+        hub_id: identity.hub_id(),
+        request: request.clone(),
+        topic: "dev.pill.app".into(),
+    };
+    let shown = format!("{delivery:?} {:?}", params());
+    assert!(shown.contains(identity.hub_id().as_str()));
+    assert!(!shown.contains(&request.device_token), "{shown}");
+    assert!(!shown.contains(&request.ciphertext), "{shown}");
+}

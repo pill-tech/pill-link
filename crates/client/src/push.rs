@@ -116,6 +116,11 @@ impl Target {
         if authority.is_empty() || authority.contains('@') {
             return Err(ClientError::BadUrl("no host".into()));
         }
+        // The path goes into the request line as it is: visible ASCII only,
+        // so no CR, LF, control or non-ASCII byte can split the request.
+        if !base.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+            return Err(ClientError::BadUrl("the path may hold visible ASCII only".into()));
+        }
         let default_port = if tls { 443 } else { 80 };
         let (host, port) = if let Some(inside) = authority.strip_prefix('[') {
             let (host, after) = inside
@@ -135,8 +140,13 @@ impl Target {
         };
         let port = if port.is_empty() {
             default_port
+        } else if (1..=5).contains(&port.len()) && port.bytes().all(|b| b.is_ascii_digit()) {
+            match port.parse::<u16>() {
+                Ok(port) if port > 0 => port,
+                _ => return Err(ClientError::BadUrl("bad port".into())),
+            }
         } else {
-            port.parse().map_err(|_| ClientError::BadUrl("bad port".into()))?
+            return Err(ClientError::BadUrl("bad port".into()));
         };
         if host.is_empty()
             || !host
@@ -233,9 +243,11 @@ async fn round_trip<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, request: &
         if answer.len() > MAX_ANSWER {
             return Err(ClientError::Protocol("relay answer too large".into()));
         }
-        // Done once a whole answer is in, without waiting for the close.
-        if complete(&answer) {
-            break;
+        // Done once a whole answer is in, without waiting for the close;
+        // an answer whose framing is already wrong ends the read too.
+        match framing(&answer) {
+            Ok(Some(Framed::Done(_))) | Err(_) => break,
+            Ok(_) => {}
         }
     }
     Ok(answer)
@@ -246,31 +258,42 @@ struct Head {
     status: u16,
     /// Lower-cased names.
     headers: Vec<(String, String)>,
-    /// Where the body starts.
+    /// Where the body starts, from the start of everything read.
     body_at: usize,
 }
 
-/// The status, headers and where the body starts, once they are all in.
+/// The final answer's status and headers, once they are all in. Interim
+/// `1xx` answers (`100 Continue`, `103 Early Hints`) are skipped.
 fn head(raw: &[u8]) -> Option<Head> {
-    let end = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let text = std::str::from_utf8(&raw[..end]).ok()?;
-    let mut lines = text.split("\r\n");
-    let status_line = lines.next()?;
-    let mut parts = status_line.splitn(3, ' ');
-    let version = parts.next()?;
-    if !version.starts_with("HTTP/1.") {
-        return None;
+    let mut at = 0;
+    loop {
+        let rest = &raw[at..];
+        let end = rest.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let text = std::str::from_utf8(&rest[..end]).ok()?;
+        let mut lines = text.split("\r\n");
+        let mut parts = lines.next()?.splitn(3, ' ');
+        if !parts.next()?.starts_with("HTTP/1.") {
+            return None;
+        }
+        let code = parts.next()?;
+        if code.len() != 3 || !code.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let status: u16 = code.parse().ok()?;
+        if (100..200).contains(&status) && status != 101 {
+            at += end + 4;
+            continue;
+        }
+        let headers = lines
+            .filter_map(|line| line.split_once(':'))
+            .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned()))
+            .collect();
+        return Some(Head {
+            status,
+            headers,
+            body_at: at + end + 4,
+        });
     }
-    let status: u16 = parts.next()?.parse().ok()?;
-    let headers = lines
-        .filter_map(|line| line.split_once(':'))
-        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned()))
-        .collect();
-    Some(Head {
-        status,
-        headers,
-        body_at: end + 4,
-    })
 }
 
 fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -281,38 +304,79 @@ fn is_chunked(headers: &[(String, String)]) -> bool {
     header(headers, "transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
 }
 
-/// Whether `raw` holds a whole answer (by its length or its last chunk).
-fn complete(raw: &[u8]) -> bool {
-    let Some(Head {
-        headers,
-        body_at: start,
-        ..
-    }) = head(raw)
-    else {
-        return false;
-    };
-    if is_chunked(&headers) {
-        return dechunk(&raw[start..]).is_some();
-    }
-    match header(&headers, "content-length").and_then(|v| v.parse::<usize>().ok()) {
-        Some(len) => raw.len() >= start + len,
-        None => false,
-    }
+/// How far an answer's body has come.
+#[derive(Debug, PartialEq, Eq)]
+enum Framed {
+    /// The whole body, by its length or its last chunk.
+    Done(Vec<u8>),
+    /// More is to come.
+    Partial,
+    /// No length and not chunked: the body runs to the close.
+    ToClose,
 }
 
-/// A chunked body, once its last chunk has arrived.
-fn dechunk(mut body: &[u8]) -> Option<Vec<u8>> {
+fn too_large() -> ClientError {
+    ClientError::Protocol("relay answer too large".into())
+}
+
+/// Where `raw` stands: None until the head is in. Lengths the relay names
+/// are checked against [`MAX_ANSWER`] before any arithmetic, so no answer
+/// can overflow or index out of range.
+fn framing(raw: &[u8]) -> Result<Option<Framed>, ClientError> {
+    let Some(head) = head(raw) else {
+        return Ok(None);
+    };
+    let body = &raw[head.body_at..];
+    if is_chunked(&head.headers) {
+        return dechunk(body).map(|done| Some(done.map_or(Framed::Partial, Framed::Done)));
+    }
+    let Some(declared) = header(&head.headers, "content-length") else {
+        return Ok(Some(Framed::ToClose));
+    };
+    if declared.is_empty() || declared.len() > 10 || !declared.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ClientError::Protocol("bad Content-Length".into()));
+    }
+    let len: usize = declared.parse().map_err(|_| too_large())?;
+    if len > MAX_ANSWER {
+        return Err(too_large());
+    }
+    Ok(Some(if body.len() >= len {
+        Framed::Done(body[..len].to_vec())
+    } else {
+        Framed::Partial
+    }))
+}
+
+/// A chunked body: Some once its last chunk has arrived, None while more
+/// is to come. Refuses a chunk size that is not hex, a chunk without its
+/// CRLF, and a body over [`MAX_ANSWER`].
+fn dechunk(mut body: &[u8]) -> Result<Option<Vec<u8>>, ClientError> {
+    let bad = || ClientError::Protocol("bad chunked answer".into());
     let mut out = Vec::new();
     loop {
-        let line_end = body.windows(2).position(|w| w == b"\r\n")?;
-        let size_text = std::str::from_utf8(&body[..line_end]).ok()?;
-        let size = usize::from_str_radix(size_text.split(';').next()?.trim(), 16).ok()?;
+        let Some(line_end) = body.windows(2).position(|w| w == b"\r\n") else {
+            // A size line longer than any real one is not coming to an end.
+            return if body.len() > 64 { Err(bad()) } else { Ok(None) };
+        };
+        let size_text = std::str::from_utf8(&body[..line_end]).map_err(|_| bad())?;
+        let size_text = size_text.split(';').next().unwrap_or("").trim();
+        if size_text.is_empty() || size_text.len() > 8 || !size_text.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(bad());
+        }
+        let size = usize::from_str_radix(size_text, 16).map_err(|_| bad())?;
+        if size > MAX_ANSWER || out.len() + size > MAX_ANSWER {
+            return Err(too_large());
+        }
         body = &body[line_end + 2..];
         if size == 0 {
-            return Some(out);
+            return Ok(Some(out));
         }
-        if body.len() < size + 2 {
-            return None;
+        // size <= MAX_ANSWER: no overflow.
+        let Some(next) = body.get(size..size + 2) else {
+            return Ok(None);
+        };
+        if next != b"\r\n" {
+            return Err(bad());
         }
         out.extend_from_slice(&body[..size]);
         body = &body[size + 2..];
@@ -323,17 +387,12 @@ fn parse_reply(raw: &[u8]) -> Result<PushReply, ClientError> {
     let Head {
         status,
         headers,
-        body_at: start,
+        body_at,
     } = head(raw).ok_or_else(|| ClientError::Protocol("not an HTTP answer".into()))?;
-    let body = if is_chunked(&headers) {
-        dechunk(&raw[start..]).ok_or_else(|| ClientError::Protocol("cut-off chunked answer".into()))?
-    } else {
-        let rest = &raw[start..];
-        match header(&headers, "content-length").and_then(|v| v.parse::<usize>().ok()) {
-            Some(len) if rest.len() >= len => rest[..len].to_vec(),
-            Some(_) => return Err(ClientError::Protocol("cut-off answer".into())),
-            None => rest.to_vec(),
-        }
+    let body = match framing(raw)? {
+        Some(Framed::Done(body)) => body,
+        Some(Framed::ToClose) => raw[body_at..].to_vec(),
+        Some(Framed::Partial) | None => return Err(ClientError::Protocol("cut-off answer".into())),
     };
     let response: PushSendResponse = serde_json::from_slice(&body).map_err(|_| match status {
         // Not the relay's JSON: a proxy, or a relay without push.
@@ -353,6 +412,10 @@ mod tests {
     use pill_link_protocol::{PushEnvironment, PushPriority, PushProvider};
 
     use super::*;
+
+    fn complete(raw: &[u8]) -> bool {
+        matches!(framing(raw), Ok(Some(Framed::Done(_))))
+    }
 
     #[test]
     fn targets() {
@@ -389,9 +452,24 @@ mod tests {
             "https://pill.link:x",
             "https://[::1",
             "https://pill.link:70000",
+            "https://pill.link:+443",
+            "https://pill.link:0",
+            "https://pill.link:-1",
+            "https://pill.link:000443",
+            "https://relay.example/a\r\nX-Evil: 1",
+            "https://relay.example/a\nb",
+            "https://relay.example/a\tb",
+            "https://relay.example/caf\u{e9}",
+            "https://relay.example/a\u{7f}",
         ] {
-            assert!(Target::parse(bad).is_err(), "{bad}");
+            assert!(Target::parse(bad).is_err(), "{bad:?}");
         }
+        // Nothing a path may not hold reaches the request line.
+        let t = Target::parse("https://relay.example/base-1/x_y.z~").unwrap();
+        assert_eq!(t.path, "/base-1/x_y.z~/v1/push/send");
+        assert_eq!(Target::parse("https://pill.link:00443").unwrap().port, 443);
+        // An empty port is the default one, as URL parsers read it.
+        assert_eq!(Target::parse("https://pill.link:").unwrap().port, 443);
     }
 
     #[test]
@@ -427,6 +505,102 @@ mod tests {
         let reply = parse_reply(to_close).unwrap();
         assert_eq!(reply.retry_after, Some(30));
         assert_eq!(reply.response.error.as_deref(), Some("rate_limited"));
+    }
+
+    #[test]
+    fn lengths_the_relay_names_never_overflow_or_panic() {
+        // The reviewer's case: a chunk size of usize::MAX.
+        let huge_chunk = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nX";
+        assert!(framing(huge_chunk).is_err());
+        assert!(matches!(parse_reply(huge_chunk), Err(ClientError::Protocol(_))));
+        // A chunk over the answer cap, a running total over it, and a size
+        // line that never ends.
+        let over = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\nX",
+            MAX_ANSWER + 1
+        );
+        assert!(framing(over.as_bytes()).is_err());
+        let mut many = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for _ in 0..3 {
+            many.extend_from_slice(format!("{:x}\r\n", MAX_ANSWER / 2).as_bytes());
+            many.extend(std::iter::repeat_n(b'a', MAX_ANSWER / 2));
+            many.extend_from_slice(b"\r\n");
+        }
+        assert!(framing(&many).is_err());
+        let endless = [
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
+            &[b'1'; 100][..],
+        ]
+        .concat();
+        assert!(framing(&endless).is_err());
+        // Not hex, a sign, no CRLF after the data.
+        for body in ["zz\r\n", "+5\r\nhello\r\n0\r\n\r\n", "2\r\nokXX0\r\n\r\n", "\r\n"] {
+            let raw = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{body}");
+            assert!(framing(raw.as_bytes()).is_err(), "{body:?}");
+        }
+        // A Content-Length of usize::MAX, one over the cap, and not a number.
+        for len in ["18446744073709551615", "65537", "+11", "1e3", "", " 11x"] {
+            let raw = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n{{\"ok\":true}}");
+            assert!(framing(raw.as_bytes()).is_err(), "{len:?}");
+            assert!(parse_reply(raw.as_bytes()).is_err(), "{len:?}");
+        }
+        // Partial answers are partial, never an error.
+        let partial = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel";
+        assert_eq!(framing(partial).unwrap(), Some(Framed::Partial));
+        assert_eq!(framing(b"HTTP/1.1 200 OK\r\nContent-").unwrap(), None);
+    }
+
+    #[test]
+    fn interim_answers_are_skipped() {
+        let raw = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </x>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
+        assert!(complete(raw));
+        let reply = parse_reply(raw).unwrap();
+        assert_eq!(reply.status, 200);
+        assert!(reply.delivered());
+        // Only the interim answer so far: not done.
+        assert_eq!(framing(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap(), None);
+        assert!(parse_reply(b"HTTP/1.1 100 Continue\r\n\r\n").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_hostile_relay_gets_an_error_not_a_crash() {
+        use tokio::net::TcpListener;
+
+        for answer in [
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nX"[..],
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\n{}"[..],
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let answer = answer.to_vec();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 16 * 1024];
+                let _ = socket.read(&mut buf).await;
+                socket.write_all(&answer).await.unwrap();
+                // Keep the connection open: the client must stop on its own.
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            });
+            let identity = HubIdentity::from_secret_bytes(&[9; 32]);
+            let params = PushParams {
+                provider: PushProvider::Apns,
+                environment: PushEnvironment::Production,
+                priority: PushPriority::High,
+                ttl_secs: 60,
+                device_token: "ab".repeat(32),
+                ciphertext: vec![1; 64],
+                collapse_id: None,
+                topic: None,
+            };
+            let got = tokio::time::timeout(
+                Duration::from_secs(4),
+                send_push(&format!("http://{addr}"), &identity, &params),
+            )
+            .await
+            .expect("answers at once, without waiting for the close");
+            assert!(matches!(got, Err(ClientError::Protocol(_))), "{got:?}");
+            server.abort();
+        }
     }
 
     #[test]

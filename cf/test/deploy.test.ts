@@ -112,11 +112,13 @@ test("push secrets are never committed: no APNs or FCM credentials in wrangler.t
   assert.doesNotMatch(source, /BEGIN [A-Z ]*PRIVATE KEY/);
 });
 
-test("both deployments keep Workers Logs and invocation logs off", () => {
+test("both deployments keep Workers Logs, invocation logs and traces off", () => {
   for (const prefix of ["", "env.production."]) {
     assert.equal(toml.tables.get(`${prefix}observability`)?.get("enabled"), "false", prefix);
     assert.equal(toml.tables.get(`${prefix}observability.logs`)?.get("enabled"), "false", prefix);
     assert.equal(toml.tables.get(`${prefix}observability.logs`)?.get("invocation_logs"), "false", prefix);
+    // A push's APNs subrequest URL holds the device token: no traces.
+    assert.equal(toml.tables.get(`${prefix}observability.traces`)?.get("enabled"), "false", prefix);
   }
 });
 
