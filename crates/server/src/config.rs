@@ -2,11 +2,15 @@
 
 use std::fmt;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::HeaderName;
 use pill_link_protocol::frame::data_cost;
+use pill_link_protocol::push::{DEFAULT_APNS_TOPIC, is_topic};
 use pill_link_protocol::{DEFAULT_MAX_FRAME, DEFAULT_WINDOW, MIN_MAX_FRAME, parse_origin};
+
+use crate::push::PushDispatcher;
 
 /// The largest per-stream window a relay may announce.
 pub const MAX_WINDOW: u32 = 16 * 1024 * 1024;
@@ -102,6 +106,15 @@ pub struct Config {
     pub rate_status: Rate,
     /// New streams to one hub.
     pub rate_stream_open: Rate,
+    /// Pushes (`POST /v1/push/send`) per address, and the same again per
+    /// hub.
+    pub rate_push: Rate,
+    /// APNs topics (bundle ids) a push may name; the first is the default.
+    pub push_topics: Vec<String>,
+    /// Who delivers pushes to APNs and FCM. None: the relay checks each
+    /// push and answers 503 `push_not_configured`
+    /// (`docs/push-protocol.md`). Set by an embedder; no variable sets it.
+    pub push: Option<Arc<dyn PushDispatcher>>,
     /// A header holding the client's address, set by a proxy in front
     /// (such as `fly-client-ip`). Only set it behind a proxy that
     /// overwrites it.
@@ -154,6 +167,9 @@ impl Default for Config {
             rate_hub_takeover: Rate::new(12, 6),
             rate_status: Rate::new(60, 20),
             rate_stream_open: Rate::new(600, 120),
+            rate_push: Rate::new(120, 30),
+            push_topics: vec![DEFAULT_APNS_TOPIC.to_owned()],
+            push: None,
             client_ip_header: None,
             metrics_token: None,
             app_url: None,
@@ -191,6 +207,9 @@ impl fmt::Debug for Config {
             .field("app_url", &self.app_url)
             .field("public_url", &self.public_url)
             .field("hsts_include_subdomains", &self.hsts_include_subdomains)
+            .field("rate_push", &self.rate_push)
+            .field("push_topics", &self.push_topics)
+            .field("push", &self.push.as_ref().map(|_| "<dispatcher>"))
             .finish_non_exhaustive()
     }
 }
@@ -361,6 +380,14 @@ impl Config {
             get("PILL_LINK_RATE_STREAM_OPEN"),
             &mut c.rate_stream_open,
         )?;
+        rate("PILL_LINK_RATE_PUSH", get("PILL_LINK_RATE_PUSH"), &mut c.rate_push)?;
+        if let Some(topics) = get("PILL_LINK_PUSH_TOPICS") {
+            c.push_topics = topics
+                .split(',')
+                .map(|t| t.trim().to_owned())
+                .filter(|t| !t.is_empty())
+                .collect();
+        }
         if let Some(header) = get("PILL_LINK_CLIENT_IP_HEADER") {
             c.client_ip_header = Some(
                 HeaderName::try_from(header.to_ascii_lowercase())
@@ -446,10 +473,14 @@ impl Config {
             ("rate_hub_takeover", self.rate_hub_takeover),
             ("rate_status", self.rate_status),
             ("rate_stream_open", self.rate_stream_open),
+            ("rate_push", self.rate_push),
         ] {
             if rate.per_minute > MAX_RATE || rate.burst > MAX_RATE {
                 return Err(format!("{name} must be at most {MAX_RATE} a minute and in bursts"));
             }
+        }
+        if self.push_topics.is_empty() || !self.push_topics.iter().all(|t| is_topic(t)) {
+            return Err("PILL_LINK_PUSH_TOPICS must be a comma-separated list of bundle ids".into());
         }
         if let Some(token) = &self.metrics_token
             && token.len() < 16

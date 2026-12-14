@@ -8,6 +8,10 @@
 //! end-to-end encrypted between the device and the hub (`pill-link-crypto`);
 //! the relay forwards it unread and keeps nothing on disk.
 //!
+//! Hubs also post signed pushes to `POST /v1/push/send`; the relay checks
+//! them and hands the opaque envelope to a [`PushDispatcher`] (APNs, FCM),
+//! keeping nothing (`docs/push-protocol.md`).
+//!
 //! ```no_run
 //! # async fn demo() -> std::io::Result<()> {
 //! let config = pill_link_server::Config::default();
@@ -24,6 +28,7 @@ mod http;
 mod hub;
 mod limit;
 mod metrics;
+pub mod push;
 mod relay;
 mod tunnel;
 
@@ -38,7 +43,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::extract::ConnectInfo;
 use axum::http::Request;
-use axum::routing::get;
+use axum::routing::{get, post};
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -48,6 +53,7 @@ use tokio::task::JoinHandle;
 use tower::ServiceExt;
 
 pub use config::{Config, Rate};
+pub use push::{DiscardPushes, NotConfigured, PushDelivery, PushDispatcher, PushOutcome};
 pub use relay::Relay;
 
 /// The relay's routes.
@@ -61,6 +67,7 @@ pub fn router(relay: Arc<Relay>) -> Router {
         .route("/v1/hub/connect/{hub_id}", get(hub::connect_as))
         .route("/v1/hub/{hub_id}/status", get(http::status))
         .route("/v1/tunnel/{hub_id}", get(tunnel::tunnel))
+        .route(pill_link_protocol::push::PUSH_PATH, post(push::send))
         .layer(axum::middleware::from_fn_with_state(
             relay.clone(),
             http::security_headers,

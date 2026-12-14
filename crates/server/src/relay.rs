@@ -337,6 +337,12 @@ pub struct Relay {
     ///
     /// [`ip_key`]: crate::limit::ip_key
     pub(crate) rate_stream_open: RateLimiter<(HubId, IpAddr)>,
+    /// Pushes from one address, and (after the signature) from one hub.
+    pub(crate) rate_push: RateLimiter<IpAddr>,
+    pub(crate) rate_push_hub: RateLimiter<HubId>,
+    /// Who delivers pushes: the configured dispatcher, or one that answers
+    /// 503 `push_not_configured`.
+    pub(crate) push: std::sync::Arc<dyn crate::push::PushDispatcher>,
     pub(crate) tunnels_per_ip: Arc<ConcurrencyLimiter>,
     pub(crate) hubs_per_ip: Arc<ConcurrencyLimiter>,
     /// TCP connections per peer address, counted at accept.
@@ -419,6 +425,12 @@ impl Relay {
             rate_hub_takeover: RateLimiter::new(config.rate_hub_takeover, KEYS),
             rate_status: RateLimiter::new(config.rate_status, KEYS),
             rate_stream_open: RateLimiter::new(config.rate_stream_open, KEYS),
+            rate_push: RateLimiter::new(config.rate_push, KEYS),
+            rate_push_hub: RateLimiter::new(config.rate_push, KEYS),
+            push: config
+                .push
+                .clone()
+                .unwrap_or_else(|| Arc::new(crate::push::NotConfigured) as Arc<dyn crate::push::PushDispatcher>),
             tunnels_per_ip: ConcurrencyLimiter::new(config.max_tunnels_per_ip),
             hubs_per_ip: ConcurrencyLimiter::new(config.max_hubs_per_ip),
             connections_per_ip: ConcurrencyLimiter::new(config.max_connections_per_ip),

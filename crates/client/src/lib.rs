@@ -8,6 +8,9 @@
 //!   ([`connect_device`]) and checks, end to end, that it reached the hub
 //!   whose key it was given in the pairing link ([`PairingLink`]).
 //!
+//! - A hub wakes a paired phone with a signed push ([`send_push`]): an
+//!   end-to-end encrypted envelope the relay hands to APNs or FCM unread.
+//!
 //! Either way the result is a [`SecureStream`]: messages in and out,
 //! encrypted end to end with keys the relay never sees. What travels inside
 //! (Pill's feed: `pair`, `hello`, `get`, …) is up to the hub and the
@@ -41,6 +44,7 @@ mod device;
 mod error;
 mod hub;
 mod pairing;
+mod push;
 mod stream;
 mod transport;
 mod url;
@@ -49,11 +53,14 @@ pub use device::{DeviceOptions, connect_device, connect_device_url, connect_devi
 pub use error::ClientError;
 pub use hub::{Disconnect, HubConnection, HubOptions, PendingStream, ServeEnd, Welcome, serve};
 pub use pairing::PairingLink;
+pub use push::{PUSH_TIMEOUT, PushReply, PushSigner, post_push, send_push};
 pub use stream::{SecureReceiver, SecureSender, SecureStream};
 pub use url::{hub_connect_url, tunnel_url};
 
 pub use pill_link_crypto::HubIdentity;
-pub use pill_link_protocol::{HubId, HubKey, Limits};
+pub use pill_link_protocol::{
+    HubId, HubKey, Limits, PushEnvironment, PushParams, PushPriority, PushProvider, PushSendRequest, PushSendResponse,
+};
 
 /// Installs rustls' `ring` provider once, so `wss://` works whatever other
 /// crates in the process enabled.

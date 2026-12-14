@@ -1,0 +1,69 @@
+{
+  "comment": "Push signature vectors (docs/push-protocol.md). Made by cf/src/push.ts; checked byte for byte by crates/protocol/src/push.rs and cf/test/push.test.ts.",
+  "vectors": [
+    {
+      "name": "apns-high-collapse-topic",
+      "seed_hex": "4242424242424242424242424242424242424242424242424242424242424242",
+      "hub_id": "p3vknhoippr7qmtvsrakzhq4blr672ln",
+      "message_hex": "70696c6c2e6c696e6b207075736820763100001168747470733a2f2f70696c6c2e6c696e6b000001a2765aec80070707070707070707070707070707072152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db1201010100000e103490f80401886d12f3861ec190f5c16419b26345497a92bc4530e22f5d8b42951c79e7f82c026214e3dcbce179e3dab04339847fe444e7b0f9f164402783cdc34d6611c4c4db47abdfc36cb5ce4be85d5dc81e656fd54dfc1fbdd8d30dec467bc5b0f4d97fe904971de37706499b0d92f696892a37232712951062f8e1835883",
+      "request": {
+        "v": 1,
+        "origin": "https://pill.link",
+        "hub_key": "IVL40Zt5HSRFMkLhXy6rbLfP-ntqXtMAl5YOBpiB2xI",
+        "ts": 1797282000000,
+        "nonce": "BwcHBwcHBwcHBwcHBwcHBw",
+        "provider": "apns",
+        "environment": "production",
+        "device_token": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "ciphertext": "WltcXV5fYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn-AgYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq-wsbKztLW2t7i5uru8vb6_wMHCw8TFxsfIycrLzM3Oz9DR",
+        "collapse_id": "thread-01",
+        "priority": "high",
+        "ttl_secs": 3600,
+        "topic": "dev.pill.app",
+        "sig": "voKnz4Hud3VfOa5z09SONq94il-LDuSd5PVQOfSY0kM_VsBVdw7tvUFmZtJxAnHcEO7sRWMVzy-6qpqK3pEGDw"
+      }
+    },
+    {
+      "name": "fcm-silent-no-options",
+      "seed_hex": "0707070707070707070707070707070707070707070707070707070707070707",
+      "hub_id": "f3fwr2h2esd7gcdgbu7fuxiov53b4olj",
+      "message_hex": "70696c6c2e6c696e6b207075736820763100001e68747470733a2f2f72656c61792e6578616d706c652e636f6d3a38343433000001a2765b1cb9fefefefefefefefefefefefefefefefeea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c0202030000000048c14b960678da251785977e462e5d65fcfda0011fdad089f732ae6a682356927210d8a03cdff8a584b33bf76cff0d6793503861b1e6c2e6b4d44fcfb839efd7e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "request": {
+        "v": 1,
+        "origin": "https://relay.example.com:8443",
+        "hub_key": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw",
+        "ts": 1797282012345,
+        "nonce": "_v7-_v7-_v7-_v7-_v7-_g",
+        "provider": "fcm",
+        "environment": "sandbox",
+        "device_token": "fMEP0vJqS0:APA91bH-token_value.with:colons",
+        "ciphertext": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywt",
+        "priority": "silent",
+        "ttl_secs": 0,
+        "sig": "87XfBaLs7Ly3DlzsaZgp8qg8HgicJBqv7aXsk_C-EeYhjClUwACCMHtcta7XcOCdov5nCFmVK07CQl1DZPXEAA"
+      }
+    },
+    {
+      "name": "apns-normal-sandbox",
+      "seed_hex": "9999999999999999999999999999999999999999999999999999999999999999",
+      "hub_id": "xgn47uiz7evfzjubsrmxdkrlsuyjknek",
+      "message_hex": "70696c6c2e6c696e6b2070757368207631000015687474703a2f2f3132372e302e302e313a38303830000000000000000100000000000000000000000000000000332ebe8d27cb7323b3a401c1c13b5dd64bccc0e10ecda1c2b5d11a03779a85e50102020024ea0018877d5f0b6c1ec989a19f69164f45f8462ba3bed79a087add7101a96c9889027f1cb9131a7dfbbe508163885fde51c45124e5064f145272134bd015224c1b5eca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bbd49938c972825c0fe0905359f68af228aeb01c0b2a82419ff33dc783aba013f0",
+      "request": {
+        "v": 1,
+        "origin": "http://127.0.0.1:8080",
+        "hub_key": "My6-jSfLcyOzpAHBwTtd1kvMwOEOzaHCtdEaA3eaheU",
+        "ts": 1,
+        "nonce": "AAAAAAAAAAAAAAAAAAAAAA",
+        "provider": "apns",
+        "environment": "sandbox",
+        "device_token": "0123456789ABCDEFabcdef000000000000000000000000000000000000000000",
+        "ciphertext": "_wABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj9AQUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpbXF1eX2BhYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp-goaKjpKWmp6ipqqusra6vsLGys7S1tre4ubq7vL2-v8DBwsPExcbHyMnKy8zNzs_Q0dLT1NXW19jZ2tvc3d7f4OHi4-Tl5ufo6err7O3u7_Dx8vP09fb3-Pn6-_z9_v8AAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl9gYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1-f4CBgoOEhYaHiImKi4yNjo-QkZKTlJWWl5iZmpucnZ6foKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr_AwcLDxMXGx8jJysvMzc7P0NHS09TV1tfY2drb3N3e3-Dh4uPk5ebn6Onq6-zt7u_w8fLz9PX29_j5-vv8_f7_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn-AgYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq-wsbKztLW2t7i5uru8vb6_wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t_g4eLj5OXm5-jp6uvs7e7v8PHy8_T19vf4-fr7_P3-_wABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj9AQUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpbXF1eX2BhYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp-goaKjpKWmp6ipqqusra6vsLGys7S1tre4ubq7vL2-v8DBwsPExcbHyMnKy8zNzs_Q0dLT1NXW19jZ2tvc3d7f4OHi4-Tl5ufo6err7O3u7_Dx8vP09fb3-Pn6-_z9_v8AAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl9gYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1-f4CBgoOEhYaHiImKi4yNjo-QkZKTlJWWl5iZmpucnZ6foKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr_AwcLDxMXGx8jJysvMzc7P0NHS09TV1tfY2drb3N3e3-Dh4uPk5ebn6Onq6-zt7u_w8fLz9PX29_j5-vv8_f7_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn-AgYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq-wsbKztLW2t7i5uru8vb6_wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t_g4eLj5OXm5-jp6uvs7e7v8PHy8_T19vf4-fr7_P3-_wABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj9AQUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpbXF1eX2BhYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp-goaKjpKWmp6ipqqusra6vsLGys7S1tre4ubq7vL2-v8DBwsPExcbHyMnKy8zNzs_Q0dLT1NXW19jZ2tvc3d7f4OHi4-Tl5ufo6err7O3u7_Dx8vP09fb3-Pn6-_z9_v8AAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl9gYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1-f4CBgoOEhYaHiImKi4yNjo-QkZKTlJWWl5iZmpucnZ6foKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr_AwcLDxMXGx8jJysvMzc7P0NHS09TV1tfY2drb3N3e3-Dh4uPk5ebn6Onq6-zt7u_w8fLz9PX29_j5-vv8_f7_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn-AgYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq-wsbKztLW2t7i5uru8vb6_wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t_g4eLj5OXm5-jp6uvs7e7v8PHy8_T19vf4-fr7_P3-_wABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj9AQUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpbXF1eX2BhYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp-goaKjpKWmp6ipqqusra6vsLGys7S1tre4ubq7vL2-v8DBwsPExcbHyMnKy8zNzs_Q0dLT1NXW19jZ2tvc3d7f4OHi4-Tl5ufo6err7O3u7_Dx8vP09fb3-Pn6-_z9_v8AAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl9gYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1-f4CBgoOEhYaHiImKi4yNjo-QkZKTlJWWl5iZmpucnZ6foKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr_AwcLDxMXGx8jJysvMzc7P0NHS09TV1tfY2drb3N3e3-Dh4uPk5ebn6Onq6-zt7u_w8fLz9PX29_j5-vv8_f7_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn-AgYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq-wsbKztLW2t7i5uru8vb6_wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t_g4eLj5OXm5-jp6uvs7e7v8PHy8_T19vf4-fr7_P3-",
+        "collapse_id": "a",
+        "priority": "normal",
+        "ttl_secs": 2419200,
+        "topic": "dev.pill.app.voip",
+        "sig": "DWlUT0b5gupjpDNXKCaqFhiZB0HLsEMVG7ZnYRG4A-lGoYs7h2KNBcYoEPsVZOogRtRwPeGMtl94qj4IoECRCQ"
+      }
+    }
+  ]
+}

@@ -14,10 +14,13 @@
 //!   hub's one connection.
 //! - [`close`]: close codes shared by the relay, hubs and devices.
 //! - [`origin`]: a relay's canonical origin, which a hub's proof is bound to.
+//! - [`push`]: a hub's signed request to wake a device through APNs or FCM
+//!   (`POST /v1/push/send`), carrying only an end-to-end encrypted envelope.
 //!
 //! The end-to-end encryption that keeps the relay blind lives in
 //! `pill-link-crypto`; the relay only ever moves the opaque bytes it makes.
-//! The full specification is `docs/protocol.md`.
+//! The full specification is `docs/protocol.md` (and `docs/push-protocol.md`
+//! for pushes).
 
 pub mod auth;
 pub mod close;
@@ -25,12 +28,16 @@ pub mod control;
 pub mod frame;
 pub mod ids;
 pub mod origin;
+pub mod push;
 
 pub use auth::{AuthError, AuthPolicy, Challenge, HubAuth};
 pub use control::{HubMessage, Limits, RelayMessage};
 pub use frame::{Frame, FrameError};
 pub use ids::{HubId, HubKey, IdError};
 pub use origin::{OriginError, canonical_origin, parse_origin};
+pub use push::{
+    PushEnvironment, PushError, PushParams, PushPriority, PushProvider, PushSendRequest, PushSendResponse, VerifiedPush,
+};
 
 /// The protocol version this crate speaks, in `v` fields.
 pub const PROTOCOL_VERSION: u8 = 1;

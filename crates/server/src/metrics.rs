@@ -42,6 +42,8 @@ counters! {
     write_timeouts_total: "Hubs or streams dropped because a write to them timed out.",
     ping_floods_total: "Connections or streams closed for pinging too often.",
     connections_refused_total: "TCP connections dropped at accept by the per-address cap.",
+    pushes_total: "Pushes a provider took.",
+    pushes_refused_total: "Pushes refused: bad requests, limits, or a provider's no.",
 }
 
 impl Metrics {

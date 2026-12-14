@@ -14,6 +14,8 @@
 //   - coarse buckets of frame and byte counts of forwarded ciphertext (counts
 //     and lengths only: frame contents are never read);
 //   - the ISO country Cloudflare assigns a request, on events that have one.
+// A push (`push_wake`, src/push.ts) adds nothing more: never the device
+// token, the provider, the ciphertext or its length.
 // Never: client addresses, raw hub ids, keys, challenges, nonces, payloads,
 // pairing fragments (`#k=…&t=…` never reaches a server anyway).
 //
@@ -24,7 +26,7 @@
 //
 // Pure: no Workers-only imports, so cf/test runs it in Node.
 
-/** Every event the relay may write. `push_wake` is reserved for a future push relay and not written yet. */
+/** Every event the relay may write. `push_wake` is written by the push relay (src/push.ts) once a provider took a push. */
 export type RelayEvent =
   | "hub_online"
   | "hub_heartbeat"

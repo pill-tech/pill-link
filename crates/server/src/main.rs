@@ -53,6 +53,8 @@ SETTINGS (environment):
     PILL_LINK_RATE_HUB_TAKEOVER      per minute[/burst] per hub (default 12/6)
     PILL_LINK_RATE_STATUS            per minute[/burst] per address (default 60/20)
     PILL_LINK_RATE_STREAM_OPEN       per minute[/burst] per address per hub, 10x per hub (default 600/120)
+    PILL_LINK_RATE_PUSH              per minute[/burst] per address, and per hub (default 120/30)
+    PILL_LINK_PUSH_TOPICS            APNs bundle ids a push may name, comma-separated (default dev.pill.app)
     PILL_LINK_HSTS_INCLUDE_SUBDOMAINS  1 adds includeSubDomains to HSTS (default 0)
     PILL_LINK_LOG_FORMAT             text (default) or json
     RUST_LOG                         log filter (default info)

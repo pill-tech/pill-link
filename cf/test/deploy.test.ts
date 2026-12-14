@@ -86,13 +86,30 @@ test("[env.production] repeats every binding the top level has", () => {
   );
   assert.deepEqual(normal(toml.arrays.get("durable_objects.bindings")), [{ name: '"HUB_RELAY"', class_name: '"HubRelay"' }]);
   assert.deepEqual(normal(toml.arrays.get("env.production.ratelimits")), normal(toml.arrays.get("ratelimits")));
-  assert.equal(toml.arrays.get("ratelimits")?.length, 4);
+  assert.equal(toml.arrays.get("ratelimits")?.length, 5);
+  assert.ok(
+    normal(toml.arrays.get("env.production.ratelimits")).some(
+      (r) => r.name === '"PUSH_LIMITER"' && r.namespace_id === '"7105"' && r.simple === "{limit=120,period=60}",
+    ),
+    "PUSH_LIMITER is bound in production too",
+  );
   assert.deepEqual(normal(toml.arrays.get("env.production.analytics_engine_datasets")), [
     { binding: '"RELAY_ANALYTICS"', dataset: '"pill_relay_analytics"' },
   ]);
   // Migrations are inherited: one list, at the top level, for both.
   assert.equal(toml.arrays.has("env.production.migrations"), false);
   assert.deepEqual(normal(toml.arrays.get("migrations")), [{ tag: '"v1"', new_sqlite_classes: '["HubRelay"]' }]);
+});
+
+test("push secrets are never committed: no APNs or FCM credentials in wrangler.toml", () => {
+  for (const table of ["vars", "env.production.vars"]) {
+    const vars = toml.tables.get(table)!;
+    for (const secret of ["APNS_KEY_P8", "APNS_KEY_ID", "APNS_TEAM_ID", "FCM_CLIENT_EMAIL", "FCM_PRIVATE_KEY", "FCM_PROJECT_ID"]) {
+      assert.equal(vars.has(secret), false, `${table}.${secret} is a secret`);
+    }
+  }
+  const source = readFileSync(new URL("../wrangler.toml", import.meta.url), "utf8");
+  assert.doesNotMatch(source, /BEGIN [A-Z ]*PRIVATE KEY/);
 });
 
 test("both deployments keep Workers Logs and invocation logs off", () => {

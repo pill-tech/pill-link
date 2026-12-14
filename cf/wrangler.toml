@@ -66,6 +66,21 @@ name = "PAIR_LIMITER"
 namespace_id = "7104"
 simple = { limit = 60, period = 60 }
 
+# POST /v1/push/send (src/push.ts): a hub's signed pushes, 120 a minute per
+# address and, separately, per hub.
+[[ratelimits]]
+name = "PUSH_LIMITER"
+namespace_id = "7105"
+simple = { limit = 120, period = 60 }
+
+# Push relay (docs/push-protocol.md): optional. Without the secrets below,
+# /v1/push/send answers 503 push_not_configured for that provider. Set them
+# with `npx wrangler secret put` (add `--env production` for pill.link):
+#   APNS_KEY_P8, APNS_KEY_ID, APNS_TEAM_ID           (an APNs auth key)
+#   FCM_CLIENT_EMAIL, FCM_PRIVATE_KEY, FCM_PROJECT_ID (a Firebase service account)
+# and, as a var, APNS_ALLOWED_TOPICS (comma-separated bundle ids; default
+# dev.pill.app).
+
 # Zero telemetry: no Workers Logs. Invocation logs would keep every request's
 # URL (full hub ids included) at Cloudflare for days.
 [observability]
@@ -115,6 +130,11 @@ simple = { limit = 60, period = 60 }
 name = "PAIR_LIMITER"
 namespace_id = "7104"
 simple = { limit = 60, period = 60 }
+
+[[env.production.ratelimits]]
+name = "PUSH_LIMITER"
+namespace_id = "7105"
+simple = { limit = 120, period = 60 }
 
 # Optional zero-knowledge metrics (src/metrics.ts, cf/README.md "Metrics"):
 # lifecycle points to Workers Analytics Engine, keyed by a peppered cohort

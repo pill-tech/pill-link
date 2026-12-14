@@ -10,6 +10,10 @@
 //   GET /v1/hub/{hub_id}/status    {"online":bool}, CORS *, no-store
 //   WS  /v1/hub/connect/{hub_id}   the hub
 //   WS  /v1/tunnel/{hub_id}        a device
+//   POST /v1/push/send             a hub's signed, end-to-end encrypted push to
+//                                  APNs or FCM (src/push.ts); stateless, nothing
+//                                  stored or logged (429 past PUSH_LIMITER)
+// Every other route answers GET and HEAD only.
 // The legacy /v1/hub/connect (no id) is refused with 400: a relay that
 // routes by id before reading a byte needs the id up front.
 
@@ -17,9 +21,13 @@ import { canonicalOrigin, isHubId } from "./auth.ts";
 import { addressKey, escapeHtml, json, percentEncode, relayOrigin, text, withSecurityHeaders } from "./http.ts";
 import { type Env, HubRelay } from "./hub_relay.ts";
 import { edgeCountry, emitHubMetric, isPairVisit, metricsEnabled, withEdgeCountry } from "./metrics.ts";
+import { handlePush, PUSH_PATH, type PushEnv } from "./push.ts";
 
 export { HubRelay };
 export type { Env };
+
+/** The Worker's bindings: the relay's, and the push relay's optional limiter and provider credentials. */
+type WorkerEnv = Env & PushEnv;
 
 const VERSION = "0.1.0";
 const ROOT_TEXT =
@@ -85,10 +93,12 @@ function stub(env: Env, hubId: string): DurableObjectStub<HubRelay> {
   return env.HUB_RELAY.get(env.HUB_RELAY.idFromName(hubId));
 }
 
-async function route(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+async function route(request: Request, env: WorkerEnv, ctx: ExecutionContext): Promise<Response> {
   const url = new URL(request.url);
   const path = url.pathname;
   const parts = path.split("/");
+  // The one route that takes a body: it answers 405 to anything but POST itself.
+  if (path === PUSH_PATH) return await handlePush(request, env, ctx);
   if (request.method !== "GET" && request.method !== "HEAD") return text("method not allowed\n", 405);
 
   if (path === "/") return text(ROOT_TEXT);
@@ -145,7 +155,7 @@ async function route(request: Request, env: Env, ctx: ExecutionContext): Promise
 }
 
 /** HTTPS: the request came in over it, or the public URL says the relay is only reached over it. */
-function overHttps(env: Env, request: Request): boolean {
+function overHttps(env: WorkerEnv, request: Request): boolean {
   const configured = env.PILL_LINK_PUBLIC_URL ? canonicalOrigin(env.PILL_LINK_PUBLIC_URL, false) : null;
   return new URL(request.url).protocol === "https:" || (configured?.startsWith("https://") ?? false);
 }
@@ -154,4 +164,4 @@ export default {
   async fetch(request, env, ctx): Promise<Response> {
     return withSecurityHeaders(await route(request, env, ctx), overHttps(env, request));
   },
-} satisfies ExportedHandler<Env>;
+} satisfies ExportedHandler<WorkerEnv>;
