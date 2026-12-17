@@ -313,7 +313,7 @@ fn respond_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Event, KIND_FINAL};
+    use crate::{Event, KIND_FINAL, KIND_MORE};
 
     fn pair() -> (Session, Session) {
         let hub = HubIdentity::generate();
