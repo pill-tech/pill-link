@@ -11,9 +11,13 @@
 // text "ping" is answered by setWebSocketAutoResponse. Alarms are one-shot:
 // a hub's auth timeout, a liveness probe of a hub that has been quiet when a
 // tunnel opens or its status is asked, and the expiry of its takeover
-// bucket. The one timer (the pump) runs only while bytes are in flight:
-// written to a socket and not yet drained (`bufferedAmount`), or waiting for
-// the hub's credit. An authenticated hub with idle tunnels costs nothing.
+// bucket. The pump's timer runs only while bytes are in flight: written to a
+// socket and not yet drained (`bufferedAmount`), or waiting for the hub's
+// credit. The other, which writes what traffic changed to the attachments,
+// runs only from inside a burst until it pauses for QUIET_MS. A pending timer
+// keeps an object from hibernating, and so billed: neither outlives the
+// traffic by more than a beat. An authenticated hub with idle tunnels costs
+// nothing.
 //
 // Backpressure, as the Rust relay. Hub → device: the hub's credit comes back
 // only as its bytes leave the device socket's buffer, so the hub never has
@@ -191,14 +195,21 @@ function grantAt(window: number): number {
   return window / 4;
 }
 /**
- * How long credit counters and liveness changed on the hot path may stay in memory only before they are written to
- * their sockets' attachments. Well under the ~10 s of quiet before an object hibernates, and the timer that writes
- * them keeps it awake until then: nothing is lost to a hibernation.
+ * The longest credit counters and liveness changed on the hot path may stay in memory only, while traffic never
+ * pauses, before they are written to their sockets' attachments. Well under the ~10 s of quiet before an object
+ * hibernates.
  */
-const FLUSH_MS = 2_000;
-/** The pump's fastest and slowest beat while bytes are in flight. */
+export const FLUSH_MS = 2_000;
+/**
+ * How long the hot path must pause before what it changed is written (`flush`). A pending timer keeps the object from
+ * hibernating, and an object that cannot hibernate is billed for its wall time (Durable Objects pricing): written as
+ * soon as traffic pauses, the object is billed for at most this much past its last frame, and for no more than this
+ * of each pause inside a transfer (a round trip waiting on the far side), not for FLUSH_MS of it.
+ */
+export const QUIET_MS = 50;
+/** The pump's fastest and slowest beat while bytes are in flight: also how late it may see the last of them drain. */
 const PUMP_MIN_MS = 5;
-const PUMP_MAX_MS = 250;
+const PUMP_MAX_MS = 64;
 
 /** A token bucket: `burst` at once, then one every `everyMs`. */
 export class Bucket {
@@ -404,12 +415,19 @@ export class HubRelay extends DurableObject<Env> {
   private hubId: string | undefined;
   /**
    * Each socket's attachment as this object knows it, the copy every lookup reads and every change is made on.
-   * Changes on the hot path (credit, counts, when the hub was heard) are only marked (`dirty`) and written by `flush`
-   * within FLUSH_MS; every other change is written at once (`save`). Lost to hibernation, read back from the sockets.
+   * Changes on the hot path (credit, counts, when the hub was heard) are written at once when they come after a pause
+   * (the first frame of a burst, a lone ping), else only marked (`dirty`) and written by `flush` once the burst
+   * pauses for QUIET_MS (within FLUSH_MS however long it lasts); every other change is written at once (`save`).
+   * Lost to hibernation, read back from the sockets.
    */
   private readonly atts = new WeakMap<WebSocket, Attachment>();
   private readonly dirty = new Set<WebSocket>();
   private flushTimer: ReturnType<typeof setTimeout> | undefined;
+  /** When the hot path last changed an attachment, and when the oldest change not yet written was made. */
+  private hotAt = Number.NEGATIVE_INFINITY;
+  private dirtySince = 0;
+  /** In the first event after a pause: its changes are written at once. */
+  private leading = false;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -443,11 +461,43 @@ export class HubRelay extends DurableObject<Env> {
     ws.serializeAttachment(att);
   }
 
-  /** Marks `att` changed on the hot path: written within FLUSH_MS (`flush`), never once per frame. */
+  /**
+   * Marks `att` changed on the hot path. After a pause of QUIET_MS (nothing marked, nothing waiting to be written) it is
+   * written at once, so a lone frame leaves no timer keeping the object up; inside a burst it waits for the burst to
+   * pause (`flush`), never written once per frame.
+   */
   private mark(ws: WebSocket, att: Attachment): void {
     this.atts.set(ws, att);
+    const now = Date.now();
+    if (!this.leading && now - this.hotAt >= QUIET_MS && this.flushTimer === undefined) {
+      // The first event after a pause: everything it changes (a frame touches the hub's attachment and a device's,
+      // some more than once) is written once, as the event ends, with no timer.
+      this.leading = true;
+      queueMicrotask(() => {
+        this.leading = false;
+        if (this.flushTimer === undefined) this.flush();
+      });
+    }
+    this.hotAt = now;
+    if (this.leading) {
+      this.dirty.add(ws);
+      return;
+    }
+    if (this.dirty.size === 0) this.dirtySince = now;
     this.dirty.add(ws);
-    this.flushTimer ??= setTimeout(() => this.flush(), FLUSH_MS);
+    this.flushTimer ??= setTimeout(() => this.flushWhenQuiet(), QUIET_MS);
+  }
+
+  /** The flush timer's beat: writes once the hot path has paused QUIET_MS, or FLUSH_MS after the oldest change. */
+  private flushWhenQuiet(): void {
+    this.flushTimer = undefined;
+    const now = Date.now();
+    const due = Math.min(this.hotAt + QUIET_MS, this.dirtySince + FLUSH_MS);
+    if (now < due && this.dirty.size > 0) {
+      this.flushTimer = setTimeout(() => this.flushWhenQuiet(), due - now);
+      return;
+    }
+    this.flush();
   }
 
   /** Writes every marked attachment. A socket already gone just drops its copy. */
