@@ -160,7 +160,16 @@ export function chacha20(key: Uint8Array, counter: number, nonce: Uint8Array, da
   const out = new Uint8Array(data.length);
   setState(key, counter | 0, nonce);
   xorStream(data, out, 0);
+  wipe();
   return out;
+}
+
+/** Lets go of the key words, the last block of keystream and the one-time key's r and s, kept in module scratch. */
+function wipe(): void {
+  STATE.fill(0);
+  BLOCK.fill(0);
+  R.fill(0);
+  PAD.fill(0);
 }
 
 // ---------------------------------------------------------------- Poly1305
@@ -390,6 +399,7 @@ export function poly1305(message: Uint8Array, key: Uint8Array): Uint8Array<Array
   polyMessage(message);
   const out = new Uint8Array(16);
   polyFinish(out, 0);
+  wipe();
   return out;
 }
 
@@ -435,6 +445,7 @@ export function seal(key: Uint8Array, nonce: Uint8Array, plaintext: Uint8Array, 
   setState(key, 1, nonce);
   xorStream(plaintext, out, 0);
   aeadTag(key, nonce, aad, out.subarray(0, n), out, n);
+  wipe();
   return out;
 }
 
@@ -449,9 +460,14 @@ export function open(key: Uint8Array, nonce: Uint8Array, sealed: Uint8Array, aad
   aeadTag(key, nonce, aad, ciphertext, EXPECTED, 0);
   let diff = 0;
   for (let i = 0; i < 16; i++) diff |= sealed[n + i]! ^ EXPECTED[i]!;
-  if (diff !== 0) return null;
+  EXPECTED.fill(0);
+  if (diff !== 0) {
+    wipe();
+    return null;
+  }
   const out = new Uint8Array(n);
   setState(key, 1, nonce);
   xorStream(ciphertext, out, 0);
+  wipe();
   return out;
 }

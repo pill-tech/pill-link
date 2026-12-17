@@ -354,8 +354,10 @@ A hub that knows only version 1 refuses a `PLK2` hello as malformed (4000,
 "handshake failed", before any reply); the device opens another stream
 with a `PLK1` hello. A hub may also answer a `PLK2` hello with a `PLK1`
 reply, signed for version 1, which the device takes as a version 1
-handshake. A relay can force version 1 by closing streams, never anything
-weaker. Through a relay, a `fragment` past 16 KiB also tells the device the
+handshake. A relay can therefore force version 1 without closing anything:
+it rewrites the `PLK2` hello to a `PLK1` one with the same `e_c`, and the
+hub's signed version 1 reply is taken (or it closes the stream as a
+version 1 hub would). It can never force anything weaker than version 1. Through a relay, a `fragment` past 16 KiB also tells the device the
 relay announced frames that large: pill.link's, which holds 4 MiB a stream.
 
 ### What the relay sees

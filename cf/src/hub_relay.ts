@@ -114,8 +114,14 @@ export const OPEN_WINDOW = 1024 * 1024;
  * it (1 → 4 MiB), within WINDOW_GROWTH per hub. A hub takes Window credit past its Open window (it only caps its sum).
  */
 export const MAX_STREAM_WINDOW = 4 * 1024 * 1024;
-/** What every stream's window may have grown past OPEN_WINDOW, together, per hub: never more than this is promised. */
+/**
+ * What the streams that move bytes may have grown past OPEN_WINDOW, together, per hub. A stream that has sent its device
+ * nothing for STREAM_IDLE_MS gives its growth back to it, and its window shrinks back to OPEN_WINDOW as its next grants
+ * withhold the excess (the hub may still hold that credit: what it sends with it is still taken).
+ */
 export const WINDOW_GROWTH = 8 * 1024 * 1024;
+/** How long a stream may send its device nothing before its window's growth goes back to the hub's budget. */
+export const STREAM_IDLE_MS = 10_000;
 
 /** What can be tuned per deployment; defaults are the Rust relay's. */
 export interface Config {
@@ -294,6 +300,13 @@ type DeviceAttachment = {
   dr: number;
   /** The hub's window on this stream: OPEN_WINDOW at first, grown while it moves (absent: OPEN_WINDOW). */
   w?: number;
+  /** When the hub last sent this stream's device anything (ms); absent: not since it opened. */
+  la?: number;
+  /**
+   * Window given back while the hub may still hold its credit (the stream went idle grown): data within it is still
+   * taken, and grants withhold it until it is paid off.
+   */
+  sh?: number;
   // Metrics only, set only while metrics are on.
   /** When the tunnel opened. */
   mo?: number;
@@ -448,6 +461,14 @@ export class HubRelay extends DurableObject<Env> {
     this.atts.set(ws, att);
     this.dirty.add(ws);
     this.flushTimer ??= setTimeout(() => this.flush(), FLUSH_MS);
+  }
+
+  /**
+   * Writes what is marked at once, the backstop timer cancelled, when nothing is in flight: no flow holds bytes and no
+   * pump beat is due. The object may hibernate right after a burst, never kept awake 2 s for its writes.
+   */
+  private flushIfIdle(): void {
+    if (this.dirty.size > 0 && this.flows.size === 0 && this.pumpTimer === undefined) this.flush();
   }
 
   /** Writes every marked attachment. A socket already gone just drops its copy. */
@@ -733,6 +754,7 @@ export class HubRelay extends DurableObject<Env> {
       this.onDeviceMessage(ws, att, message);
     }
     if (this.metrics) this.maybeHeartbeat();
+    this.flushIfIdle();
   }
 
   private async onAuth(ws: WebSocket, att: HubAttachment, message: string | ArrayBuffer): Promise<void> {
@@ -857,7 +879,7 @@ export class HubRelay extends DurableObject<Env> {
     const device = this.device(stream);
     if (!device) return;
     const cost = dataCost(payload.length);
-    if (device.att.ow + cost > windowOf(device.att)) return this.closeStream(stream, CODE.PROTOCOL, "data beyond the window");
+    if (device.att.ow + cost > windowOf(device.att) + (device.att.sh ?? 0)) return this.closeStream(stream, CODE.PROTOCOL, "data beyond the window");
     // Only what the hub itself has in flight to devices counts here: devices
     // flooding the other direction cannot end the hub's streams.
     if (this.heldToDevices + cost > MAX_HELD_TO_DEVICES) return this.closeStream(stream, CODE.LIMIT, "relay buffer full");
@@ -865,6 +887,7 @@ export class HubRelay extends DurableObject<Env> {
     device.att.ow += cost;
     if (this.metrics) countData(device.att, payload.length);
     const now = Date.now();
+    device.att.la = now;
     const flow = this.flow(stream, now);
     if (flow.inflight.length === 0) flow.progressAt = now;
     flow.inflight.push(payload.length);
@@ -1076,6 +1099,8 @@ export class HubRelay extends DurableObject<Env> {
     if (busy) {
       this.pumpDelay = progressed ? PUMP_MIN_MS : Math.min(this.pumpDelay * 2, PUMP_MAX_MS);
       this.pumpTimer = setTimeout(() => this.pump(), this.pumpDelay);
+    } else {
+      this.flushIfIdle();
     }
   }
 
@@ -1088,9 +1113,13 @@ export class HubRelay extends DurableObject<Env> {
     att.dr += cost;
     const window = windowOf(att);
     if (att.dr >= grantAt(window)) {
-      const bonus = this.growth(window);
+      // Window given back while idle is paid off first: that much of what drained is not granted again.
+      const withheld = Math.min(att.sh ?? 0, att.dr);
+      if (withheld > 0) att.sh = (att.sh ?? 0) - withheld;
+      const bonus = (att.sh ?? 0) > 0 ? 0 : this.growth(window, att);
+      const credit = att.dr - withheld + bonus;
       const hub = this.hub();
-      if (hub) safeSend(hub.ws, encode({ kind: "window", stream, credit: att.dr + bonus }));
+      if (hub && credit > 0) safeSend(hub.ws, encode({ kind: "window", stream, credit }));
       att.ow -= att.dr;
       att.dr = 0;
       if (bonus > 0) att.w = window + bonus;
@@ -1102,10 +1131,23 @@ export class HubRelay extends DurableObject<Env> {
    * How much a stream's window of `window` grows by at a grant: to four times its size, at most MAX_STREAM_WINDOW, and
    * only as far as the hub's WINDOW_GROWTH has room (what every open stream has grown past OPEN_WINDOW, together).
    */
-  private growth(window: number): number {
+  private growth(window: number, self: DeviceAttachment): number {
     if (window >= MAX_STREAM_WINDOW) return 0;
+    const now = Date.now();
     let grown = 0;
-    for (const d of this.openDevices()) grown += Math.max(0, windowOf(d.att) - OPEN_WINDOW);
+    for (const d of this.openDevices()) {
+      const over = windowOf(d.att) - OPEN_WINDOW;
+      if (over <= 0 || d.att === self) continue;
+      if (now - (d.att.la ?? d.att.at ?? 0) > STREAM_IDLE_MS) {
+        // Idle: its growth goes back to the budget, its window back to OPEN_WINDOW as its next grants pay it off.
+        d.att.sh = (d.att.sh ?? 0) + over;
+        d.att.w = OPEN_WINDOW;
+        this.mark(d.ws, d.att);
+        continue;
+      }
+      grown += over;
+    }
+    grown += Math.max(0, window - OPEN_WINDOW);
     return Math.max(0, Math.min(3 * window, MAX_STREAM_WINDOW - window, WINDOW_GROWTH - grown));
   }
 

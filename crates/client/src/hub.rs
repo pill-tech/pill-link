@@ -684,7 +684,8 @@ impl Reader {
             rx: FrameRx::Hub { rx, stream: handle },
             identity: self.identity.clone(),
             options: self.options.clone(),
-            max_fragment: relay_fragment(self.max_frame, window),
+            // Both ways: the Open window (hub → device) and welcome's (device → hub).
+            max_fragment: relay_fragment(self.max_frame, window.min(u32::try_from(self.recv_window).unwrap_or(u32::MAX))),
         };
         match self.incoming.try_send(pending) {
             Ok(()) => {}
@@ -733,7 +734,8 @@ pub struct PendingStream {
 
 /// The largest fragment a stream through a relay carries: a power of two
 /// from [`MIN_FRAGMENT`] to [`MAX_FRAGMENT_V2`] whose sealed frame fits the
-/// relay's `max_frame` and two of which fit the stream's opening `window`,
+/// relay's `max_frame` and two of which fit `window` (the smaller of the
+/// stream's Open window and welcome's, each way's credit),
 /// so the hub never waits on one frame's worth of credit. A relay that
 /// announces version 1's limits (17 KiB) gets version 1's fragments.
 fn relay_fragment(max_frame: usize, window: u32) -> usize {
@@ -920,6 +922,9 @@ mod tests {
         // Large frames, a small window: two frames must fit it.
         assert_eq!(relay_fragment(256 * 1024 + 64, 64 * 1024), MIN_FRAGMENT);
         assert_eq!(relay_fragment(256 * 1024 + 64, 300 * 1024), 128 * 1024);
+        // A relay with large frames whose welcome window is small (device → hub): that window bounds it too.
+        let (open, welcome): (u32, u64) = (4 * 1024 * 1024, 64 * 1024);
+        assert_eq!(relay_fragment(256 * 1024 + 64, open.min(u32::try_from(welcome).unwrap())), MIN_FRAGMENT);
         // A frame limit just under a power of two's sealed frame takes the one below.
         assert_eq!(relay_fragment(sealed_len(64 * 1024) - 1, 16 * 1024 * 1024), 32 * 1024);
     }

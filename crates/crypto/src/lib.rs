@@ -58,8 +58,10 @@
 //!
 //! A hub that knows only version 1 refuses a `PLK2` hello as malformed and
 //! closes the stream; the device then opens another with a `PLK1` hello.
-//! A relay can force that fallback by closing streams, never anything
-//! weaker than version 1.
+//! A relay can force version 1 without closing anything: it rewrites the
+//! `PLK2` hello to a `PLK1` one with the same `e_c`, and the hub's signed
+//! version 1 reply is taken (or it closes the stream, as a version 1 hub
+//! would). Never anything weaker than version 1.
 
 mod channel;
 mod handshake;
