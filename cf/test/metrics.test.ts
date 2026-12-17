@@ -479,10 +479,16 @@ async function relaySetup(t: TestContext, env: Record<string, unknown>) {
     get relay() {
       return relay;
     },
-    /** A fresh object over the same sockets and storage: what waking from hibernation looks like. */
+    /**
+     * A fresh object over the same sockets and storage: what waking from hibernation looks like. An object only
+     * hibernates once its timers are done, the one that writes what the hot path changed (`flush`) among them.
+     */
     hibernate: () => {
+      (relay as unknown as { flush(): void }).flush();
       relay = new HubRelay(ctx, fullEnv);
     },
+    /** Writes what the hot path changed to the attachments now, as the object's timer does within 2 s. */
+    flush: () => (relay as unknown as { flush(): void }).flush(),
     settle,
     tick: (ms: number) => t.mock.timers.tick(ms),
     /** Connects and authenticates the hub; its server-side socket. */
@@ -540,6 +546,7 @@ test("a hub's whole life: online, tunnels, throttled heartbeats across hibernati
   for (let i = 0; i < 3; i++) await s.relay.webSocketMessage(device, bytes(100));
   await s.relay.webSocketMessage(hub, hubData(1, 2000));
   assert.deepEqual(events(), ["hub_online", "tunnel_open"]);
+  s.flush();
   assert.deepEqual([att(device).mf, att(device).mb], [4, 2300], "counted by length, in the attachment");
 
   // Within 15 minutes: no heartbeat, however many messages.
