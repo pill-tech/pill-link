@@ -38,8 +38,9 @@ const relayModule = (await import(new URL("../src/hub_relay.ts", import.meta.url
   WINDOW_GROWTH: number;
   MAX_FRAME: number;
   STREAM_IDLE_MS: number;
+  PUMP_MAX_MS: number;
 };
-const { HubRelay, CODE, WINDOW, OPEN_WINDOW, MAX_STREAM_WINDOW, WINDOW_GROWTH, MAX_FRAME, STREAM_IDLE_MS } = relayModule;
+const { HubRelay, CODE, WINDOW, OPEN_WINDOW, MAX_STREAM_WINDOW, WINDOW_GROWTH, MAX_FRAME, STREAM_IDLE_MS, PUMP_MAX_MS } = relayModule;
 
 const FLUSH_MS = 2_000;
 const MiB = 1024 * 1024;
@@ -248,4 +249,21 @@ test("streams that went idle give their growth back: a later stream grows to 4 M
   assert.equal(MAX_STREAM_WINDOW - fits * dataCost(FRAG) + back, now.w);
   const grown = s.devices.map((d) => (s.att(d).w ?? OPEN_WINDOW) - OPEN_WINDOW).reduce((x, y) => x + y, 0);
   assert.ok(grown <= WINDOW_GROWTH, `${grown} grown in all`);
+});
+
+test("a pump waiting on a slow device sees its last bytes drain within PUMP_MAX_MS, writes at once, and stops", async (t) => {
+  const s = setup(t);
+  const device = s.devices[0]!;
+  assert.equal(PUMP_MAX_MS, 64);
+  device.unsent = 2 * FRAG;
+  await s.fromHub(1, FRAG);
+  await s.fromHub(1, FRAG);
+  // Nothing drains for a while: the pump backs off, never past PUMP_MAX_MS.
+  s.tick(2_000);
+  assert.notEqual(s.internals.pumpTimer, undefined);
+  device.unsent = 0;
+  s.tick(PUMP_MAX_MS);
+  assert.equal(s.internals.pumpTimer, undefined, "seen within one slowest beat, and stopped");
+  assert.equal(s.internals.flushTimer, undefined, "written at once: no timer left keeping the object up");
+  assert.deepEqual(s.hub.windows(), [2 * dataCost(FRAG) + 3 * OPEN_WINDOW]);
 });

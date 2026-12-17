@@ -126,7 +126,7 @@ function setup(t: TestContext) {
     PILL_LINK_WRITE_TIMEOUT_MS: String(WRITE_TIMEOUT_MS),
     PILL_LINK_IDLE_TIMEOUT_MS: String(IDLE_TIMEOUT_MS),
   });
-  /** Runs the pump for `ms`, in small steps (its beat backs off to 250 ms). */
+  /** Runs the pump for `ms`, in small steps (its beat backs off to PUMP_MAX_MS, 64 ms). */
   const run = (ms: number) => {
     for (let left = ms; left > 0; left -= 10) t.mock.timers.tick(10);
   };

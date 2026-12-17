@@ -182,7 +182,10 @@ export const MAX_QUEUED_PER_STREAM = 4 * 1024 * 1024;
 export const MAX_HELD_FROM_DEVICES = 12 * 1024 * 1024;
 /**
  * Hub → device: every stream's Open window and all the growth any may have had (WINDOW_GROWTH) fit 16 streams
- * sending at once, all in full; past that, only a hub with more than 16 streams in full flight is refused.
+ * sending at once, all in full; past that, only a hub with more than 16 streams in full flight is refused. Growth an
+ * idle stream gave back (`sh`) may still be spent by the hub while another stream grows into it, so for a moment a hub
+ * may hold more than WINDOW_GROWTH grown in flight: this is then a cap on memory, not a promise (the frame past it
+ * ends its stream with 4029, "relay buffer full"), as for 16 streams in full flight.
  */
 export const MAX_HELD_TO_DEVICES = 16 * OPEN_WINDOW + WINDOW_GROWTH;
 /**
@@ -202,9 +205,12 @@ function grantAt(window: number): number {
  * them keeps it awake until then: nothing is lost to a hibernation.
  */
 const FLUSH_MS = 2_000;
-/** The pump's fastest and slowest beat while bytes are in flight. */
-const PUMP_MIN_MS = 5;
-const PUMP_MAX_MS = 250;
+/**
+ * The pump's fastest and slowest beat while bytes are in flight. The slowest is also how late it may see the last of
+ * them drain, and so how long its timer (which keeps the object from hibernating, and billed) may outlive them.
+ */
+export const PUMP_MIN_MS = 5;
+export const PUMP_MAX_MS = 64;
 
 /** A token bucket: `burst` at once, then one every `everyMs`. */
 export class Bucket {

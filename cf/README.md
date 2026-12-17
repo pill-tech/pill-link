@@ -43,6 +43,8 @@ An authenticated hub with idle tunnels lets its object hibernate, and nothing wa
   status is asked), and the expiry of the hub's takeover bucket about 30 s after it last connected.
   The pump runs only while bytes are in flight: unsent in a socket's buffer (`bufferedAmount`), or
   waiting for the hub's credit; credit for what drained at once goes back with the frame itself.
+  Its beat backs off to 64 ms at most, so its timer (which keeps the object from hibernating, and
+  so billed) outlives the last bytes' drain by at most that.
 
 So the bill is requests and messages actually relayed, not connected time.
 
