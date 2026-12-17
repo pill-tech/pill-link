@@ -61,10 +61,10 @@ test("with no tuning set, config() gives the Rust relay's defaults", () => {
   assert.deepEqual(config({}), DEFAULTS);
 });
 
-test("welcome announces the production limits", () => {
+test("welcome announces the production limits: 256 KiB fragments (PLK2) and a 4 MiB window", () => {
   assert.deepEqual(limits(config({})), {
-    max_frame: 17 * 1024,
-    window: 64 * 1024,
+    max_frame: 256 * 1024 + 64,
+    window: 4 * 1024 * 1024,
     max_streams: 256,
     ping_interval_ms: 20_000,
     idle_timeout_ms: 300_000,
