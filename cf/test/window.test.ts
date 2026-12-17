@@ -1,7 +1,8 @@
 // The hot path: what a frame costs this object, and how fast credit comes back.
 //
-// - No attachment is written per frame: credit and counts changed by traffic are written once, within FLUSH_MS, and
-//   always before the object could hibernate (its timer keeps it awake until then).
+// - No attachment is written per frame: credit and counts changed by traffic are written at once by the first event
+//   after a pause (so a lone frame leaves no timer keeping the object up, and billed), then once each time the burst
+//   pauses for QUIET_MS (within FLUSH_MS however long it runs), always before the object could hibernate.
 // - Credit for what drained to a device goes back as the hub's frame is forwarded, not a pump beat later, and no
 //   pump runs while nothing is left in flight.
 // - A stream's hub → device window starts at OPEN_WINDOW and grows fourfold at a grant, up to MAX_STREAM_WINDOW,
@@ -38,10 +39,10 @@ const relayModule = (await import(new URL("../src/hub_relay.ts", import.meta.url
   WINDOW_GROWTH: number;
   MAX_FRAME: number;
   STREAM_IDLE_MS: number;
+  FLUSH_MS: number;
+  QUIET_MS: number;
 };
-const { HubRelay, CODE, WINDOW, OPEN_WINDOW, MAX_STREAM_WINDOW, WINDOW_GROWTH, MAX_FRAME, STREAM_IDLE_MS } = relayModule;
-
-const FLUSH_MS = 2_000;
+const { HubRelay, CODE, WINDOW, OPEN_WINDOW, MAX_STREAM_WINDOW, WINDOW_GROWTH, MAX_FRAME, STREAM_IDLE_MS, FLUSH_MS, QUIET_MS } = relayModule;
 const MiB = 1024 * 1024;
 
 class FakeSocket {
@@ -127,7 +128,7 @@ test("limits: 256 KiB fragments fit a frame; the Open window holds two; WINDOW k
   assert.equal(MAX_STREAM_WINDOW, 4 * MiB);
 });
 
-test("no attachment is written per frame while bytes are in flight; once nothing is, all of it at once, no timer left", async (t) => {
+test("no attachment is written per frame while bytes are in flight; once the pump finds none, all of it at once, no timer left", async (t) => {
   const s = setup(t);
   const device = s.devices[0]!;
   // The device reads slowly: bytes stay in flight, the pump watches them.
@@ -136,15 +137,15 @@ test("no attachment is written per frame while bytes are in flight; once nothing
     await s.fromHub(1, 16 * 1024);
     await s.fromDevice(device, 16 * 1024);
   }
-  assert.equal(s.writes(), 0, "100 frames in flight, no attachment written");
+  assert.equal(s.writes(), 2, "100 frames in flight: only the first, after a pause, wrote the hub's and the device's");
   assert.equal(device.sent.length, 50);
   assert.equal(s.hub.frames().filter((f) => f.kind === "data").length, 50);
-  assert.notEqual(s.internals.flushTimer, undefined, "the backstop is armed while bytes are in flight");
+  assert.notEqual(s.internals.flushTimer, undefined, "the burst's changes wait while bytes are in flight");
   // It drains: the pump hands the credit back, finds nothing in flight, and writes at once.
   device.unsent = 0;
   s.tick(10);
   assert.equal(s.internals.pumpTimer, undefined, "nothing in flight: no pump");
-  assert.equal(s.writes(), 2, "the hub's and the device's, once each");
+  assert.equal(s.writes(), 4, "the hub's and the device's, once each, as the pump stopped");
   assert.equal(s.internals.flushTimer, undefined, "written at once: no timer keeps the object awake");
   const att = s.att(device) as { cr: number; ow: number; dr: number; w: number };
   assert.equal(att.cr, WINDOW - 50 * dataCost(16 * 1024));
@@ -153,15 +154,51 @@ test("no attachment is written per frame while bytes are in flight; once nothing
   assert.equal(granted, 50 * dataCost(16 * 1024) - att.dr + (att.w - OPEN_WINDOW), "the rest went back, with the growth");
 });
 
-test("a burst that drains at once is written as it ends: the object is never kept awake for its writes", async (t) => {
+test("a burst that drains at once (nothing for the pump) is written once it pauses, never once per frame, kept up QUIET_MS at most", async (t) => {
   const s = setup(t);
   const device = s.devices[0]!;
-  await s.fromHub(1, 16 * 1024);
-  await s.fromDevice(device, 16 * 1024);
-  assert.equal(s.internals.flushTimer, undefined, "no backstop left pending");
+  for (let i = 0; i < 20; i++) {
+    await s.fromHub(1, 16 * 1024);
+    await s.fromDevice(device, 16 * 1024);
+  }
   assert.equal(s.internals.pumpTimer, undefined);
-  assert.ok(s.writes() > 0, "written as the burst ended");
-  assert.equal(s.att(device).cr, WINDOW - dataCost(16 * 1024));
+  assert.equal(s.writes(), 2, "the first event's, after a pause; none per frame since");
+  s.tick(QUIET_MS);
+  assert.equal(s.internals.flushTimer, undefined, "no timer left pending");
+  assert.equal(s.writes(), 4);
+  assert.equal(s.att(device).cr, WINDOW - 20 * dataCost(16 * 1024));
+});
+
+test("a lone frame after a pause is written as it goes and leaves no timer behind", async (t) => {
+  const s = setup(t);
+  const device = s.devices[0]!;
+  await s.fromDevice(device, 100);
+  assert.equal(s.writes(), 1, "the device's credit, at once");
+  assert.equal(s.internals.flushTimer, undefined);
+  assert.equal(s.internals.pumpTimer, undefined);
+  s.tick(QUIET_MS);
+  await s.fromHub(1, 100);
+  assert.equal(s.writes(), 3, "the hub's liveness and the device's window, at once again");
+  assert.equal(s.internals.flushTimer, undefined, "nothing keeps the object from hibernating");
+  assert.equal(s.att(device).cr, WINDOW - dataCost(100));
+});
+
+test("a burst that never pauses is still written every FLUSH_MS, and its last changes QUIET_MS after it ends", async (t) => {
+  const s = setup(t);
+  const device = s.devices[0]!;
+  await s.fromDevice(device, 100);
+  const first = s.writes();
+  const step = QUIET_MS / 2;
+  for (let at = 0; at < FLUSH_MS + step; at += step) {
+    s.tick(step);
+    await s.fromDevice(device, 100);
+  }
+  assert.equal(s.writes(), first + 1, "one write of the device's, FLUSH_MS into the burst");
+  const sent = s.hub.frames().filter((f) => f.kind === "data").length;
+  s.tick(QUIET_MS);
+  assert.equal(s.writes(), first + 2, "and its last changes once it paused");
+  assert.equal(s.att(device).cr, WINDOW - sent * dataCost(100), "what was written is what was spent");
+  assert.equal(s.internals.flushTimer, undefined);
 });
 
 test("credit for what drained goes back with the hub's frame: no pump beat, no pump left running", async (t) => {

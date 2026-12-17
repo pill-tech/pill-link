@@ -32,9 +32,15 @@ An authenticated hub with idle tunnels lets its object hibernate, and nothing wa
 - Connection state (hub challenge and auth state, next stream id; each tunnel's id and credit in
   both directions) lives in each socket's `serializeAttachment` (tens of bytes, well under the
   16 KiB limit), so it survives hibernation. What traffic changes (credit, counts, when the hub was
-  last heard) is kept in memory and written within 2 s, never once per frame: the one-shot timer
-  that writes it keeps the object awake until then, so nothing is lost to a hibernation. Opens,
-  closes and auth are written at once.
+  last heard) is never written once per frame. The first event after a pause writes what it
+  changed as it ends, with no timer, so a lone frame (an open app's chatter) leaves the object
+  free to hibernate at once. Inside a burst the changes wait in memory until it pauses for 50 ms
+  (`QUIET_MS`), or 2 s (`FLUSH_MS`) into one that never does (a burst the pump watched is written
+  the moment it finds nothing left in flight); the one-shot timer that writes them
+  keeps the object awake until then, so nothing is lost to a hibernation. A pending timer is
+  billed duration, so a short one matters: the object is billed for at most 50 ms past a burst,
+  and for at most 50 ms of each pause inside one (a far side's round trip), not for 2 s of it.
+  Opens, closes and auth are written at once.
 - The hub's heartbeat is an RFC 6455 ping; the edge answers it with a pong without waking the
   object. Browsers can send the text `ping`; `setWebSocketAutoResponse` answers `pong` the same
   way.
@@ -43,6 +49,8 @@ An authenticated hub with idle tunnels lets its object hibernate, and nothing wa
   status is asked), and the expiry of the hub's takeover bucket about 30 s after it last connected.
   The pump runs only while bytes are in flight: unsent in a socket's buffer (`bufferedAmount`), or
   waiting for the hub's credit; credit for what drained at once goes back with the frame itself.
+  Its beat backs off to 64 ms at most, so it sees the last bytes drain (and lets the object go)
+  within 64 ms.
 
 So the bill is requests and messages actually relayed, not connected time.
 
