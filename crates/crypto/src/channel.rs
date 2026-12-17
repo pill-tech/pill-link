@@ -1,10 +1,11 @@
 //! Sealing and opening frames once a handshake is done, and splitting
 //! messages into frames.
 
+use aes_gcm::Aes256Gcm;
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
 
-use crate::{CryptoError, KIND_CLOSE, KIND_FINAL, KIND_MORE, MAGIC, MAX_FRAGMENT, TAG_LEN};
+use crate::{CryptoError, KIND_CLOSE, KIND_FINAL, KIND_MORE, MAGIC, MAGIC_V2, MAX_FRAGMENT, TAG_LEN};
 
 fn nonce(counter: u64) -> Nonce {
     let mut bytes = [0u8; 12];
@@ -12,23 +13,89 @@ fn nonce(counter: u64) -> Nonce {
     Nonce::from(bytes)
 }
 
+/// Which version a session speaks: its AEAD, its associated data and its
+/// fragment size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Suite {
+    /// `PLK1`: ChaCha20-Poly1305, 16 KiB fragments.
+    V1,
+    /// `PLK2`: AES-256-GCM, fragments of the size the handshake agreed.
+    V2 {
+        /// The most plaintext one frame carries.
+        fragment: usize,
+    },
+}
+
+impl Suite {
+    /// The most plaintext one frame carries.
+    pub fn max_fragment(self) -> usize {
+        match self {
+            Suite::V1 => MAX_FRAGMENT,
+            Suite::V2 { fragment } => fragment,
+        }
+    }
+
+    fn aad(self) -> &'static [u8] {
+        match self {
+            Suite::V1 => MAGIC,
+            Suite::V2 { .. } => MAGIC_V2,
+        }
+    }
+}
+
+enum Cipher {
+    ChaCha(ChaCha20Poly1305),
+    Aes(Box<Aes256Gcm>),
+}
+
+impl Cipher {
+    fn new(suite: Suite, key: &[u8; 32]) -> Self {
+        match suite {
+            Suite::V1 => Cipher::ChaCha(ChaCha20Poly1305::new(key.into())),
+            Suite::V2 { .. } => Cipher::Aes(Box::new(Aes256Gcm::new(key.into()))),
+        }
+    }
+
+    fn encrypt(&self, nonce: &Nonce, payload: Payload<'_, '_>) -> Result<Vec<u8>, chacha20poly1305::aead::Error> {
+        match self {
+            Cipher::ChaCha(c) => c.encrypt(nonce, payload),
+            Cipher::Aes(c) => c.encrypt(nonce, payload),
+        }
+    }
+
+    fn decrypt(&self, nonce: &Nonce, payload: Payload<'_, '_>) -> Result<Vec<u8>, chacha20poly1305::aead::Error> {
+        match self {
+            Cipher::ChaCha(c) => c.decrypt(nonce, payload),
+            Cipher::Aes(c) => c.decrypt(nonce, payload),
+        }
+    }
+}
+
 /// Seals frames in one direction.
 pub struct Sealer {
-    cipher: ChaCha20Poly1305,
+    cipher: Cipher,
+    suite: Suite,
     counter: u64,
 }
 
 impl Sealer {
-    fn new(key: &[u8; 32]) -> Self {
+    fn new(suite: Suite, key: &[u8; 32]) -> Self {
         Self {
-            cipher: ChaCha20Poly1305::new(key.into()),
+            cipher: Cipher::new(suite, key),
+            suite,
             counter: 0,
         }
     }
 
-    /// Seals one frame: `kind` and `data` (at most [`MAX_FRAGMENT`] bytes).
+    /// The most plaintext one frame carries.
+    pub fn max_fragment(&self) -> usize {
+        self.suite.max_fragment()
+    }
+
+    /// Seals one frame: `kind` and `data` (at most [`Self::max_fragment`]
+    /// bytes).
     pub fn seal(&mut self, kind: u8, data: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        if data.len() > MAX_FRAGMENT {
+        if data.len() > self.suite.max_fragment() {
             return Err(CryptoError::TooLarge);
         }
         if self.counter == u64::MAX {
@@ -44,7 +111,7 @@ impl Sealer {
                 &nonce(self.counter),
                 Payload {
                     msg: plaintext.as_slice(),
-                    aad: MAGIC,
+                    aad: self.suite.aad(),
                 },
             )
             .map_err(|_| CryptoError::TooLarge)?;
@@ -61,18 +128,25 @@ impl Sealer {
 /// Opens frames in one direction. The first frame that fails to open ends
 /// it: every later frame is refused too.
 pub struct Opener {
-    cipher: ChaCha20Poly1305,
+    cipher: Cipher,
+    suite: Suite,
     counter: u64,
     dead: bool,
 }
 
 impl Opener {
-    fn new(key: &[u8; 32]) -> Self {
+    fn new(suite: Suite, key: &[u8; 32]) -> Self {
         Self {
-            cipher: ChaCha20Poly1305::new(key.into()),
+            cipher: Cipher::new(suite, key),
+            suite,
             counter: 0,
             dead: false,
         }
+    }
+
+    /// The most plaintext one frame carries.
+    pub fn max_fragment(&self) -> usize {
+        self.suite.max_fragment()
     }
 
     /// Opens one frame, answering its kind and data.
@@ -84,11 +158,15 @@ impl Opener {
             self.dead = true;
             return Err(CryptoError::NonceExhausted);
         }
+        if sealed.len() > 1 + self.suite.max_fragment() + TAG_LEN {
+            self.dead = true;
+            return Err(CryptoError::TooLarge);
+        }
         let Ok(mut plaintext) = self.cipher.decrypt(
             &nonce(self.counter),
             Payload {
                 msg: sealed,
-                aad: MAGIC,
+                aad: self.suite.aad(),
             },
         ) else {
             self.dead = true;
@@ -113,15 +191,31 @@ pub struct Session {
     sealer: Sealer,
     opener: Opener,
     session_id: [u8; 16],
+    suite: Suite,
 }
 
 impl Session {
     pub(crate) fn new(send_key: &[u8; 32], recv_key: &[u8; 32], session_id: [u8; 16]) -> Self {
+        Self::with_suite(Suite::V1, send_key, recv_key, session_id)
+    }
+
+    pub(crate) fn with_suite(suite: Suite, send_key: &[u8; 32], recv_key: &[u8; 32], session_id: [u8; 16]) -> Self {
         Self {
-            sealer: Sealer::new(send_key),
-            opener: Opener::new(recv_key),
+            sealer: Sealer::new(suite, send_key),
+            opener: Opener::new(suite, recv_key),
             session_id,
+            suite,
         }
+    }
+
+    /// The version this session speaks.
+    pub fn suite(&self) -> Suite {
+        self.suite
+    }
+
+    /// The most plaintext one frame carries, either way.
+    pub fn max_fragment(&self) -> usize {
+        self.suite.max_fragment()
     }
 
     /// 16 bytes both ends share and nobody else knows: the same on the
@@ -167,8 +261,9 @@ impl MessageSealer {
         if message.is_empty() {
             return Ok(vec![self.sealer.seal(KIND_FINAL, &[])?]);
         }
-        let mut frames = Vec::with_capacity(message.len().div_ceil(MAX_FRAGMENT));
-        let mut chunks = message.chunks(MAX_FRAGMENT).peekable();
+        let fragment = self.sealer.max_fragment();
+        let mut frames = Vec::with_capacity(message.len().div_ceil(fragment));
+        let mut chunks = message.chunks(fragment).peekable();
         while let Some(chunk) = chunks.next() {
             let kind = if chunks.peek().is_some() { KIND_MORE } else { KIND_FINAL };
             frames.push(self.sealer.seal(kind, chunk)?);

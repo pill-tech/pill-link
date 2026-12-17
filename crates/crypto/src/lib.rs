@@ -33,6 +33,33 @@
 //! sizes and timing of frames. It cannot read, change, reorder, drop
 //! without detection, or forge a single byte, and it cannot pose as the
 //! hub without the hub's private key.
+//!
+//! ## Version 2 (`PLK2`)
+//!
+//! A device may offer version 2 instead, for hardware AES and larger
+//! fragments:
+//!
+//! ```text
+//! device → hub   HELLO = "PLK2" || 0x01 || e_c || max_fragment (u32 BE)       (41 bytes)
+//! hub → device   REPLY = "PLK2" || 0x02 || e_h || fragment (u32 BE) || sig   (105 bytes)
+//!
+//! th   = SHA-256("pill-link/v2/e2e-transcript" || hub_key || HELLO || e_h || fragment)
+//! sig  = Ed25519(hub's key, "pill-link/v2/e2e-signature" || th)
+//! c2h, h2c, sid as version 1, with "pill-link/v2 c2h", "pill-link/v2 h2c", "pill-link/v2 sid"
+//! ```
+//!
+//! `max_fragment` is the most plaintext the device takes in one frame;
+//! the hub answers the `fragment` both ends use: at most that, at most
+//! what its way to the device carries (a relay's `max_frame`), and at
+//! least [`MIN_FRAGMENT`]. Frames are then `AES-256-GCM(key, nonce, aad =
+//! "PLK2", kind || data)`, nonces and kinds as version 1. The whole hello
+//! and the hub's choice are under the signature: a relay cannot change
+//! either without the device seeing a bad signature.
+//!
+//! A hub that knows only version 1 refuses a `PLK2` hello as malformed and
+//! closes the stream; the device then opens another with a `PLK1` hello.
+//! A relay can force that fallback by closing streams, never anything
+//! weaker than version 1.
 
 mod channel;
 mod handshake;
@@ -41,8 +68,13 @@ mod identity;
 #[cfg(test)]
 mod vectors;
 
-pub use channel::{Event, MessageOpener, MessageSealer, Opener, Sealer, Session};
-pub use handshake::{Initiator, respond, respond_with_secret};
+pub use channel::{Event, MessageOpener, MessageSealer, Opener, Sealer, Session, Suite};
+pub use handshake::{Initiator, respond, respond_limited, respond_limited_with_secret, respond_with_secret};
+
+/// The largest sealed frame for fragments of `fragment` bytes.
+pub const fn sealed_len(fragment: usize) -> usize {
+    1 + fragment + TAG_LEN
+}
 pub use identity::HubIdentity;
 
 /// The first four bytes of every handshake message, and the AEAD's
@@ -52,6 +84,19 @@ pub const MAGIC: &[u8; 4] = b"PLK1";
 pub const HELLO_LEN: usize = 37;
 /// Length of the hub's reply.
 pub const REPLY_LEN: usize = 101;
+/// [`MAGIC`] of version 2 (AES-256-GCM, a fragment size agreed in the
+/// handshake).
+pub const MAGIC_V2: &[u8; 4] = b"PLK2";
+/// Length of a version 2 hello.
+pub const HELLO_V2_LEN: usize = 41;
+/// Length of a version 2 reply.
+pub const REPLY_V2_LEN: usize = 105;
+/// The smallest fragment version 2 agrees: version 1's.
+pub const MIN_FRAGMENT: usize = MAX_FRAGMENT;
+/// The largest fragment version 2 agrees.
+pub const MAX_FRAGMENT_V2: usize = 256 * 1024;
+/// The largest sealed frame of version 2.
+pub const MAX_SEALED_V2: usize = 1 + MAX_FRAGMENT_V2 + TAG_LEN;
 /// Bytes the AEAD adds to each frame.
 pub const TAG_LEN: usize = 16;
 /// The most plaintext one frame carries. Longer messages are split.

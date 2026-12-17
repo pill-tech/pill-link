@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use pill_link_crypto::{DEFAULT_MAX_MESSAGE, HubIdentity, MAX_SEALED, respond};
+use pill_link_crypto::{DEFAULT_MAX_MESSAGE, HubIdentity, MAX_FRAGMENT_V2, MAX_SEALED, MIN_FRAGMENT, respond_limited, sealed_len};
 use pill_link_protocol::auth::decode_challenge;
 use pill_link_protocol::frame::data_cost;
 use pill_link_protocol::{Frame, HubId, HubMessage, Limits, PROTOCOL_VERSION, RelayMessage, close, unix_ms};
@@ -334,6 +334,7 @@ impl HubConnection {
             identity,
             options,
             recv_window: u64::from(welcome.limits.window),
+            max_frame: welcome.limits.max_frame as usize,
             ended: ended_tx,
             base,
             last_seen,
@@ -534,6 +535,8 @@ struct Reader {
     identity: Arc<HubIdentity>,
     options: HubOptions,
     recv_window: u64,
+    /// The relay's largest Data payload (`welcome`'s `max_frame`).
+    max_frame: usize,
     ended: Arc<watch::Sender<Option<Disconnect>>>,
     base: Instant,
     last_seen: Arc<AtomicU64>,
@@ -681,6 +684,7 @@ impl Reader {
             rx: FrameRx::Hub { rx, stream: handle },
             identity: self.identity.clone(),
             options: self.options.clone(),
+            max_fragment: relay_fragment(self.max_frame, window),
         };
         match self.incoming.try_send(pending) {
             Ok(()) => {}
@@ -723,6 +727,23 @@ pub struct PendingStream {
     rx: FrameRx,
     identity: Arc<HubIdentity>,
     options: HubOptions,
+    /// The largest fragment a version 2 device may agree on this stream.
+    max_fragment: usize,
+}
+
+/// The largest fragment a stream through a relay carries: a power of two
+/// from [`MIN_FRAGMENT`] to [`MAX_FRAGMENT_V2`] whose sealed frame fits the
+/// relay's `max_frame` and two of which fit the stream's opening `window`,
+/// so the hub never waits on one frame's worth of credit. A relay that
+/// announces version 1's limits (17 KiB) gets version 1's fragments.
+fn relay_fragment(max_frame: usize, window: u32) -> usize {
+    let mut fragment = MAX_FRAGMENT_V2;
+    while fragment > MIN_FRAGMENT
+        && (sealed_len(fragment) > max_frame || 2 * data_cost(sealed_len(fragment)) > u64::from(window))
+    {
+        fragment /= 2;
+    }
+    fragment
 }
 
 impl PendingStream {
@@ -746,7 +767,7 @@ impl PendingStream {
                 });
             }
         };
-        let (session, reply) = match respond(&self.identity, &hello) {
+        let (session, reply) = match respond_limited(&self.identity, &hello, self.max_fragment) {
             Ok(done) => done,
             Err(err) => {
                 self.tx.close(close::PROTOCOL, "handshake failed").await;
@@ -888,6 +909,19 @@ mod tests {
         };
         assert_eq!((a.len(), b.len()), (8, 8));
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn a_relays_limits_bound_the_fragment_a_device_may_agree() {
+        // Version 1's limits (the Rust relay, an older Cloudflare relay): version 1's fragment.
+        assert_eq!(relay_fragment(17 * 1024, 64 * 1024), MIN_FRAGMENT);
+        // The Cloudflare relay's 256 KiB + 64 frames and 1 MiB Open window: the largest.
+        assert_eq!(relay_fragment(256 * 1024 + 64, 1024 * 1024), MAX_FRAGMENT_V2);
+        // Large frames, a small window: two frames must fit it.
+        assert_eq!(relay_fragment(256 * 1024 + 64, 64 * 1024), MIN_FRAGMENT);
+        assert_eq!(relay_fragment(256 * 1024 + 64, 300 * 1024), 128 * 1024);
+        // A frame limit just under a power of two's sealed frame takes the one below.
+        assert_eq!(relay_fragment(sealed_len(64 * 1024) - 1, 16 * 1024 * 1024), 32 * 1024);
     }
 
     #[test]

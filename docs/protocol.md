@@ -328,10 +328,41 @@ default). A stream whose transport ends without a `CLOSE` was **cut**, and
 the receiver reports it as an error, never as a clean end. A sender stops at
 2^64 − 1 frames.
 
+### Version 2 (`PLK2`): AES-256-GCM and larger fragments
+
+A device may offer version 2 in its hello instead:
+
+```text
+device → hub   HELLO = "PLK2" ‖ 0x01 ‖ e_c ‖ max_fragment (u32)              (41 bytes)
+hub → device   REPLY = "PLK2" ‖ 0x02 ‖ e_h ‖ fragment (u32) ‖ sig           (105 bytes)
+```
+
+- `max_fragment` is the most `data` per frame the device takes (16 KiB to
+  256 KiB). The hub answers `fragment`: at most that, at most what its way to
+  the device carries (through a relay, the largest power of two from 16 KiB
+  to 256 KiB whose sealed frame fits `max_frame` and two of which fit the
+  stream's window; straight to the hub, 256 KiB), at least 16 KiB.
+- `th = SHA-256("pill-link/v2/e2e-transcript" ‖ hub_key ‖ HELLO ‖ e_h ‖ fragment)`:
+  the whole hello (the offer with it) and the hub's choice are signed, so a
+  relay changing either is a bad signature.
+- `sig`, `dh` and the keys as version 1, with `pill-link/v2/…` in every
+  label.
+- Frames: `AES-256-GCM(key, nonce, aad = "PLK2", kind ‖ data)`, the nonce and
+  kinds as version 1, `data` at most `fragment` bytes either way.
+
+A hub that knows only version 1 refuses a `PLK2` hello as malformed (4000,
+"handshake failed", before any reply); the device opens another stream
+with a `PLK1` hello. A hub may also answer a `PLK2` hello with a `PLK1`
+reply, signed for version 1, which the device takes as a version 1
+handshake. A relay can force version 1 by closing streams, never anything
+weaker. Through a relay, a `fragment` past 16 KiB also tells the device the
+relay announced frames that large: pill.link's, which holds 4 MiB a stream.
+
 ### What the relay sees
 
-The two ephemeral public keys, the signature, the `hub_id`, and the sizes
-and timing of frames. Nothing else.
+The two ephemeral public keys, the signature, the `hub_id`, the fragment
+size a version 2 stream agreed, and the sizes and timing of frames. Nothing
+else.
 
 ## Pairing links
 
