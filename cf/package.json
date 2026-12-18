@@ -9,7 +9,7 @@
     "node": ">=22.18"
   },
   "scripts": {
-    "test": "node --experimental-strip-types --no-warnings --test test/frame.test.ts test/auth.test.ts test/http.test.ts test/buffered.test.ts test/config.test.ts test/deploy.test.ts test/probe.test.ts test/address.test.ts test/pending.test.ts test/metrics.test.ts test/streams.test.ts test/held.test.ts test/window.test.ts test/index.test.ts test/push.test.ts",
+    "test": "node --experimental-strip-types --no-warnings --test test/frame.test.ts test/auth.test.ts test/http.test.ts test/buffered.test.ts test/config.test.ts test/deploy.test.ts test/probe.test.ts test/address.test.ts test/pending.test.ts test/metrics.test.ts test/streams.test.ts test/held.test.ts test/window.test.ts test/index.test.ts test/push.test.ts test/well_known.test.ts",
     "typecheck": "tsc -p . && tsc -p tsconfig.test.json",
     "dev": "wrangler dev",
     "build": "wrangler deploy --dry-run --outdir dist",

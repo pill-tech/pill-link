@@ -10,7 +10,7 @@ speak the same protocol to the same clients.
 
 ```text
              ┌─────────────── Worker (stateless, every edge) ───────────────┐
- browser ──► │ /, /healthz, /pair/{id}: answered here                       │
+ browser ──► │ /, /healthz, /pair/{id}, /.well-known/*: answered here       │
  hub ──────► │ /v1/hub/connect/{id}, /v1/tunnel/{id}, /v1/hub/{id}/status ──┼──► HubRelay DO
              └───────────────────────────────────────────────────────────────┘   idFromName(hub_id)
 ```
@@ -23,7 +23,24 @@ speak the same protocol to the same clients.
 | `src/frame.ts` | the binary frame codec, byte for byte as `crates/protocol/src/frame.rs` |
 | `src/http.ts` | pure HTTP helpers shared by both |
 | `src/address.ts` | the prefixes an address counts under (IPv4; IPv6 /64, /56, /48) and which pending hub a full room gives up |
+| `src/well_known.ts` | the mobile apps' claim on `/pair/*`: `apple-app-site-association` and `assetlinks.json` (see [App links](#app-links)) |
 | `src/metrics.ts` | optional zero-knowledge lifecycle metrics to Workers Analytics Engine (see [Metrics](#metrics)) |
+
+## App links
+
+Two association files let the Pill apps open `/pair/{hub_id}` links themselves instead of in a
+browser. Both answer GET and HEAD with `200 application/json`, `Cache-Control: public, max-age=3600`,
+and never a redirect (Apple's and Google's verifiers follow none):
+
+| Path | What |
+| --- | --- |
+| `/.well-known/apple-app-site-association` | iOS Universal Links: `/pair/*` (iOS 13+ `components` and the older `paths`) for each id in `APPLE_APP_IDS` (comma-separated `TEAMID.bundle.id`; unset: `35599S6N6U.dev.pill.app`) |
+| `/.well-known/assetlinks.json` | Android App Links: `dev.pill.app` with `delegate_permission/common.handle_all_urls`, for each SHA-256 signing fingerprint in `ANDROID_APP_LINK_SHA256_FINGERPRINTS` (comma-separated, `AB:CD:…` or 64 bare hex digits); unset: `[]` |
+
+Malformed entries in either setting are left out, never served. With Play App Signing, the
+fingerprint is the app signing key's (Play Console › Test and release › App integrity), plus the
+upload key's for builds installed outside Play. A self-hosted relay serves the same files for its
+own origin; they matter only to an app whose entitlements name that origin.
 
 ## Idle cost is zero
 
@@ -182,7 +199,8 @@ From the repository root:
                                                      # per-address tunnel caps and fair eviction, the split
                                                      # buffer budgets, the /pair limiter (fail-open),
                                                      # metrics: no-op without binding or pepper, cohort hash,
-                                                     # buckets, every lifecycle point, a spoofed country
+                                                     # buckets, every lifecycle point, a spoofed country,
+                                                     # the app-link association files
 (cd cf && npx wrangler deploy --dry-run --outdir dist)  # bundles the self-hosted relay without deploying
 (cd cf && npm run build:production)                     # the same for pill.link (--env production)
 PILL_LINK_LIVE_SLOW=1 ./scripts/interop-cf.sh          # wrangler dev + a Rust echo hub + live tests
