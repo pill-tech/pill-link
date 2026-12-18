@@ -37,13 +37,16 @@ const relayModule = (await import(new URL("../src/hub_relay.ts", import.meta.url
   UNKNOWN_BUFFERED: number;
   CODE: Record<string, number>;
   WINDOW: number;
+  OPEN_WINDOW: number;
 };
-const { HubRelay, buffered, UNKNOWN_BUFFERED, CODE, WINDOW } = relayModule;
+const { HubRelay, buffered, UNKNOWN_BUFFERED, CODE, WINDOW, OPEN_WINDOW } = relayModule;
 
 const WRITE_TIMEOUT_MS = 1_000;
 const IDLE_TIMEOUT_MS = 5_000;
-/** A hub backlog over the relay's 1 MiB room: a hub that is not reading. */
-const HUB_STALLED = 2 * 1024 * 1024;
+/** A hub backlog over the relay's 4 MiB room: a hub that is not reading. */
+const HUB_STALLED = 8 * 1024 * 1024;
+/** 16 KiB frames enough to drain a quarter of a stream's Open window: what earns the hub a Window back. */
+const TO_GRANT = Math.ceil(OPEN_WINDOW / 4 / dataCost(16 * 1024));
 
 /** Close reasons: a real stall, and a count the relay cannot read (same codes). */
 const DEVICE_STALLED = "the device is not reading";
@@ -123,7 +126,7 @@ function setup(t: TestContext) {
     PILL_LINK_WRITE_TIMEOUT_MS: String(WRITE_TIMEOUT_MS),
     PILL_LINK_IDLE_TIMEOUT_MS: String(IDLE_TIMEOUT_MS),
   });
-  /** Runs the pump for `ms`, in small steps (its beat backs off to 250 ms). */
+  /** Runs the pump for `ms`, in small steps (its beat backs off to PUMP_MAX_MS, 64 ms). */
   const run = (ms: number) => {
     for (let left = ms; left > 0; left -= 10) t.mock.timers.tick(10);
   };
@@ -161,7 +164,7 @@ test("buffered: anything else, or a throwing getter, reads as full", () => {
 test("control: a device socket that drains hands the hub its credit back", async (t) => {
   const { relay, hub, device, run } = setup(t);
   device.setBuffered(() => 0);
-  await hubSendsData(relay, hub);
+  await hubSendsData(relay, hub, TO_GRANT);
   run(100);
   const windows = hub.frames().filter((f) => f.kind === "window");
   assert.ok(windows.length > 0, "a Window frame went back to the hub");
@@ -282,13 +285,14 @@ test("recovery: a device count NaN for 500 ms, then 0, hands the credit back wit
   const { relay, hub, device, run } = setup(t);
   const start = Date.now();
   device.setBuffered(() => (Date.now() - start < 500 ? Number.NaN : 0));
-  await hubSendsData(relay, hub);
+  await hubSendsData(relay, hub, TO_GRANT);
   run(400);
   assert.deepEqual(hub.frames().filter((f) => f.kind === "window"), [], "no credit while the count is unknown");
 
   run(WRITE_TIMEOUT_MS * 3);
+  // What drained, and the window grown fourfold (1 MiB to 4 MiB) on the first grant.
   assert.deepEqual(hub.frames().filter((f) => f.kind === "window"), [
-    { kind: "window", stream: 1, credit: 3 * dataCost(16 * 1024) },
+    { kind: "window", stream: 1, credit: TO_GRANT * dataCost(16 * 1024) + 3 * OPEN_WINDOW },
   ]);
   assert.equal(device.closed, null);
   assert.equal(hub.closed, null);

@@ -33,12 +33,12 @@ const relayModule = (await import(new URL("../src/hub_relay.ts", import.meta.url
   HubRelay: new (ctx: unknown, env: Record<string, string>) => Relay;
   MAX_HELD_FROM_DEVICES: number;
   MAX_HELD_TO_DEVICES: number;
-  WINDOW: number;
+  MAX_QUEUED_PER_STREAM: number;
+  OPEN_WINDOW: number;
 };
-const { HubRelay, MAX_HELD_FROM_DEVICES, MAX_HELD_TO_DEVICES, WINDOW } = relayModule;
-
-/** The relay's per-stream queue cap (1 MiB). */
-const MAX_QUEUED_PER_STREAM = 1024 * 1024;
+const { HubRelay, MAX_HELD_FROM_DEVICES, MAX_HELD_TO_DEVICES, MAX_QUEUED_PER_STREAM, OPEN_WINDOW } = relayModule;
+/** The hub's window toward a device on a stream that has not grown (nothing drains here, so none grows). */
+const WINDOW = OPEN_WINDOW;
 const FULL = { code: 4029, reason: "relay buffer full" };
 /** A device frame: 16,000 bytes. */
 const PAYLOAD = 16_000;
@@ -48,8 +48,10 @@ class FakeSocket {
   readonly tags: string[];
   readonly sent: (string | Uint8Array)[] = [];
   closed: { code: number; reason: string } | null = null;
-  /** Never drains (the pump does not run here anyway: timers are mocked and never ticked). */
-  readonly bufferedAmount = 0;
+  /** Never drains: everything sent stays unsent (and the pump does not run here: timers are mocked, never ticked). */
+  get bufferedAmount(): number {
+    return this.sent.reduce((n, m) => n + (typeof m === "string" ? m.length : m.byteLength), 0);
+  }
   private att: unknown;
   constructor(tags: string[], att: unknown) {
     this.tags = tags;
@@ -118,43 +120,50 @@ function setup(t: TestContext, n: number) {
 /** Frames of PAYLOAD that one stream may queue. */
 const PER_STREAM = Math.floor(MAX_QUEUED_PER_STREAM / COST);
 
-test("the budgets: 2 MiB each way", () => {
-  assert.equal(MAX_HELD_FROM_DEVICES, 2 * 1024 * 1024);
-  assert.equal(MAX_HELD_TO_DEVICES, 2 * 1024 * 1024);
+/** Streams it takes, each at its own cap, to fill the device budget (3). */
+const FILLERS = MAX_HELD_FROM_DEVICES / MAX_QUEUED_PER_STREAM;
+
+test("the budgets: 12 MiB from devices (three streams' 4 MiB), 16 Open windows and the growth toward them", () => {
+  assert.equal(MAX_QUEUED_PER_STREAM, 4 * 1024 * 1024);
+  assert.equal(MAX_HELD_FROM_DEVICES, 12 * 1024 * 1024);
+  assert.equal(MAX_HELD_TO_DEVICES, 24 * 1024 * 1024);
+  assert.equal(FILLERS, 3);
 });
 
 test("a full device budget evicts the largest queue, not the small sender", async (t) => {
-  const { hub, devices, held, fromDevice } = setup(t, 3);
-  const [a, b, c] = devices as [FakeSocket, FakeSocket, FakeSocket];
-  for (let i = 0; i < PER_STREAM; i++) await fromDevice(a);
-  for (let i = 0; i < PER_STREAM; i++) await fromDevice(b);
-  assert.equal(held().from, 2 * PER_STREAM * COST);
-  assert.equal(a.closed, null);
-  assert.equal(b.closed, null);
-  // The small stream keeps sending; once the budget is full, the largest (A, first of two equal) goes.
+  const { hub, devices, held, fromDevice } = setup(t, FILLERS + 1);
+  const big = devices.slice(0, FILLERS);
+  const c = devices[FILLERS]!;
+  // All but one frame each: the budget is all but FILLERS frames full, and no stream is at its own cap.
+  for (const d of big) for (let i = 0; i < PER_STREAM - 1; i++) await fromDevice(d);
+  assert.equal(held().from, FILLERS * (PER_STREAM - 1) * COST);
+  for (const d of big) assert.equal(d.closed, null);
+  // The small stream keeps sending; once the budget is full, the largest (the first of equals) goes.
+  const a = big[0]!;
   let sent = 0;
-  while (a.closed === null && sent < 100) {
+  while (a.closed === null && sent < 1000) {
     await fromDevice(c);
     sent++;
     assert.ok(held().from <= MAX_HELD_FROM_DEVICES, `${held().from}`);
   }
   assert.deepEqual(a.closed, FULL);
-  assert.equal(b.closed, null);
+  for (const d of big.slice(1)) assert.equal(d.closed, null);
   assert.equal(c.closed, null, "the well-behaved sender is never the one closed");
-  assert.equal(held().from, (PER_STREAM + sent) * COST);
+  assert.equal(held().from, ((FILLERS - 1) * (PER_STREAM - 1) + sent) * COST);
   const closes = hub.frames().filter((f) => f.kind === "close");
   assert.deepEqual(closes, [{ kind: "close", stream: 1, code: FULL.code, reason: FULL.reason }]);
 });
 
 test("the stream holding the most, when it is the sender, closes itself and nobody else", async (t) => {
-  const { devices, held, fromDevice } = setup(t, 3);
+  const n = FILLERS + 1;
+  const { devices, held, fromDevice } = setup(t, n);
   // Round robin: whoever tips the budget over holds one frame more than the others.
   let closed: FakeSocket | undefined;
   let tipper: FakeSocket | undefined;
   let frames = 0;
-  for (let i = 0; i < 1000 && !closed; i++) {
+  for (let i = 0; i < 10_000 && !closed; i++) {
     frames++;
-    tipper = devices[i % 3]!;
+    tipper = devices[i % n]!;
     await fromDevice(tipper);
     closed = devices.find((d) => d.closed !== null);
     assert.ok(held().from <= MAX_HELD_FROM_DEVICES);
@@ -163,14 +172,14 @@ test("the stream holding the most, when it is the sender, closes itself and nobo
   assert.equal(closed, tipper);
   assert.deepEqual(closed.closed, FULL);
   assert.equal(devices.filter((d) => d.closed !== null).length, 1);
-  // The budget tipped it, not the per-stream cap: no stream held anywhere near 1 MiB.
+  // The budget tipped it, not the per-stream cap: no stream held anywhere near its own cap.
   assert.ok(frames * COST > MAX_HELD_FROM_DEVICES);
-  assert.ok(Math.ceil(frames / 3) * COST < MAX_QUEUED_PER_STREAM);
-  // What the other two hold is still held; the closed stream's queue is let go.
-  assert.equal(held().from, (frames - Math.ceil(frames / 3)) * COST);
+  assert.ok(Math.ceil(frames / n) * COST < MAX_QUEUED_PER_STREAM);
+  // What the others hold is still held; the closed stream's queue is let go.
+  assert.equal(held().from, (frames - Math.ceil(frames / n)) * COST);
 });
 
-test("a stream past its own 1 MiB closes itself, whatever the budget", async (t) => {
+test("a stream past its own 4 MiB closes itself, whatever the budget", async (t) => {
   const { devices, held, fromDevice } = setup(t, 1);
   const a = devices[0]!;
   for (let i = 0; i < PER_STREAM; i++) await fromDevice(a);
@@ -181,8 +190,8 @@ test("a stream past its own 1 MiB closes itself, whatever the budget", async (t)
 });
 
 test("devices flooding the hub cannot end the hub's streams to other devices", async (t) => {
-  // Four flooders each try to queue a full 1 MiB (4 MiB: the old shared
-  // per-hub budget), then the hub writes a window's worth to a fifth device.
+  // Four flooders each try to queue a full 4 MiB (more than the budget),
+  // then the hub writes a window's worth to a fifth device.
   const { devices, held, fromDevice, fromHub } = setup(t, 5);
   const flooders = devices.slice(0, 4);
   for (const d of flooders) for (let i = 0; i < PER_STREAM && d.closed === null; i++) await fromDevice(d);
@@ -196,11 +205,11 @@ test("devices flooding the hub cannot end the hub's streams to other devices", a
   assert.equal(held().to, WINDOW);
 });
 
-test("the hub → device budget is its own 2 MiB: the stream that would pass it closes, device data still queues", async (t) => {
+test("the hub → device budget is its own: the stream that would pass it closes, device data still queues", async (t) => {
   const streams = MAX_HELD_TO_DEVICES / WINDOW;
   const { devices, held, fromDevice, fromHub } = setup(t, streams + 2);
   const size = WINDOW / 4 - dataCost(0);
-  // A window on each of 32 streams that never drain: exactly 2 MiB.
+  // An Open window on each of 24 streams that never drain: exactly the budget.
   for (let s = 1; s <= streams; s++) for (let i = 0; i < 4; i++) await fromHub(s, size);
   assert.equal(held().to, MAX_HELD_TO_DEVICES);
   for (const d of devices.slice(0, streams)) assert.equal(d.closed, null);

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use pill_link_crypto::{DEFAULT_MAX_MESSAGE, HubIdentity, MAX_SEALED, respond};
+use pill_link_crypto::{DEFAULT_MAX_MESSAGE, HubIdentity, MAX_FRAGMENT_V2, MAX_SEALED, MIN_FRAGMENT, respond_limited, sealed_len};
 use pill_link_protocol::auth::decode_challenge;
 use pill_link_protocol::frame::data_cost;
 use pill_link_protocol::{Frame, HubId, HubMessage, Limits, PROTOCOL_VERSION, RelayMessage, close, unix_ms};
@@ -114,11 +114,33 @@ struct Entry {
 }
 
 /// Credit a stream owes the relay, sent as one `Window` however many frames
-/// it covers. At most one is queued per stream.
+/// it covers, once it comes to `at` ([`grant_at`]). At most one is queued per
+/// stream.
 #[derive(Default)]
 pub(crate) struct Grant {
     owed: AtomicU64,
     queued: AtomicBool,
+    /// How much is owed before a `Window` is queued: 0 (any credit) by default.
+    at: u64,
+}
+
+/// What a stream owes the relay before it says so, for a relay that holds
+/// `window` of credit a stream and sends frames of at most `max_frame`: a
+/// quarter of the window, and never so much that what is left could not
+/// carry the largest frame. Whenever the relay has too little credit for its
+/// next frame, the hub holds (unread, or read and owed) more than
+/// `window - data_cost(max_frame)`, so once it has read them it owes at
+/// least this much and grants: coalescing never stalls a stream. Each
+/// `Window` is an incoming message the relay is billed for (a Durable
+/// Object, 20 to a request), so a 4 MiB window grants per MiB, not per frame.
+pub(crate) fn grant_at(window: u64, max_frame: usize) -> u64 {
+    (window / 4).min(window.saturating_sub(data_cost(max_frame)))
+}
+
+impl Grant {
+    fn owing(at: u64) -> Grant {
+        Grant { at, ..Grant::default() }
+    }
 }
 
 /// The answer to the relay's latest ping. At most one is queued.
@@ -175,8 +197,8 @@ impl Shared {
 
     /// Owes the relay `credit` more on `stream`.
     pub(crate) fn grant(&self, stream: u32, grant: &Arc<Grant>, credit: u64) {
-        grant.owed.fetch_add(credit, Ordering::SeqCst);
-        if !grant.queued.swap(true, Ordering::SeqCst) {
+        let owed = grant.owed.fetch_add(credit, Ordering::SeqCst) + credit;
+        if owed >= grant.at && !grant.queued.swap(true, Ordering::SeqCst) {
             self.control(Out::Window(stream, grant.clone()));
         }
     }
@@ -334,6 +356,7 @@ impl HubConnection {
             identity,
             options,
             recv_window: u64::from(welcome.limits.window),
+            max_frame: welcome.limits.max_frame as usize,
             ended: ended_tx,
             base,
             last_seen,
@@ -534,6 +557,8 @@ struct Reader {
     identity: Arc<HubIdentity>,
     options: HubOptions,
     recv_window: u64,
+    /// The relay's largest Data payload (`welcome`'s `max_frame`).
+    max_frame: usize,
     ended: Arc<watch::Sender<Option<Disconnect>>>,
     base: Instant,
     last_seen: Arc<AtomicU64>,
@@ -670,7 +695,7 @@ impl Reader {
             id: stream,
             credit,
             pending,
-            grant: Arc::new(Grant::default()),
+            grant: Arc::new(Grant::owing(grant_at(self.recv_window, self.max_frame))),
             shared: self.shared.clone(),
             closed,
             credit_timeout: self.options.credit_timeout,
@@ -681,6 +706,8 @@ impl Reader {
             rx: FrameRx::Hub { rx, stream: handle },
             identity: self.identity.clone(),
             options: self.options.clone(),
+            // Both ways: the Open window (hub → device) and welcome's (device → hub).
+            max_fragment: relay_fragment(self.max_frame, window.min(u32::try_from(self.recv_window).unwrap_or(u32::MAX))),
         };
         match self.incoming.try_send(pending) {
             Ok(()) => {}
@@ -723,6 +750,24 @@ pub struct PendingStream {
     rx: FrameRx,
     identity: Arc<HubIdentity>,
     options: HubOptions,
+    /// The largest fragment a version 2 device may agree on this stream.
+    max_fragment: usize,
+}
+
+/// The largest fragment a stream through a relay carries: a power of two
+/// from [`MIN_FRAGMENT`] to [`MAX_FRAGMENT_V2`] whose sealed frame fits the
+/// relay's `max_frame` and two of which fit `window` (the smaller of the
+/// stream's Open window and welcome's, each way's credit),
+/// so the hub never waits on one frame's worth of credit. A relay that
+/// announces version 1's limits (17 KiB) gets version 1's fragments.
+fn relay_fragment(max_frame: usize, window: u32) -> usize {
+    let mut fragment = MAX_FRAGMENT_V2;
+    while fragment > MIN_FRAGMENT
+        && (sealed_len(fragment) > max_frame || 2 * data_cost(sealed_len(fragment)) > u64::from(window))
+    {
+        fragment /= 2;
+    }
+    fragment
 }
 
 impl PendingStream {
@@ -746,7 +791,7 @@ impl PendingStream {
                 });
             }
         };
-        let (session, reply) = match respond(&self.identity, &hello) {
+        let (session, reply) = match respond_limited(&self.identity, &hello, self.max_fragment) {
             Ok(done) => done,
             Err(err) => {
                 self.tx.close(close::PROTOCOL, "handshake failed").await;
@@ -888,6 +933,59 @@ mod tests {
         };
         assert_eq!((a.len(), b.len()), (8, 8));
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn a_relays_limits_bound_the_fragment_a_device_may_agree() {
+        // Version 1's limits (the Rust relay, an older Cloudflare relay): version 1's fragment.
+        assert_eq!(relay_fragment(17 * 1024, 64 * 1024), MIN_FRAGMENT);
+        // The Cloudflare relay's 256 KiB + 64 frames and 1 MiB Open window: the largest.
+        assert_eq!(relay_fragment(256 * 1024 + 64, 1024 * 1024), MAX_FRAGMENT_V2);
+        // Large frames, a small window: two frames must fit it.
+        assert_eq!(relay_fragment(256 * 1024 + 64, 64 * 1024), MIN_FRAGMENT);
+        assert_eq!(relay_fragment(256 * 1024 + 64, 300 * 1024), 128 * 1024);
+        // A relay with large frames whose welcome window is small (device → hub): that window bounds it too.
+        let (open, welcome): (u32, u64) = (4 * 1024 * 1024, 64 * 1024);
+        assert_eq!(relay_fragment(256 * 1024 + 64, open.min(u32::try_from(welcome).unwrap())), MIN_FRAGMENT);
+        // A frame limit just under a power of two's sealed frame takes the one below.
+        assert_eq!(relay_fragment(sealed_len(64 * 1024) - 1, 16 * 1024 * 1024), 32 * 1024);
+    }
+
+    #[test]
+    fn a_stream_grants_per_quarter_window_but_always_before_the_relay_runs_short() {
+        // The Cloudflare relay: 4 MiB windows, 256 KiB + 64 frames: a grant per MiB read.
+        assert_eq!(grant_at(4 * 1024 * 1024, 256 * 1024 + 64), 1024 * 1024);
+        // Version 1's limits: a quarter of 64 KiB still leaves room for the largest frame.
+        assert_eq!(grant_at(64 * 1024, 17 * 1024), 16 * 1024);
+        // A window barely over one frame: what is left must carry it, so the hub grants early.
+        let (window, frame) = (40 * 1024, 32 * 1024);
+        assert_eq!(grant_at(window, frame), window - data_cost(frame));
+        for (window, frame) in [(4u64 << 20, 256 * 1024 + 64), (64 * 1024, 17 * 1024), (40 * 1024, 32 * 1024), (1 << 20, 17 * 1024)] {
+            assert!(window - grant_at(window, frame) >= data_cost(frame), "{window}/{frame}: the relay keeps a frame's credit");
+        }
+    }
+
+    #[test]
+    fn credit_owed_under_the_threshold_queues_no_window() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let (ended, _) = watch::channel(None);
+        let shared = Shared {
+            out: tx,
+            data_slots: Arc::new(Semaphore::new(1)),
+            streams: Mutex::new(HashMap::new()),
+            max_streams: 1,
+            pong: Arc::new(PongSlot::default()),
+            ended: Arc::new(ended),
+        };
+        let grant = Arc::new(Grant::owing(1000));
+        shared.grant(7, &grant, 400);
+        shared.grant(7, &grant, 500);
+        assert!(rx.try_recv().is_err(), "900 owed: nothing said yet");
+        shared.grant(7, &grant, 200);
+        assert!(matches!(rx.try_recv(), Ok(Out::Window(7, _))), "1100 owed: one Window");
+        shared.grant(7, &grant, 5000);
+        assert!(rx.try_recv().is_err(), "one queued at a time: it takes what is owed when written");
+        assert_eq!(grant.owed.load(Ordering::SeqCst), 6100);
     }
 
     #[test]

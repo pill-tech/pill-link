@@ -92,10 +92,36 @@ export const CODE = {
   LIMIT: 4029,
 } as const;
 
-/** The largest Data payload. */
-export const MAX_FRAME = 17 * 1024;
-/** Credit per stream and direction. */
-export const WINDOW = 64 * 1024;
+/**
+ * The largest Data payload: a 256 KiB fragment sealed end to end (`PLK2`, docs/protocol.md), with room to spare, far
+ * under Cloudflare's 1 MiB WebSocket message. Peers on `PLK1` still send 16 KiB fragments: a larger limit only lets
+ * hubs that read it from `welcome` agree larger ones with their devices.
+ */
+export const MAX_FRAME = 256 * 1024 + 64;
+/**
+ * Credit per stream toward the hub (device → hub): what the relay may forward unacknowledged, as `welcome` announces.
+ * Enough to keep a 160 ms leg full at ~25 MB/s. It costs this object nothing held: what it forwards waits in the hub
+ * socket (bounded by MAX_HUB_BUFFERED), not here.
+ */
+export const WINDOW = 4 * 1024 * 1024;
+/**
+ * The hub's credit toward a device when a stream opens (the Open frame's window). Room for two of the largest frames
+ * (`MAX_FRAME`), so a hub on 256 KiB fragments never waits on a single frame's credit.
+ */
+export const OPEN_WINDOW = 1024 * 1024;
+/**
+ * The most a stream's hub → device window grows to while bytes drain to its device: each grant handed back quadruples
+ * it (1 → 4 MiB), within WINDOW_GROWTH per hub. A hub takes Window credit past its Open window (it only caps its sum).
+ */
+export const MAX_STREAM_WINDOW = 4 * 1024 * 1024;
+/**
+ * What the streams that move bytes may have grown past OPEN_WINDOW, together, per hub. A stream that has sent its device
+ * nothing for STREAM_IDLE_MS gives its growth back to it, and its window shrinks back to OPEN_WINDOW as its next grants
+ * withhold the excess (the hub may still hold that credit: what it sends with it is still taken).
+ */
+export const WINDOW_GROWTH = 8 * 1024 * 1024;
+/** How long a stream may send its device nothing before its window's growth goes back to the hub's budget. */
+export const STREAM_IDLE_MS = 10_000;
 
 /** What can be tuned per deployment; defaults are the Rust relay's. */
 export interface Config {
@@ -146,27 +172,45 @@ const MAX_PENDING_HUBS = 16;
 /** And per address (IPv4, or IPv6 /64; twice that per /56 and four times per /48). */
 const MAX_PENDING_PER_ADDRESS = 4;
 /** Device bytes (flow-control cost) held for one stream while the hub grants no credit. */
-const MAX_QUEUED_PER_STREAM = 1024 * 1024;
+export const MAX_QUEUED_PER_STREAM = 4 * 1024 * 1024;
 /**
  * Everything held for one hub, per direction (the Rust relay's 4 MiB
  * per-hub share, split): device bytes waiting for the hub's credit or room,
  * and hub bytes written to devices and not yet drained. Separate, so one
  * direction filling up never refuses the other.
  */
-export const MAX_HELD_FROM_DEVICES = 2 * 1024 * 1024;
-export const MAX_HELD_TO_DEVICES = 2 * 1024 * 1024;
+export const MAX_HELD_FROM_DEVICES = 12 * 1024 * 1024;
+/**
+ * Hub → device: every stream's Open window and all the growth any may have had (WINDOW_GROWTH) fit 16 streams
+ * sending at once, all in full; past that, only a hub with more than 16 streams in full flight is refused. Growth an
+ * idle stream gave back (`sh`) may still be spent by the hub while another stream grows into it, so for a moment a hub
+ * may hold more than WINDOW_GROWTH grown in flight: this is then a cap on memory, not a promise (the frame past it
+ * ends its stream with 4029, "relay buffer full"), as for 16 streams in full flight.
+ */
+export const MAX_HELD_TO_DEVICES = 16 * OPEN_WINDOW + WINDOW_GROWTH;
 /**
  * Open tunnels per hub from one address (IPv4, or IPv6 /64; twice that per
  * /56 and four times per /48), never more than the hub's `maxStreams`.
  */
 export const MAX_STREAMS_PER_ADDRESS = 32;
 /** Device data waits while the hub socket has this much unsent. */
-const MAX_HUB_BUFFERED = 1024 * 1024;
-/** Hub-bound credit is handed back once this much has drained to a device. */
-const GRANT_AT = Math.min(WINDOW / 2, WINDOW - dataCost(MAX_FRAME));
-/** The pump's fastest and slowest beat while bytes are in flight. */
-const PUMP_MIN_MS = 5;
-const PUMP_MAX_MS = 250;
+const MAX_HUB_BUFFERED = 4 * 1024 * 1024;
+/** Hub-bound credit is handed back once a quarter of the stream's window has drained to its device (coalesced). */
+function grantAt(window: number): number {
+  return window / 4;
+}
+/**
+ * How long credit counters and liveness changed on the hot path may stay in memory only before they are written to
+ * their sockets' attachments. Well under the ~10 s of quiet before an object hibernates, and the timer that writes
+ * them keeps it awake until then: nothing is lost to a hibernation.
+ */
+const FLUSH_MS = 2_000;
+/**
+ * The pump's fastest and slowest beat while bytes are in flight. The slowest is also how late it may see the last of
+ * them drain, and so how long its timer (which keeps the object from hibernating, and billed) may outlive them.
+ */
+export const PUMP_MIN_MS = 5;
+export const PUMP_MAX_MS = 64;
 
 /** A token bucket: `burst` at once, then one every `everyMs`. */
 export class Bucket {
@@ -260,6 +304,15 @@ type DeviceAttachment = {
   ow: number;
   /** Of that, what has drained to the device and waits to be granted back (coalesced). */
   dr: number;
+  /** The hub's window on this stream: OPEN_WINDOW at first, grown while it moves (absent: OPEN_WINDOW). */
+  w?: number;
+  /** When the hub last sent this stream's device anything (ms); absent: not since it opened. */
+  la?: number;
+  /**
+   * Window given back while the hub may still hold its credit (the stream went idle grown): data within it is still
+   * taken, and grants withhold it until it is paid off.
+   */
+  sh?: number;
   // Metrics only, set only while metrics are on.
   /** When the tunnel opened. */
   mo?: number;
@@ -279,6 +332,11 @@ type DeviceAttachment = {
 };
 
 type Attachment = HubAttachment | DeviceAttachment;
+
+/** The hub's window toward the device of `att`. */
+function windowOf(att: DeviceAttachment): number {
+  return att.w ?? OPEN_WINDOW;
+}
 
 /** What one stream has in flight, in memory: only while the pump runs, so never across hibernation. */
 type Flow = {
@@ -363,6 +421,14 @@ export class HubRelay extends DurableObject<Env> {
   private heartbeatDue: number | undefined;
   /** The hub id this object serves, once seen. */
   private hubId: string | undefined;
+  /**
+   * Each socket's attachment as this object knows it, the copy every lookup reads and every change is made on.
+   * Changes on the hot path (credit, counts, when the hub was heard) are only marked (`dirty`) and written by `flush`
+   * within FLUSH_MS; every other change is written at once (`save`). Lost to hibernation, read back from the sockets.
+   */
+  private readonly atts = new WeakMap<WebSocket, Attachment>();
+  private readonly dirty = new Set<WebSocket>();
+  private flushTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -376,6 +442,54 @@ export class HubRelay extends DurableObject<Env> {
       : null;
     // Browsers' keepalive, answered at the edge without waking the object.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+  }
+
+  // ------------------------------------------------------------ attachments
+
+  /** `ws`'s attachment: this object's copy, read from the socket the first time. */
+  private att(ws: WebSocket): Attachment | null {
+    const known = this.atts.get(ws);
+    if (known) return known;
+    const read = attachment(ws);
+    if (read) this.atts.set(ws, read);
+    return read;
+  }
+
+  /** Writes `att` to `ws` now: a change that must outlive a hibernation or a crash at once (open, close, auth). */
+  private save(ws: WebSocket, att: Attachment): void {
+    this.atts.set(ws, att);
+    this.dirty.delete(ws);
+    ws.serializeAttachment(att);
+  }
+
+  /** Marks `att` changed on the hot path: written within FLUSH_MS (`flush`), never once per frame. */
+  private mark(ws: WebSocket, att: Attachment): void {
+    this.atts.set(ws, att);
+    this.dirty.add(ws);
+    this.flushTimer ??= setTimeout(() => this.flush(), FLUSH_MS);
+  }
+
+  /**
+   * Writes what is marked at once, the backstop timer cancelled, when nothing is in flight: no flow holds bytes and no
+   * pump beat is due. The object may hibernate right after a burst, never kept awake 2 s for its writes.
+   */
+  private flushIfIdle(): void {
+    if (this.dirty.size > 0 && this.flows.size === 0 && this.pumpTimer === undefined) this.flush();
+  }
+
+  /** Writes every marked attachment. A socket already gone just drops its copy. */
+  private flush(): void {
+    if (this.flushTimer !== undefined) clearTimeout(this.flushTimer);
+    this.flushTimer = undefined;
+    for (const ws of this.dirty) {
+      const att = this.atts.get(ws);
+      try {
+        if (att) ws.serializeAttachment(att);
+      } catch {
+        // Closed: nothing to keep.
+      }
+    }
+    this.dirty.clear();
   }
 
   // ------------------------------------------------------------ requests
@@ -408,7 +522,7 @@ export class HubRelay extends DurableObject<Env> {
     // out, however many /64s it rotates through: it only ever evicts itself.
     const pending = this.ctx
       .getWebSockets(TAG_HUB)
-      .map((ws) => ({ ws, att: attachment(ws) }))
+      .map((ws) => ({ ws, att: this.att(ws) }))
       .filter((p): p is { ws: WebSocket; att: HubAttachment } => p.att?.r === "hub" && p.att.s === "pending")
       .map((p) => ({ ...p, key: p.att.ip, at: p.att.at }));
     const evict = pendingToEvict(pending, tiers, MAX_PENDING_PER_ADDRESS, MAX_PENDING_HUBS);
@@ -437,7 +551,7 @@ export class HubRelay extends DurableObject<Env> {
     // The auth timeout is armed before the hub can answer.
     await this.armAlarm(now + AUTH_TIMEOUT_MS);
     this.ctx.acceptWebSocket(server, [TAG_HUB]);
-    server.serializeAttachment(att);
+    this.save(server, att);
     server.send(JSON.stringify({ t: "challenge", v: 1, challenge, ts: now }));
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -485,20 +599,20 @@ export class HubRelay extends DurableObject<Env> {
     // Closing the evicted tunnel saved its unreported traffic (metrics) on
     // the hub's attachment: read it again, or the copy read above, saved
     // below, would wipe that.
-    const hubAtt = evict ? ((attachment(hub.ws) as HubAttachment | null) ?? hub.att) : hub.att;
+    const hubAtt = evict ? ((this.att(hub.ws) as HubAttachment | null) ?? hub.att) : hub.att;
     let id = hubAtt.ns >>> 0;
     for (;;) {
       if (id !== 0 && !this.device(id)) break;
       id = (id + 1) >>> 0;
     }
     hubAtt.ns = (id + 1) >>> 0;
-    hub.ws.serializeAttachment(hubAtt);
+    this.save(hub.ws, hubAtt);
 
     this.ctx.acceptWebSocket(server, [TAG_DEVICE, streamTag(id)]);
-    const devAtt: DeviceAttachment = { r: "dev", s: "open", id, cr: WINDOW, ow: 0, dr: 0, ip, at: now };
+    const devAtt: DeviceAttachment = { r: "dev", s: "open", id, cr: WINDOW, ow: 0, dr: 0, w: OPEN_WINDOW, ip, at: now };
     if (this.metrics) Object.assign(devAtt, { mo: now, mf: 0, mb: 0, hf: 0, hb: 0 });
-    server.serializeAttachment(devAtt);
-    safeSend(hub.ws, encode({ kind: "open", stream: id, window: WINDOW }));
+    this.save(server, devAtt);
+    safeSend(hub.ws, encode({ kind: "open", stream: id, window: OPEN_WINDOW }));
     if (this.metrics) {
       this.hubId = hubAtt.id;
       const country = cleanCountry(request.headers.get(COUNTRY_HEADER));
@@ -527,7 +641,7 @@ export class HubRelay extends DurableObject<Env> {
   /** The authenticated hub, if one is connected. */
   private hub(): { ws: WebSocket; att: HubAttachment } | null {
     for (const ws of this.ctx.getWebSockets(TAG_HUB)) {
-      const att = attachment(ws);
+      const att = this.att(ws);
       if (att?.r === "hub" && att.s === "authed") return { ws, att };
     }
     return null;
@@ -536,7 +650,7 @@ export class HubRelay extends DurableObject<Env> {
   /** The open device socket of stream `id`. */
   private device(id: number): { ws: WebSocket; att: DeviceAttachment } | null {
     for (const ws of this.ctx.getWebSockets(streamTag(id))) {
-      const att = attachment(ws);
+      const att = this.att(ws);
       if (att?.r === "dev" && att.s === "open" && att.id === id) return { ws, att };
     }
     return null;
@@ -564,7 +678,7 @@ export class HubRelay extends DurableObject<Env> {
     const now = Date.now();
     if (att.pr !== 0 || now - att.hd <= this.cfg.pingIntervalMs) return;
     att.pr = now;
-    ws.serializeAttachment(att);
+    this.save(ws, att);
     safeSend(ws, encode({ kind: "ping", nonce: randomBytes(8) }));
     try {
       await this.armAlarm(now + PROBE_TIMEOUT_MS);
@@ -574,10 +688,10 @@ export class HubRelay extends DurableObject<Env> {
       // as usual: a tunnel already accepted and announced to the hub must not
       // end in a 500 that orphans its socket. A hub that answers the Ping
       // already sent is heard as usual.
-      const current = attachment(ws);
+      const current = this.att(ws);
       if (current?.r === "hub" && current.pr === now) {
         current.pr = 0;
-        ws.serializeAttachment(current);
+        this.save(ws, current);
         att.pr = 0;
       }
     }
@@ -599,7 +713,7 @@ export class HubRelay extends DurableObject<Env> {
     const now = Date.now();
     const due = (at: number) => at - now <= ALARM_SLACK_MS;
     for (const ws of this.ctx.getWebSockets(TAG_HUB)) {
-      const att = attachment(ws);
+      const att = this.att(ws);
       if (att?.r !== "hub") continue;
       if (att.s === "pending" && due(att.at + AUTH_TIMEOUT_MS)) {
         this.bye(ws, att, CODE.AUTH_FAILED, "no answer to the challenge");
@@ -623,7 +737,7 @@ export class HubRelay extends DurableObject<Env> {
       next = next === null ? at : Math.min(next, at);
     };
     for (const ws of this.ctx.getWebSockets(TAG_HUB)) {
-      const att = attachment(ws);
+      const att = this.att(ws);
       if (att?.r !== "hub") continue;
       if (att.s === "pending") consider(att.at + AUTH_TIMEOUT_MS);
       else if (att.s === "authed" && att.pr !== 0) consider(att.pr + PROBE_TIMEOUT_MS);
@@ -637,7 +751,7 @@ export class HubRelay extends DurableObject<Env> {
   // ------------------------------------------------------------ messages
 
   override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
-    const att = attachment(ws);
+    const att = this.att(ws);
     if (!att) return;
     if (att.r === "hub") {
       if (att.s === "pending") await this.onAuth(ws, att, message);
@@ -646,6 +760,7 @@ export class HubRelay extends DurableObject<Env> {
       this.onDeviceMessage(ws, att, message);
     }
     if (this.metrics) this.maybeHeartbeat();
+    this.flushIfIdle();
   }
 
   private async onAuth(ws: WebSocket, att: HubAttachment, message: string | ArrayBuffer): Promise<void> {
@@ -654,7 +769,7 @@ export class HubRelay extends DurableObject<Env> {
     if (att.sp) return this.bye(ws, att, CODE.AUTH_FAILED, "challenge already used");
     // Spent by its first answer, right or wrong, before anything is awaited.
     att.sp = true;
-    ws.serializeAttachment(att);
+    this.save(ws, att);
     const now = Date.now();
     if (now - att.at > AUTH_TIMEOUT_MS) return this.bye(ws, att, CODE.AUTH_FAILED, "no answer to the challenge");
     let parsed: unknown;
@@ -669,11 +784,11 @@ export class HubRelay extends DurableObject<Env> {
     const result = await verifyAuth(parsed, { challenge, origin: att.o, nowMs: now, expectedHubId: att.id });
     if (!result.ok) return this.bye(ws, att, CODE.AUTH_FAILED, result.error);
     // The socket may have closed while the signature was checked.
-    if ((attachment(ws) as HubAttachment | null)?.s !== "pending") return;
+    if ((this.att(ws) as HubAttachment | null)?.s !== "pending") return;
     if (!(await this.takeTakeover(Date.now()))) {
       return this.bye(ws, att, CODE.LIMIT, "this hub reconnects too often; wait a minute");
     }
-    const current = attachment(ws) as HubAttachment | null;
+    const current = this.att(ws) as HubAttachment | null;
     if (current?.s !== "pending") return;
 
     const old = this.hub();
@@ -685,7 +800,7 @@ export class HubRelay extends DurableObject<Env> {
     current.hd = Date.now();
     current.pr = 0;
     if (this.metrics) Object.assign(current, { ma: current.hd, mh: current.hd, mf: 0, mb: 0 });
-    ws.serializeAttachment(current);
+    this.save(ws, current);
     this.hubBuffered = 0;
     this.hubProgressAt = Date.now();
     safeSend(ws, JSON.stringify({ t: "welcome", v: 1, hub_id: current.id, replaced, limits: limits(this.cfg) }));
@@ -710,10 +825,16 @@ export class HubRelay extends DurableObject<Env> {
   }
 
   private onHubMessage(ws: WebSocket, att: HubAttachment, message: string | ArrayBuffer): void {
-    // Heard: a pending liveness probe is answered by anything.
+    // Heard: a pending liveness probe is answered by anything. Written at once when it answers a probe (the alarm
+    // reads it); else when the hub was last heard need only be about right (it decides whether to probe a hub quiet
+    // for a ping interval), so it is marked, not written per frame.
     att.hd = Date.now();
-    att.pr = 0;
-    ws.serializeAttachment(att);
+    if (att.pr !== 0) {
+      att.pr = 0;
+      this.save(ws, att);
+    } else {
+      this.mark(ws, att);
+    }
     if (typeof message === "string") return this.bye(ws, att, CODE.PROTOCOL, "unexpected text frame");
     const bytes = new Uint8Array(message);
     if (bytes.length > MAX_FRAME + HEADER_LEN) {
@@ -755,28 +876,58 @@ export class HubRelay extends DurableObject<Env> {
     }
   }
 
-  /** Hub → device. The hub's credit comes back as the bytes drain from the device socket (`pump`). */
+  /**
+   * Hub → device. The hub's credit comes back as the bytes drain from the device socket: checked here at once, as
+   * each frame goes (`settle`), and by the pump only while some have not drained.
+   */
   private dataToDevice(hubWs: WebSocket, hubAtt: HubAttachment, stream: number, payload: Uint8Array): void {
     if (payload.length > MAX_FRAME) return this.bye(hubWs, hubAtt, CODE.PROTOCOL, "frame larger than max_frame");
     const device = this.device(stream);
     if (!device) return;
     const cost = dataCost(payload.length);
-    if (device.att.ow + cost > WINDOW) return this.closeStream(stream, CODE.PROTOCOL, "data beyond the window");
+    if (device.att.ow + cost > windowOf(device.att) + (device.att.sh ?? 0)) return this.closeStream(stream, CODE.PROTOCOL, "data beyond the window");
     // Only what the hub itself has in flight to devices counts here: devices
     // flooding the other direction cannot end the hub's streams.
     if (this.heldToDevices + cost > MAX_HELD_TO_DEVICES) return this.closeStream(stream, CODE.LIMIT, "relay buffer full");
     if (!safeSend(device.ws, payload.slice())) return this.closeStream(stream, CODE.GOING_AWAY, "device gone");
     device.att.ow += cost;
     if (this.metrics) countData(device.att, payload.length);
-    device.ws.serializeAttachment(device.att);
     const now = Date.now();
+    device.att.la = now;
     const flow = this.flow(stream, now);
     if (flow.inflight.length === 0) flow.progressAt = now;
     flow.inflight.push(payload.length);
     flow.inflightBytes += payload.length;
     flow.inflightCost += cost;
     this.heldToDevices += cost;
-    this.kick();
+    // What already drained goes back now, not a pump beat later; the pump runs only for what has not.
+    this.settle(stream, device.ws, device.att, flow, now);
+    this.mark(device.ws, device.att);
+    if (flow.inflight.length > 0) this.kick();
+    else if (flow.queue.length === 0) this.flows.delete(stream);
+  }
+
+  /**
+   * Accounts what of `flow`'s bytes written to its device have drained from the socket: their credit is owed back to
+   * the hub (`handBack`). Whether any drained.
+   */
+  private settle(stream: number, ws: WebSocket, att: DeviceAttachment, flow: Flow, now: number): boolean {
+    if (flow.inflight.length === 0) return false;
+    const drained = flow.inflightBytes - buffered(ws);
+    let freedBytes = 0;
+    let freedCost = 0;
+    while (flow.inflight.length > 0 && freedBytes + flow.inflight[0]! <= drained) {
+      const n = flow.inflight.shift()!;
+      freedBytes += n;
+      freedCost += dataCost(n);
+    }
+    if (freedCost === 0) return false;
+    flow.inflightBytes -= freedBytes;
+    flow.inflightCost -= freedCost;
+    this.heldToDevices -= freedCost;
+    flow.progressAt = now;
+    this.handBack(stream, ws, att, freedCost);
+    return true;
   }
 
   /** The hub granted `credit` more on `stream`: forward what waits. */
@@ -787,7 +938,7 @@ export class HubRelay extends DurableObject<Env> {
     device.att.cr += credit;
     const flow = this.flows.get(stream);
     if (flow && flow.queue.length > 0) this.drainQueue(stream, device.att, flow, Date.now());
-    device.ws.serializeAttachment(device.att);
+    this.mark(device.ws, device.att);
   }
 
   /** Whether the hub socket has room for `cost` more bytes now. */
@@ -814,7 +965,8 @@ export class HubRelay extends DurableObject<Env> {
     }
     if (sent) {
       flow.queuedSince = now;
-      this.kick();
+      // The pump watches the hub socket only while it holds something unsent.
+      if (buffered(hub.ws) > 0) this.kick();
     }
   }
 
@@ -833,9 +985,10 @@ export class HubRelay extends DurableObject<Env> {
     if ((existing === undefined || existing.queue.length === 0) && att.cr >= cost && this.hubHasRoom(hub.ws, cost)) {
       att.cr -= cost;
       if (this.metrics) countData(att, bytes.length);
-      ws.serializeAttachment(att);
+      this.mark(ws, att);
       safeSend(hub.ws, encode({ kind: "data", stream, payload: bytes }));
-      this.kick();
+      // The pump watches the hub socket only while it holds something unsent.
+      if (buffered(hub.ws) > 0) this.kick();
       return;
     }
     // No credit or no room: a browser cannot be pushed back on, so the
@@ -924,26 +1077,11 @@ export class HubRelay extends DurableObject<Env> {
         continue;
       }
       if (flow.inflight.length > 0) {
-        const unsent = buffered(device.ws);
-        const drained = flow.inflightBytes - unsent;
-        let freedBytes = 0;
-        let freedCost = 0;
-        while (flow.inflight.length > 0 && freedBytes + flow.inflight[0]! <= drained) {
-          const n = flow.inflight.shift()!;
-          freedBytes += n;
-          freedCost += dataCost(n);
-        }
-        if (freedCost > 0) {
-          flow.inflightBytes -= freedBytes;
-          flow.inflightCost -= freedCost;
-          this.heldToDevices -= freedCost;
-          flow.progressAt = now;
-          progressed = true;
-          this.handBack(stream, device.ws, device.att, freedCost);
-        }
+        if (this.settle(stream, device.ws, device.att, flow, now)) progressed = true;
         if (flow.inflight.length > 0) {
           if (now - flow.progressAt > this.cfg.writeTimeoutMs) {
-            const reason = unsent === UNKNOWN_BUFFERED ? "the relay cannot read the device socket's buffer" : "the device is not reading";
+            const unreadable = buffered(device.ws) === UNKNOWN_BUFFERED;
+            const reason = unreadable ? "the relay cannot read the device socket's buffer" : "the device is not reading";
             this.closeStream(stream, CODE.IDLE_TIMEOUT, reason);
             continue;
           }
@@ -952,7 +1090,7 @@ export class HubRelay extends DurableObject<Env> {
       }
       if (flow.queue.length > 0) {
         this.drainQueue(stream, device.att, flow, now);
-        device.ws.serializeAttachment(device.att);
+        this.mark(device.ws, device.att);
         if (flow.queue.length > 0) {
           if (now - flow.queuedSince > this.cfg.idleTimeoutMs) {
             this.closeStream(stream, CODE.IDLE_TIMEOUT, "the hub is not reading");
@@ -967,19 +1105,56 @@ export class HubRelay extends DurableObject<Env> {
     if (busy) {
       this.pumpDelay = progressed ? PUMP_MIN_MS : Math.min(this.pumpDelay * 2, PUMP_MAX_MS);
       this.pumpTimer = setTimeout(() => this.pump(), this.pumpDelay);
+    } else {
+      this.flushIfIdle();
     }
   }
 
-  /** `cost` drained to the device: owed back to the hub, granted in coalesced Windows. */
+  /**
+   * `cost` drained to the device: owed back to the hub, granted in coalesced Windows once a quarter of the stream's
+   * window is owed. A grant also grows the window (`growth`) while it is under MAX_STREAM_WINDOW, so a stream that
+   * moves bytes soon has a long pipe's worth in flight.
+   */
   private handBack(stream: number, ws: WebSocket, att: DeviceAttachment, cost: number): void {
     att.dr += cost;
-    if (att.dr >= GRANT_AT) {
+    const window = windowOf(att);
+    if (att.dr >= grantAt(window)) {
+      // Window given back while idle is paid off first: that much of what drained is not granted again.
+      const withheld = Math.min(att.sh ?? 0, att.dr);
+      if (withheld > 0) att.sh = (att.sh ?? 0) - withheld;
+      const bonus = (att.sh ?? 0) > 0 ? 0 : this.growth(window, att);
+      const credit = att.dr - withheld + bonus;
       const hub = this.hub();
-      if (hub) safeSend(hub.ws, encode({ kind: "window", stream, credit: att.dr }));
+      if (hub && credit > 0) safeSend(hub.ws, encode({ kind: "window", stream, credit }));
       att.ow -= att.dr;
       att.dr = 0;
+      if (bonus > 0) att.w = window + bonus;
     }
-    ws.serializeAttachment(att);
+    this.mark(ws, att);
+  }
+
+  /**
+   * How much a stream's window of `window` grows by at a grant: to four times its size, at most MAX_STREAM_WINDOW, and
+   * only as far as the hub's WINDOW_GROWTH has room (what every open stream has grown past OPEN_WINDOW, together).
+   */
+  private growth(window: number, self: DeviceAttachment): number {
+    if (window >= MAX_STREAM_WINDOW) return 0;
+    const now = Date.now();
+    let grown = 0;
+    for (const d of this.openDevices()) {
+      const over = windowOf(d.att) - OPEN_WINDOW;
+      if (over <= 0 || d.att === self) continue;
+      if (now - (d.att.la ?? d.att.at ?? 0) > STREAM_IDLE_MS) {
+        // Idle: its growth goes back to the budget, its window back to OPEN_WINDOW as its next grants pay it off.
+        d.att.sh = (d.att.sh ?? 0) + over;
+        d.att.w = OPEN_WINDOW;
+        this.mark(d.ws, d.att);
+        continue;
+      }
+      grown += over;
+    }
+    grown += Math.max(0, window - OPEN_WINDOW);
+    return Math.max(0, Math.min(3 * window, MAX_STREAM_WINDOW - window, WINDOW_GROWTH - grown));
   }
 
   private dropFlow(stream: number): void {
@@ -999,7 +1174,7 @@ export class HubRelay extends DurableObject<Env> {
    */
   private endDevice(ws: WebSocket, att: DeviceAttachment, hubGone?: { activeAfter: number }): void {
     att.s = "done";
-    ws.serializeAttachment(att);
+    this.save(ws, att);
     this.dropFlow(att.id);
     if (this.metrics) this.quietly(() => this.tunnelClosed(att, hubGone));
   }
@@ -1029,7 +1204,7 @@ export class HubRelay extends DurableObject<Env> {
   private openDevices(): { ws: WebSocket; att: DeviceAttachment }[] {
     const out: { ws: WebSocket; att: DeviceAttachment }[] = [];
     for (const ws of this.ctx.getWebSockets(TAG_DEVICE)) {
-      const att = attachment(ws);
+      const att = this.att(ws);
       if (att?.r === "dev" && att.s === "open") out.push({ ws, att });
     }
     return out;
@@ -1043,7 +1218,7 @@ export class HubRelay extends DurableObject<Env> {
     const wasAuthed = att.s === "authed";
     if (wasAuthed && this.metrics) this.quietly(() => this.hubOffline(ws));
     att.s = "done";
-    ws.serializeAttachment(att);
+    this.save(ws, att);
     safeSend(ws, JSON.stringify({ t: "bye", code, reason }));
     safeClose(ws, code, reason);
     if (wasAuthed) this.closeAllDevices(CODE.HUB_GONE, "hub disconnected");
@@ -1063,14 +1238,14 @@ export class HubRelay extends DurableObject<Env> {
 
   /** A socket ended from the far side: `code` null when it just broke. */
   private gone(ws: WebSocket, code: number | null): void {
-    const att = attachment(ws);
+    const att = this.att(ws);
     if (!att) return;
     if (att.r === "hub") {
       const wasAuthed = att.s === "authed";
       if (att.s === "done") return;
       if (wasAuthed && this.metrics) this.quietly(() => this.hubOffline(ws));
       att.s = "done";
-      ws.serializeAttachment(att);
+      this.save(ws, att);
       if (wasAuthed) this.closeAllDevices(CODE.HUB_GONE, "hub disconnected");
     } else if (att.r === "dev" && att.s === "open") {
       this.endDevice(ws, att);
@@ -1116,7 +1291,7 @@ export class HubRelay extends DurableObject<Env> {
   private metricsHubId(): string | undefined {
     if (this.hubId) return this.hubId;
     for (const ws of this.ctx.getWebSockets(TAG_HUB)) {
-      const att = attachment(ws);
+      const att = this.att(ws);
       if (att?.r === "hub" && att.id) return (this.hubId = att.id);
     }
     return undefined;
@@ -1145,7 +1320,7 @@ export class HubRelay extends DurableObject<Env> {
       // Authenticated before metrics were on: start its clock now.
       hub.att.ma = hub.att.mh = now;
       hub.att.mf = hub.att.mb = 0;
-      hub.ws.serializeAttachment(hub.att);
+      this.save(hub.ws, hub.att);
       this.heartbeatDue = now + HEARTBEAT_INTERVAL_MS;
       return;
     }
@@ -1180,12 +1355,12 @@ export class HubRelay extends DurableObject<Env> {
     for (const { ws, att } of unreported) {
       att.hf = att.mf ?? 0;
       att.hb = att.mb ?? 0;
-      ws.serializeAttachment(att);
+      this.save(ws, att);
     }
     hub.att.mh = now;
     hub.att.mf = 0;
     hub.att.mb = 0;
-    hub.ws.serializeAttachment(hub.att);
+    this.save(hub.ws, hub.att);
     this.heartbeatDue = now + HEARTBEAT_INTERVAL_MS;
   }
 
@@ -1195,7 +1370,7 @@ export class HubRelay extends DurableObject<Env> {
    * own attachment, the freshest copy, before it is marked done.
    */
   private hubOffline(ws: WebSocket): void {
-    const att = attachment(ws);
+    const att = this.att(ws);
     if (att?.r !== "hub" || att.s !== "authed") return;
     this.hubId ??= att.id;
     const now = Date.now();
@@ -1232,7 +1407,7 @@ export class HubRelay extends DurableObject<Env> {
       if (hub && (f > 0 || b > 0)) {
         hub.att.mf = (hub.att.mf ?? 0) + f;
         hub.att.mb = (hub.att.mb ?? 0) + b;
-        hub.ws.serializeAttachment(hub.att);
+        this.save(hub.ws, hub.att);
       }
       activeAfter = this.openDevices().length;
     }

@@ -21,7 +21,11 @@ const hubKey = process.env.PILL_LINK_LIVE_HUB_KEY ?? "";
 const live = { skip: !relay || !hubKey || process.env.PILL_LINK_LIVE_CF !== "1" ? "scripts/interop-cf.sh runs these" : false };
 const slow = { skip: live.skip || (process.env.PILL_LINK_LIVE_SLOW !== "1" ? "set PILL_LINK_LIVE_SLOW=1" : false) };
 const text = new TextDecoder();
-const WINDOW = 65536;
+/** Device → hub credit per stream (`welcome`'s window). */
+const WINDOW = 4 * 1024 * 1024;
+/** The hub's credit toward a device when a stream opens (its Open frame), and the most it grows to. */
+const OPEN_WINDOW = 1024 * 1024;
+const MAX_STREAM_WINDOW = 4 * 1024 * 1024;
 const PING_MS = Number(process.env.PILL_LINK_LIVE_PING_MS ?? 20_000);
 const IDLE_MS = Number(process.env.PILL_LINK_LIVE_IDLE_MS ?? 300_000);
 const WRITE_MS = Number(process.env.PILL_LINK_LIVE_WRITE_MS ?? 20_000);
@@ -221,34 +225,36 @@ test("flow control both ways, with the Rust relay's accounting", live, async () 
   const device = await rawDevice(relay, keys.hubId);
   const open = await hub.nextFrame();
   assert.ok(open?.kind === "open");
-  assert.equal(open.window, WINDOW);
+  assert.equal(open.window, OPEN_WINDOW);
   const stream = open.stream;
 
-  // Device -> hub: six 16,000-byte frames, and the hub grants nothing yet.
+  // Device -> hub: a window's worth of 16,000-byte frames and two more, and the hub grants nothing yet.
   const size = 16_000;
-  for (let i = 0; i < 6; i++) device.send(new Uint8Array(size).fill(i + 1));
   const fits = Math.floor(WINDOW / dataCost(size));
+  const total = fits + 2;
+  for (let i = 0; i < total; i++) device.send(new Uint8Array(size).fill((i + 1) & 255));
   for (let i = 0; i < fits; i++) {
     const frame = await hub.nextFrame();
     assert.ok(frame?.kind === "data" && frame.stream === stream, `frame ${i}`);
     assert.equal(frame.payload.length, size);
-    assert.equal(frame.payload[0], i + 1);
+    assert.equal(frame.payload[0], (i + 1) & 255);
   }
   assert.equal(await hub.nextFrame(800), null, "nothing beyond the window");
   // A grant releases exactly what it covers.
   hub.sendFrame({ kind: "window", stream, credit: dataCost(size) });
   const released = await hub.nextFrame();
-  assert.ok(released?.kind === "data" && released.payload[0] === fits + 1);
+  assert.ok(released?.kind === "data" && released.payload[0] === ((fits + 1) & 255));
   assert.equal(await hub.nextFrame(500), null);
-  hub.sendFrame({ kind: "window", stream, credit: (6 - fits - 1) * dataCost(size) });
+  hub.sendFrame({ kind: "window", stream, credit: (total - fits - 1) * dataCost(size) });
   const last = await hub.nextFrame();
-  assert.ok(last?.kind === "data" && last.payload[0] === 6);
+  assert.ok(last?.kind === "data" && last.payload[0] === (total & 255));
 
-  // Hub -> device: data arrives unchanged and credit comes back.
+  // Hub -> device: data arrives unchanged and credit comes back, once a quarter of the Open window has drained.
   const payload = new Uint8Array(17_000).map((_, i) => i & 255);
-  for (let i = 0; i < 3; i++) hub.sendFrame({ kind: "data", stream, payload });
+  const n = Math.ceil(OPEN_WINDOW / 4 / dataCost(payload.length));
+  for (let i = 0; i < n; i++) hub.sendFrame({ kind: "data", stream, payload });
   let granted = 0;
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < n; i++) {
     const got = await device.next();
     assert.ok(got instanceof Uint8Array);
     assert.deepEqual(got, payload);
@@ -258,7 +264,9 @@ test("flow control both ways, with the Rust relay's accounting", live, async () 
     if (frame === null) break;
     if (frame.kind === "window" && frame.stream === stream) granted += frame.credit;
   }
-  assert.ok(granted >= 2 * dataCost(17_000) && granted <= 3 * dataCost(17_000), `granted ${granted}`);
+  // What drained (at least a quarter of the window), and the window's growth to MAX_STREAM_WINDOW.
+  const growth = MAX_STREAM_WINDOW - OPEN_WINDOW;
+  assert.ok(granted >= OPEN_WINDOW / 4 + growth && granted <= n * dataCost(17_000) + growth, `granted ${granted}`);
 
   // Granting beyond the window loses the stream (4000), on both sides.
   hub.sendFrame({ kind: "window", stream, credit: WINDOW });
@@ -374,7 +382,7 @@ test("a device that stops reading: grants stop, the stream closes 4008 on both s
   const stream = open.stream;
   const payload = new Uint8Array(17_000).fill(5);
   const cost = dataCost(payload.length);
-  let credit = WINDOW;
+  let credit = OPEN_WINDOW;
   let sent = 0;
   let granted = 0;
   let lastGrantAt = Date.now();
@@ -397,10 +405,10 @@ test("a device that stops reading: grants stop, the stream closes 4008 on both s
     }
   }
   assert.deepEqual(closed, { code: 4008, reason: "the device is not reading" });
-  // The hub never had more than a window out, and it was cut off one write
+  // The hub never had more than its (grown) window out, and it was cut off one write
   // timeout after the device's buffers filled: what it sent is bounded by
   // what the socket's buffers took, not by how long it kept trying.
-  assert.ok(sent - granted <= WINDOW, `${sent - granted} in flight`);
+  assert.ok(sent - granted <= MAX_STREAM_WINDOW, `${sent - granted} in flight`);
   const silence = Date.now() - lastGrantAt;
   assert.ok(silence >= WRITE_MS - 1000, `closed ${silence} ms after the last grant`);
   assert.ok(sent < 64 * 1024 * 1024, `sent ${sent}`);
@@ -423,7 +431,7 @@ test("a hub sending past its window to a stalled device loses the stream (4000)"
   const payload = new Uint8Array(17_000);
   const cost = dataCost(payload.length);
   // Fill the device's buffers until grants stop coming.
-  let credit = WINDOW;
+  let credit = OPEN_WINDOW;
   let quietSince = Date.now();
   while (Date.now() - quietSince < 1_000) {
     while (credit >= cost) {

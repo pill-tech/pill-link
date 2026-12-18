@@ -213,6 +213,8 @@ test("a hub that answers a probe whose alarm failed is heard, and not probed aga
   const pong = encode({ kind: "pong", nonce: ping.nonce });
   await s.relay.webSocketMessage(s.hub, pong.slice().buffer as ArrayBuffer);
   assert.equal(s.hub.closed, null);
+  // When the hub was heard is written within FLUSH_MS (never once per frame): written now, as its timer would.
+  (s.relay as unknown as { flush(): void }).flush();
   assert.equal((s.hub.deserializeAttachment() as { hd: number }).hd, s.now);
   await s.status();
   assert.equal(s.pings(), 1, "heard within a ping interval: no new probe");
