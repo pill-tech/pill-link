@@ -61,16 +61,58 @@ An authenticated hub with idle tunnels lets its object hibernate, and nothing wa
   The pump runs only while bytes are in flight: unsent in a socket's buffer (`bufferedAmount`), or
   waiting for the hub's credit; credit for what drained at once goes back with the frame itself.
   Its beat backs off to 64 ms at most, so its timer (which keeps the object from hibernating, and
-  so billed) outlives the last bytes' drain by at most that.
+  so billed) outlives the last bytes' drain by at most that. Bytes leaving a socket mid-frame count
+  as progress, so it stays at its fastest beat (5 ms) while a large frame drains, and new bytes in
+  flight bring a backed-off beat forward.
+- **Dead sockets cost nothing.** A `bye` or close queued on a black-holed socket keeps the object's
+  WebSocket pump awake (and billed, 60 s a minute) until TCP gives up on it, 8 to 15 minutes later
+  (`workerd#8243`; `setHibernatableWebSocketEventTimeout` does not bound it). So a hub that timed
+  out (no answer to its challenge, no answer to a liveness probe, or not reading its socket for the
+  write timeout) is sent no `bye`, and a device that stopped reading is sent nothing more. Once no
+  peer is left (no hub socket still authenticating or authenticated, no open tunnel), the object
+  sets its alarm to what is still due and resets at once with `ctx.abort(reason, { retryAlarm:
+  false })`, which drops the stuck write. A healthy hub or a hub still within its auth time keeps
+  the object (and the dead socket is left to the runtime). Tunnels of a hub that timed out may see
+  an abnormal close (1006) instead of 4012 when the reset beats their close frame; they reconnect
+  as for any lost connection and see 4004 until the hub is back.
 
 So the bill is requests and messages actually relayed, not connected time.
+
+### Fair use and memory
+
+- **Per-hub byte bucket.** The data a hub's tunnels carry, both ways together, is bounded by a
+  lazily refilled token bucket in the object's memory: 2 GiB at once, then 100 MiB/s
+  (`PILL_LINK_HUB_BYTES_BURST`, `PILL_LINK_HUB_BYTES_PER_SEC`; 0 or unset keeps these defaults).
+  It refills only when bytes are taken, with no timer or alarm, so idle hubs still cost nothing;
+  a hibernation starts it full again. A frame past it closes only its own stream, 4029 "hub
+  transfer rate limit"; the hub and its other tunnels carry on. Normal transfers never reach it.
+- **Memory ceiling.** Bytes written to a socket and not yet sent count toward the object's
+  128 MiB isolate (`workerd#8477`), so the three budgets stay within 48 MiB together: hub data not
+  yet drained to devices 24 MiB, device data waiting for the hub 12 MiB, the hub socket's unsent
+  bytes 8 MiB (44 MiB).
+
+### Billing alerts (recommended for a hosted relay)
+
+Set these in the Cloudflare dashboard (Notifications → Usage-based billing) on the account that
+runs the relay, scaled to its number of hubs:
+
+| Metric | Alert at | Why |
+| --- | --- | --- |
+| Durable Objects duration (GB-s, daily) | 2× the trailing 7-day daily mean, and an absolute floor of 50,000 GB-s/day | A stuck object (a dead socket's pump, a pump that never stops) bills 60 s a minute; idle hubs bill nothing |
+| Durable Objects requests (daily; incoming WebSocket messages count 1 per 20) | 2× the 7-day mean | Traffic surges or a looping client; 512 KiB frames halve messages per byte |
+| Workers requests (daily) | 2× the 7-day mean | Connect or tunnel storms past the rate limiting bindings |
+| Monthly spend (Billing → Budget alerts) | 50 %, 80 % and 100 % of the month's budget | A backstop for everything above |
+
+Duration is what an idle relay must never accrue: a daily DO duration well above what the day's
+transfers explain points at objects kept awake without traffic.
 
 ## Differences from the Rust relay
 
 The wire protocol and close codes are the Rust relay's. Its limits are larger (protocol v1 lets a relay announce
-its own): `max_frame` 256 KiB + 64 (17 KiB on the Rust relay), so hubs that read it may agree 256 KiB fragments
-with their devices (`PLK2`, docs/protocol.md), and a 4 MiB `window`, so one stream can keep a long leg full. What a
-Worker cannot do, or need not:
+its own): `max_frame` 512 KiB + 64 (17 KiB on the Rust relay), so hubs that read it may agree 512 KiB fragments
+with their devices (`PLK2`, docs/protocol.md; hubs and devices that top out at 256 KiB agree 256 KiB, and `PLK1`
+peers keep 16 KiB), and an 8 MiB `window`, so one stream can keep a long leg full. What a Worker cannot do, or need
+not:
 
 | | Rust relay | Cloudflare relay |
 | --- | --- | --- |
@@ -78,11 +120,11 @@ Worker cannot do, or need not:
 | Relay → hub pings | binary `Ping` every 20 s, drops a silent hub after 60 s (4014) | none while idle; a hub's RFC 6455 pings are answered by the edge. A hub quiet for a ping interval gets one `Ping` frame when a tunnel opens or its status is asked, and 10 s to answer (else 4014, tunnels 4012) |
 | Device pings | WebSocket pings every 20 s; answered pings count as activity | none sent; text `ping` → `pong` at the edge; RFC 6455 pings answered by the edge |
 | Idle tunnels | closed after 300 s with no traffic (4008) | kept; a dead peer is noticed when the edge closes its socket |
-| Window toward devices | the `window` of `welcome`, fixed | the Open frame's 1 MiB, grown fourfold at the first grant to 4 MiB, while every stream's growth together stays within 8 MiB per hub (a hub adds any Window credit it gets to its own; only data past the grown window ends a stream, 4000) |
-| Device data without credit | held back over TCP | waits in memory: 4 MiB per stream and 12 MiB per hub, else 4029 "relay buffer full". A full hub budget closes the stream holding the most (the sender itself when no other holds strictly more than it would), so one flooding device cannot keep others from queueing. Nothing of it sent on for 300 s → 4008 "the hub is not reading" |
-| Hub data not yet drained to devices | held back over TCP | its own budget of 24 MiB per hub (16 Open windows and all the growth; each stream's window already bounds it), else that stream 4029 "relay buffer full". Device data never counts against it, so devices flooding the hub cannot end the hub's streams to anyone else |
+| Window toward devices | the `window` of `welcome`, fixed | the Open frame's 2 MiB (two 512 KiB frames: a hub agrees a fragment only when two of its sealed frames fit), grown fourfold at the first grant to 8 MiB, while every stream's growth together stays within 12 MiB per hub (a hub adds any Window credit it gets to its own; only data past the grown window ends a stream, 4000) |
+| Device data without credit | held back over TCP | waits in memory: 8 MiB per stream and 12 MiB per hub, else 4029 "relay buffer full". A full hub budget closes the stream holding the most (the sender itself when no other holds strictly more than it would), so one flooding device cannot keep others from queueing. Nothing of it sent on for 300 s → 4008 "the hub is not reading" |
+| Hub data not yet drained to devices | held back over TCP | its own budget of 24 MiB per hub (6 Open windows and all the growth; each stream's window already bounds it), else that stream 4029 "relay buffer full". Device data never counts against it, so devices flooding the hub cannot end the hub's streams to anyone else |
 | Hub → device credit | handed back when the write to the device completes; device not reading 20 s → 4008 | handed back as the bytes drain from the device socket (`bufferedAmount`), checked as each hub frame is forwarded and by the pump only while some have not drained, coalesced per quarter window; nothing drained for 20 s → 4008 "the device is not reading". A `bufferedAmount` the relay cannot read (not a finite number ≥ 0, or a throwing getter) counts as nothing drained: 4008 "the relay cannot read the device socket's buffer" |
-| Hub not reading | write timeout 20 s → 4014 | device data waits while the hub socket has 4 MiB unsent; nothing drained for 20 s → 4014 "the hub is not reading". A `bufferedAmount` the relay cannot read counts as full, and a count becoming readable again is not progress: 4014 "the relay cannot read the hub socket's buffer" |
+| Hub not reading | write timeout 20 s → 4014 | device data waits while the hub socket has 8 MiB unsent; nothing drained for 20 s → 4014 "the hub is not reading", with no `bye` (it would only queue behind what the hub never took). A `bufferedAmount` the relay cannot read counts as full, and a count becoming readable again is not progress: 4014 "the relay cannot read the hub socket's buffer" |
 | Device message larger than `max_frame` | refused at its frame header (1009) | the runtime reads the whole message first (up to 32 MiB), then 1009 |
 | Per-address limits | in process | Workers rate limiting bindings (`wrangler.toml`), a minute's allowance each, keyed like the Rust relay's rates (IPv4 address or IPv6 /64): hub connects (`HUB_CONNECT_LIMITER`, 30), tunnel opens (`TUNNEL_LIMITER`, 120), status (`STATUS_LIMITER`, 60) and pairing links (`PAIR_LIMITER`, 60; 429 "too many pairing requests", checked before the id, the metrics point and the redirect). They **fail open** on purpose: with a binding unset, or a call to it throwing (Rate Limiting unavailable), the request goes through. They are a first line against floods, not a security boundary: every path behind them is bounded on its own, and a Rate Limiting outage must not take pairing, status and tunnels down with it. Per hub, in the object: takeovers (persisted), stream opens, the stream caps, pings |
 | Open tunnels per hub | 256 streams per hub (`max_streams_per_hub`). Per address the cap is **relay-wide**, across every hub: `max_tunnels_per_ip` 128 per IPv4 address or IPv6 /64 (256 per /56, 512 per /48), refused at the upgrade with HTTP 429 "too many open tunnels from this address" (`crates/server/src/tunnel.rs`). It never evicts an open tunnel | Per hub (each hub is its own object; nothing is relay-wide): 256 streams per hub (`maxStreams`), and per address 32 per IPv4 address or IPv6 /64, 64 per /56 and 128 per /48 (never above `maxStreams`; IPv4-mapped IPv6 counts as its IPv4 address). Refusals are 4029 on an accepted socket, not HTTP 429. Below the hub's cap, a caller past its share gets 4029 "too many streams to this hub from this address". **At** the hub's cap a caller past its share gets 4029 "too many streams to this hub" and evicts nothing. Otherwise, at the cap, the hub **evicts**: the oldest tunnel of the most crowded group (an IPv4 address or IPv6 /48) is closed with 4029 "evicted: hub at stream limit" (the hub gets `Close`) to admit a caller from a group holding strictly fewer; when no group holds more than the caller's, the caller gets 4029 "too many streams to this hub". The eviction is decided before any rate is spent and done only once the caller's address and hub open rates let it in |
@@ -124,7 +166,8 @@ object with no active time between connecting and the next message (Cloudflare's
 Tuning (all optional; defaults are the Rust relay's): `PILL_LINK_PING_INTERVAL_MS` (20000),
 `PILL_LINK_IDLE_TIMEOUT_MS` (300000), `PILL_LINK_WRITE_TIMEOUT_MS` (20000), `PILL_LINK_MAX_STREAMS`
 (256). `wrangler.toml` sets none of them, and `test/config.test.ts` checks that it doesn't.
-`wrangler.test.toml` sets short ones for the live tests.
+`wrangler.test.toml` sets short ones for the live tests. Fair use: `PILL_LINK_HUB_BYTES_BURST`
+(2 GiB) and `PILL_LINK_HUB_BYTES_PER_SEC` (100 MiB/s), set in no wrangler file.
 
 ## Metrics
 

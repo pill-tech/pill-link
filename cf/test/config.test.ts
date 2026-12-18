@@ -20,7 +20,14 @@ registerHooks({
 });
 
 // Imported by URL so the test's type check does not pull in the Workers types.
-type Config = { pingIntervalMs: number; idleTimeoutMs: number; writeTimeoutMs: number; maxStreams: number };
+type Config = {
+  pingIntervalMs: number;
+  idleTimeoutMs: number;
+  writeTimeoutMs: number;
+  maxStreams: number;
+  hubBytesBurst: number;
+  hubBytesPerSec: number;
+};
 const { config, limits } = (await import(new URL("../src/hub_relay.ts", import.meta.url).href)) as {
   config: (env: Record<string, string | undefined>) => Config;
   limits: (cfg: Config) => Record<string, number>;
@@ -29,7 +36,17 @@ const { config, limits } = (await import(new URL("../src/hub_relay.ts", import.m
 /** The tuning settings config() reads. */
 const TUNING = ["PILL_LINK_PING_INTERVAL_MS", "PILL_LINK_IDLE_TIMEOUT_MS", "PILL_LINK_WRITE_TIMEOUT_MS", "PILL_LINK_MAX_STREAMS"];
 
-const DEFAULTS: Config = { pingIntervalMs: 20_000, idleTimeoutMs: 300_000, writeTimeoutMs: 20_000, maxStreams: 256 };
+/** The fair-use settings: unset in every wrangler file, so the relay's generous defaults hold. */
+const FAIR_USE = ["PILL_LINK_HUB_BYTES_BURST", "PILL_LINK_HUB_BYTES_PER_SEC"];
+
+const DEFAULTS: Config = {
+  pingIntervalMs: 20_000,
+  idleTimeoutMs: 300_000,
+  writeTimeoutMs: 20_000,
+  maxStreams: 256,
+  hubBytesBurst: 2 * 1024 * 1024 * 1024,
+  hubBytesPerSec: 100 * 1024 * 1024,
+};
 
 /** Which config() field each tuning setting sets. */
 const FIELDS: [string, keyof Config][] = [
@@ -61,10 +78,10 @@ test("with no tuning set, config() gives the Rust relay's defaults", () => {
   assert.deepEqual(config({}), DEFAULTS);
 });
 
-test("welcome announces the production limits: 256 KiB fragments (PLK2) and a 4 MiB window", () => {
+test("welcome announces the production limits: 512 KiB fragments (PLK2) and an 8 MiB window", () => {
   assert.deepEqual(limits(config({})), {
-    max_frame: 256 * 1024 + 64,
-    window: 4 * 1024 * 1024,
+    max_frame: 512 * 1024 + 64,
+    window: 8 * 1024 * 1024,
     max_streams: 256,
     ping_interval_ms: 20_000,
     idle_timeout_ms: 300_000,
@@ -78,6 +95,10 @@ test("wrangler.toml sets no tuning, so production runs on the defaults", () => {
   assert.deepEqual(tuningIn(prod), []);
   // Control: the same check finds the test config's short values.
   assert.deepEqual(tuningIn(wrangler("wrangler.test.toml")), TUNING);
+  // Fair use is never tuned in a wrangler file: production and the live suites run on the defaults.
+  for (const file of ["wrangler.toml", "wrangler.test.toml"]) {
+    assert.deepEqual(FAIR_USE.filter((name) => wrangler(file).includes(name)), [], file);
+  }
 });
 
 test("the wrangler check finds tuning however TOML spells the key", () => {
@@ -103,11 +124,23 @@ test("config() reads exactly the tuning settings, each into its own field", () =
     },
   });
   assert.deepEqual(config(env), DEFAULTS);
-  assert.deepEqual([...new Set(read)].sort(), [...TUNING].sort());
+  assert.deepEqual([...new Set(read)].sort(), [...TUNING, ...FAIR_USE].sort());
   assert.deepEqual(FIELDS.map(([name]) => name), TUNING);
   for (const [name, field] of FIELDS) {
     assert.deepEqual(config({ [name]: "4000" }), { ...DEFAULTS, [field]: 4000 }, name);
   }
+});
+
+test("fair use: 0, unset or out of range keeps the defaults; a whole number in range is taken", () => {
+  for (const bad of ["", "0", "-1", "abc", "1.5", "1000", String(2 ** 41)]) {
+    assert.equal(config({ PILL_LINK_HUB_BYTES_BURST: bad }).hubBytesBurst, DEFAULTS.hubBytesBurst, bad);
+    assert.equal(config({ PILL_LINK_HUB_BYTES_PER_SEC: bad }).hubBytesPerSec, DEFAULTS.hubBytesPerSec, bad);
+  }
+  assert.deepEqual(config({ PILL_LINK_HUB_BYTES_BURST: String(64 * 1024 * 1024), PILL_LINK_HUB_BYTES_PER_SEC: String(1024 * 1024) }), {
+    ...DEFAULTS,
+    hubBytesBurst: 64 * 1024 * 1024,
+    hubBytesPerSec: 1024 * 1024,
+  });
 });
 
 test("a setting that is not a whole number in range falls back to its default", () => {

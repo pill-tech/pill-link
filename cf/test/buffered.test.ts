@@ -43,8 +43,8 @@ const { HubRelay, buffered, UNKNOWN_BUFFERED, CODE, WINDOW, OPEN_WINDOW } = rela
 
 const WRITE_TIMEOUT_MS = 1_000;
 const IDLE_TIMEOUT_MS = 5_000;
-/** A hub backlog over the relay's 4 MiB room: a hub that is not reading. */
-const HUB_STALLED = 8 * 1024 * 1024;
+/** A hub backlog over the relay's 8 MiB room: a hub that is not reading. */
+const HUB_STALLED = 16 * 1024 * 1024;
 /** 16 KiB frames enough to drain a quarter of a stream's Open window: what earns the hub a Window back. */
 const TO_GRANT = Math.ceil(OPEN_WINDOW / 4 / dataCost(16 * 1024));
 
@@ -235,7 +235,8 @@ for (const [name, reading] of BAD_READINGS) {
     // Past it: a hub that never had room is dropped, its streams with it.
     run(600);
     assert.deepEqual(hub.frames(), [], "the waiting data never went out");
-    assert.deepEqual(hub.sent, [JSON.stringify({ t: "bye", code: CODE.HEARTBEAT_TIMEOUT, reason: HUB_UNREADABLE })]);
+    // Timed out on its writes: told nothing (a bye would only queue behind what it never took).
+    assert.deepEqual(hub.sent, []);
     assert.deepEqual(hub.closed, { code: CODE.HEARTBEAT_TIMEOUT, reason: HUB_UNREADABLE });
     assert.deepEqual(device.closed, { code: CODE.HUB_GONE, reason: "hub disconnected" });
   });
@@ -290,7 +291,7 @@ test("recovery: a device count NaN for 500 ms, then 0, hands the credit back wit
   assert.deepEqual(hub.frames().filter((f) => f.kind === "window"), [], "no credit while the count is unknown");
 
   run(WRITE_TIMEOUT_MS * 3);
-  // What drained, and the window grown fourfold (1 MiB to 4 MiB) on the first grant.
+  // What drained, and the window grown fourfold (2 MiB to 8 MiB) on the first grant.
   assert.deepEqual(hub.frames().filter((f) => f.kind === "window"), [
     { kind: "window", stream: 1, credit: TO_GRANT * dataCost(16 * 1024) + 3 * OPEN_WINDOW },
   ]);
