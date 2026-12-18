@@ -13,6 +13,10 @@
 //   POST /v1/push/send             a hub's signed, end-to-end encrypted push to
 //                                  APNs or FCM (src/push.ts); stateless, nothing
 //                                  stored or logged (429 past PUSH_LIMITER)
+//   GET /.well-known/apple-app-site-association
+//   GET /.well-known/assetlinks.json
+//                                  the mobile apps' claim on /pair/* (src/well_known.ts):
+//                                  JSON, public, max-age=3600, never a redirect
 // Every other route answers GET and HEAD only.
 // The legacy /v1/hub/connect (no id) is refused with 400: a relay that
 // routes by id before reading a byte needs the id up front.
@@ -22,12 +26,16 @@ import { addressKey, escapeHtml, json, percentEncode, relayOrigin, text, withSec
 import { type Env, HubRelay } from "./hub_relay.ts";
 import { edgeCountry, emitHubMetric, isPairVisit, metricsEnabled, withEdgeCountry } from "./metrics.ts";
 import { handlePush, PUSH_PATH, type PushEnv } from "./push.ts";
+import { type WellKnownEnv, wellKnown } from "./well_known.ts";
 
 export { HubRelay };
 export type { Env };
 
-/** The Worker's bindings: the relay's, and the push relay's optional limiter and provider credentials. */
-type WorkerEnv = Env & PushEnv;
+/**
+ * The Worker's bindings: the relay's, the push relay's optional limiter and
+ * provider credentials, and the mobile apps' optional link settings.
+ */
+type WorkerEnv = Env & PushEnv & WellKnownEnv;
 
 const VERSION = "0.1.0";
 const ROOT_TEXT =
@@ -106,6 +114,7 @@ async function route(request: Request, env: WorkerEnv, ctx: ExecutionContext): P
     return json({ ok: true, protocol: 1, version: VERSION }, 200, { "Cache-Control": "no-store" });
   }
   if (parts.length === 3 && parts[1] === "pair") return await pair(env, request, parts[2] ?? "", ctx);
+  if (parts[1] === ".well-known") return wellKnown(path, env) ?? text("not found\n", 404);
 
   // /v1/hub/{hub_id}/status
   if (parts.length === 5 && parts[1] === "v1" && parts[2] === "hub" && parts[4] === "status" && parts[3] !== "connect") {
