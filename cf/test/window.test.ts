@@ -118,14 +118,18 @@ function setup(t: TestContext, streams = 1) {
   return { relay, hub, devices, fromHub, fromDevice, writes, att, internals, flush, tick: (ms: number) => t.mock.timers.tick(ms) };
 }
 
-const FRAG = 256 * 1024;
+const FRAG = 512 * 1024;
 
-test("limits: 256 KiB fragments fit a frame; the Open window holds two; WINDOW keeps a 160 ms leg full", () => {
+test("limits: 512 KiB fragments fit a frame; the Open window holds two; WINDOW keeps a 160 ms leg full", () => {
   assert.ok(MAX_FRAME >= 1 + FRAG + 16);
   assert.ok(MAX_FRAME < MiB, "under Cloudflare's 1 MiB message");
   assert.ok(OPEN_WINDOW >= 2 * dataCost(MAX_FRAME));
-  assert.equal(WINDOW, 4 * MiB);
-  assert.equal(MAX_STREAM_WINDOW, 4 * MiB);
+  // A hub agrees 512 KiB only when two of its sealed frames fit the Open window: 1 MiB would not (2 × 524,433).
+  assert.ok(2 * dataCost(1 + FRAG + 16) > MiB);
+  assert.equal(OPEN_WINDOW, 2 * MiB);
+  assert.equal(WINDOW, 8 * MiB);
+  assert.equal(MAX_STREAM_WINDOW, 8 * MiB);
+  assert.equal(WINDOW_GROWTH, 12 * MiB);
 });
 
 test("no attachment is written per frame while bytes are in flight; once nothing is, all of it at once, no timer left", async (t) => {
@@ -190,11 +194,11 @@ test("bytes that have not drained are still handed back by the pump, once they d
 test("a stream's window grows to MAX_STREAM_WINDOW, and data past the grown window still ends it", async (t) => {
   const s = setup(t);
   const device = s.devices[0]!;
-  // Fill the Open window, drained: grant + growth to 4 MiB.
+  // Fill the Open window, drained: grant + growth to 8 MiB.
   for (let i = 0; i < OPEN_WINDOW / 4 / FRAG; i++) await s.fromHub(1, FRAG);
   s.tick(FLUSH_MS);
   assert.equal(s.att(device).w, MAX_STREAM_WINDOW);
-  // Now 4 MiB may be in flight to a device that stops reading.
+  // Now 8 MiB may be in flight to a device that stops reading.
   device.unsent = Number.MAX_SAFE_INTEGER;
   const fits = Math.floor(MAX_STREAM_WINDOW / dataCost(FRAG));
   for (let i = 0; i < fits; i++) await s.fromHub(1, FRAG);
@@ -211,12 +215,12 @@ test("windows grow only within the hub's WINDOW_GROWTH, together", async (t) => 
   }
   s.tick(FLUSH_MS);
   const grown = s.devices.map((d) => s.att(d).w! - OPEN_WINDOW);
-  // 8 MiB of growth: the first two streams grow 3 MiB each, the third the 2 MiB left, the fourth none.
-  assert.deepEqual(grown, [3 * MiB, 3 * MiB, 2 * MiB, 0]);
+  // 12 MiB of growth: the first two streams grow 6 MiB each (2 → 8 MiB), the others none.
+  assert.deepEqual(grown, [6 * MiB, 6 * MiB, 0, 0]);
   assert.equal(grown.reduce((a, b) => a + b, 0), WINDOW_GROWTH);
 });
 
-test("streams that went idle give their growth back: a later stream grows to 4 MiB, and an idle one shrinks as it pays it off", async (t) => {
+test("streams that went idle give their growth back: a later stream grows to 8 MiB, and an idle one shrinks as it pays it off", async (t) => {
   const streams = 4;
   const s = setup(t, streams);
   const growOnce = async (id: number) => {
@@ -225,13 +229,13 @@ test("streams that went idle give their growth back: a later stream grows to 4 M
   for (let id = 1; id <= 3; id++) await growOnce(id);
   const w = () => s.devices.map((d) => (s.att(d).w ?? OPEN_WINDOW) - OPEN_WINDOW);
   s.flush();
-  assert.deepEqual(w(), [3 * MiB, 3 * MiB, 2 * MiB, 0], "the budget spent first come");
+  assert.deepEqual(w(), [6 * MiB, 6 * MiB, 0, 0], "the budget spent first come");
   // Streams 1-3 send nothing for longer than STREAM_IDLE_MS; stream 4 starts moving bytes.
   s.tick(STREAM_IDLE_MS + 1);
   await growOnce(4);
   s.flush();
-  assert.deepEqual(w(), [0, 0, 0, 3 * MiB], "the idle streams' growth is back in the budget: the new one grows to 4 MiB");
-  // Stream 1 still may use the credit it holds (its old 4 MiB): taken, and its grants withhold the excess until paid off.
+  assert.deepEqual(w(), [0, 0, 0, 6 * MiB], "the idle streams' growth is back in the budget: the new one grows to 8 MiB");
+  // Stream 1 still may use the credit it holds (its old 8 MiB): taken, and its grants withhold the excess until paid off.
   const one = s.devices[0]!;
   one.unsent = Number.MAX_SAFE_INTEGER;
   const before = s.hub.windows().length;
@@ -244,8 +248,8 @@ test("streams that went idle give their growth back: a later stream grows to 4 M
   s.flush();
   const now = s.att(one);
   assert.equal(now.sh ?? 0, 0, "paid off");
-  // The hub held its old 4 MiB; it spent `fits` frames and got `back`: what it holds now is exactly the window the
-  // relay counts (moving again, it grew back within the budget). Without the withholding it would hold 3 MiB more.
+  // The hub held its old 8 MiB; it spent `fits` frames and got `back`: what it holds now is exactly the window the
+  // relay counts (moving again, it grew back within the budget). Without the withholding it would hold 6 MiB more.
   assert.equal(MAX_STREAM_WINDOW - fits * dataCost(FRAG) + back, now.w);
   const grown = s.devices.map((d) => (s.att(d).w ?? OPEN_WINDOW) - OPEN_WINDOW).reduce((x, y) => x + y, 0);
   assert.ok(grown <= WINDOW_GROWTH, `${grown} grown in all`);

@@ -338,10 +338,15 @@ hub → device   REPLY = "PLK2" ‖ 0x02 ‖ e_h ‖ fragment (u32) ‖ sig     
 ```
 
 - `max_fragment` is the most `data` per frame the device takes (16 KiB to
-  256 KiB). The hub answers `fragment`: at most that, at most what its way to
-  the device carries (through a relay, the largest power of two from 16 KiB
-  to 256 KiB whose sealed frame fits `max_frame` and two of which fit the
-  stream's window; straight to the hub, 256 KiB), at least 16 KiB.
+  512 KiB; devices and hubs before Phase 3b offer at most 256 KiB). The hub
+  answers `fragment`: at most that, at most what its way to the device
+  carries (through a relay, the largest power of two from 16 KiB to 512 KiB
+  whose sealed frame fits `max_frame` and two of which fit the stream's
+  window; straight to the hub, up to 512 KiB: a hub may agree less there,
+  as Pill's hub caps lines straight to it at 256 KiB, where larger frames
+  gain nothing), at least 16 KiB. A relay announcing
+  256 KiB + 64 frames or a 1 MiB Open window therefore gets 256 KiB
+  fragments, and one announcing version 1's limits 16 KiB.
 - `th = SHA-256("pill-link/v2/e2e-transcript" ‖ hub_key ‖ HELLO ‖ e_h ‖ fragment)`:
   the whole hello (the offer with it) and the hub's choice are signed, so a
   relay changing either is a bad signature.

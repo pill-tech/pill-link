@@ -22,10 +22,14 @@ const live = { skip: !relay || !hubKey || process.env.PILL_LINK_LIVE_CF !== "1" 
 const slow = { skip: live.skip || (process.env.PILL_LINK_LIVE_SLOW !== "1" ? "set PILL_LINK_LIVE_SLOW=1" : false) };
 const text = new TextDecoder();
 /** Device → hub credit per stream (`welcome`'s window). */
-const WINDOW = 4 * 1024 * 1024;
+const WINDOW = 8 * 1024 * 1024;
 /** The hub's credit toward a device when a stream opens (its Open frame), and the most it grows to. */
-const OPEN_WINDOW = 1024 * 1024;
-const MAX_STREAM_WINDOW = 4 * 1024 * 1024;
+const OPEN_WINDOW = 2 * 1024 * 1024;
+const MAX_STREAM_WINDOW = 8 * 1024 * 1024;
+/** The largest Data payload (`welcome`'s max_frame): a sealed 512 KiB fragment with room to spare. */
+const MAX_FRAME = 512 * 1024 + 64;
+/** Device bytes (flow-control cost) the relay queues for one stream while the hub grants nothing. */
+const MAX_QUEUED_PER_STREAM = 8 * 1024 * 1024;
 const PING_MS = Number(process.env.PILL_LINK_LIVE_PING_MS ?? 20_000);
 const IDLE_MS = Number(process.env.PILL_LINK_LIVE_IDLE_MS ?? 300_000);
 const WRITE_MS = Number(process.env.PILL_LINK_LIVE_WRITE_MS ?? 20_000);
@@ -137,7 +141,7 @@ test("a hub proves its key and is welcomed with the relay's limits", live, async
     v: 1,
     hub_id: keys.hubId,
     replaced: false,
-    limits: { max_frame: 17408, window: 65536, max_streams: MAX_STREAMS, ping_interval_ms: PING_MS, idle_timeout_ms: IDLE_MS },
+    limits: { max_frame: MAX_FRAME, window: WINDOW, max_streams: MAX_STREAMS, ping_interval_ms: PING_MS, idle_timeout_ms: IDLE_MS },
   });
   const status = await fetch(`${relay}/v1/hub/${keys.hubId}/status`);
   assert.deepEqual(await status.json(), { online: true });
@@ -171,10 +175,12 @@ test("a hub that does not answer its challenge is dropped after the auth timeout
   const keys = await newHubKeys();
   const started = Date.now();
   const { hub } = await rawHub(relay, keys, { answer: false });
-  const bye = await hub.nextJson(20_000);
+  // Timed out: told nothing (a bye on a dead socket would keep the object awake until TCP gives up), and with no
+  // other peer the object resets, so the close may be abnormal.
+  const message = await hub.next(20_000);
   const waited = Date.now() - started;
-  assert.deepEqual(bye, { t: "bye", code: 4001, reason: "no answer to the challenge" });
-  assert.equal((await hub.closed).code, 4001);
+  assert.equal(message, null, `no bye: ${String(message)}`);
+  assert.ok([4001, 1006].includes((await hub.closed).code));
   assert.ok(waited >= 8_500 && waited < 15_000, `${waited} ms`);
 });
 
@@ -284,7 +290,7 @@ test("device frames: text 1003, empty 4000, oversized 1009, and the hub is told"
   const cases: [string | Uint8Array, number][] = [
     ["hello", 1003],
     [new Uint8Array(0), 4000],
-    [new Uint8Array(17_409), 1009],
+    [new Uint8Array(MAX_FRAME + 1), 1009],
   ];
   for (const [message, code] of cases) {
     const device = await rawDevice(relay, keys.hubId);
@@ -299,9 +305,9 @@ test("device frames: text 1003, empty 4000, oversized 1009, and the hub is told"
   const device = await rawDevice(relay, keys.hubId);
   const open = await hub.nextFrame();
   assert.ok(open?.kind === "open");
-  device.send(new Uint8Array(17_408).fill(7));
+  device.send(new Uint8Array(MAX_FRAME).fill(7));
   const data = await hub.nextFrame();
-  assert.ok(data?.kind === "data" && data.payload.length === 17_408);
+  assert.ok(data?.kind === "data" && data.payload.length === MAX_FRAME);
   // A device closing its end reaches the hub with its code.
   device.ws.close(4321, "bye");
   const close = await hub.nextFrame();
@@ -463,16 +469,16 @@ test("a hub that went quiet is probed when a tunnel opens: no answer, 4014, tunn
   const device = await rawDevice(relay, keys.hubId);
   const opened = Date.now();
   const ended = await device.closed;
-  assert.equal(ended.code, 4012);
-  assert.equal(ended.reason, "hub disconnected");
+  // 4012 "hub disconnected", or abnormal when the object reset (no peer left) before that close went out.
+  assert.ok(ended.code === 1006 || (ended.code === 4012 && ended.reason === "hub disconnected"), JSON.stringify(ended));
   const waited = Date.now() - opened;
   assert.ok(waited >= 8_000 && waited < 30_000, `${waited} ms`);
-  // What the hub was sent: Open, the probe Ping, then bye 4014.
+  // What the hub was sent: Open and the probe Ping. No bye: it timed out, so it is told nothing.
   const frames: string[] = [];
   for (let m = await hub.next(1000); m !== null; m = await hub.next(1000)) {
     frames.push(typeof m === "string" ? m : `frame:${m[0]}`);
   }
-  assert.deepEqual(frames, ["frame:1", "frame:5", JSON.stringify({ t: "bye", code: 4014, reason: "no heartbeat" })]);
+  assert.deepEqual(frames, ["frame:1", "frame:5"]);
   assert.deepEqual(await (await fetch(`${relay}/v1/hub/${keys.hubId}/status`)).json(), { online: false });
   const late = await rawDevice(relay, keys.hubId);
   assert.equal((await late.closed).code, 4004);
@@ -511,8 +517,9 @@ test("device data past the per-stream queue is refused (4029)", live, async () =
   const device = await rawDevice(relay, keys.hubId);
   const open = await hub.nextFrame();
   assert.ok(open?.kind === "open");
-  // The hub grants nothing; 1 MiB waits at most.
-  for (let i = 0; i < 80; i++) device.send(new Uint8Array(16_000));
+  // The hub grants nothing: past its welcome window's credit, MAX_QUEUED_PER_STREAM waits at most.
+  const frames = Math.ceil((WINDOW + MAX_QUEUED_PER_STREAM) / dataCost(16_000)) + 20;
+  for (let i = 0; i < frames; i++) device.send(new Uint8Array(16_000));
   const closed = await device.closed;
   assert.equal(closed.code, 4029);
   assert.equal(closed.reason, "relay buffer full");
@@ -527,7 +534,9 @@ test("device data the hub never grants for is dropped after the idle timeout (40
   const device = await rawDevice(relay, keys.hubId);
   const open = await hub.nextFrame();
   assert.ok(open?.kind === "open");
-  for (let i = 0; i < 6; i++) device.send(new Uint8Array(16_000));
+  // Past the welcome window's credit (forwarded at once), six frames wait for a grant that never comes.
+  const forwarded = Math.floor(WINDOW / dataCost(16_000));
+  for (let i = 0; i < forwarded + 6; i++) device.send(new Uint8Array(16_000));
   const started = Date.now();
   let close = await hub.nextFrame(IDLE_MS + 5_000);
   while (close && close.kind !== "close") close = await hub.nextFrame(IDLE_MS + 5_000);
@@ -568,7 +577,7 @@ test("hub limits: a Ping flood (4029), an oversized frame (4000), too many takeo
 
   keys = await newHubKeys();
   ({ hub } = await rawHub(relay, keys));
-  hub.sendFrame({ kind: "data", stream: 1, payload: new Uint8Array(17_409) });
+  hub.sendFrame({ kind: "data", stream: 1, payload: new Uint8Array(MAX_FRAME + 1) });
   assert.deepEqual(await hub.nextJson(), { t: "bye", code: 4000, reason: "frame larger than max_frame" });
 
   // Six connections in a burst are fine; the seventh within the minute is not.

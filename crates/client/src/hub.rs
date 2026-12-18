@@ -939,8 +939,15 @@ mod tests {
     fn a_relays_limits_bound_the_fragment_a_device_may_agree() {
         // Version 1's limits (the Rust relay, an older Cloudflare relay): version 1's fragment.
         assert_eq!(relay_fragment(17 * 1024, 64 * 1024), MIN_FRAGMENT);
-        // The Cloudflare relay's 256 KiB + 64 frames and 1 MiB Open window: the largest.
-        assert_eq!(relay_fragment(256 * 1024 + 64, 1024 * 1024), MAX_FRAGMENT_V2);
+        // The Cloudflare relay's 512 KiB + 64 frames and 2 MiB Open window: the largest.
+        assert_eq!(MAX_FRAGMENT_V2, 512 * 1024);
+        assert_eq!(relay_fragment(512 * 1024 + 64, 2 * 1024 * 1024), MAX_FRAGMENT_V2);
+        // Its 1 MiB Open window alone would not hold two 512 KiB frames (2 × 524,433 > 1 MiB): 256 KiB.
+        assert!(2 * data_cost(sealed_len(512 * 1024)) > 1024 * 1024);
+        assert_eq!(relay_fragment(512 * 1024 + 64, 1024 * 1024), 256 * 1024);
+        // An older Cloudflare relay (256 KiB + 64 frames, 1 MiB Open window): 256 KiB, as before.
+        assert_eq!(relay_fragment(256 * 1024 + 64, 1024 * 1024), 256 * 1024);
+        assert_eq!(relay_fragment(256 * 1024 + 64, 2 * 1024 * 1024), 256 * 1024);
         // Large frames, a small window: two frames must fit it.
         assert_eq!(relay_fragment(256 * 1024 + 64, 64 * 1024), MIN_FRAGMENT);
         assert_eq!(relay_fragment(256 * 1024 + 64, 300 * 1024), 128 * 1024);
@@ -955,12 +962,14 @@ mod tests {
     fn a_stream_grants_per_quarter_window_but_always_before_the_relay_runs_short() {
         // The Cloudflare relay: 4 MiB windows, 256 KiB + 64 frames: a grant per MiB read.
         assert_eq!(grant_at(4 * 1024 * 1024, 256 * 1024 + 64), 1024 * 1024);
+        // And its 8 MiB windows with 512 KiB + 64 frames: a grant per 2 MiB read.
+        assert_eq!(grant_at(8 * 1024 * 1024, 512 * 1024 + 64), 2 * 1024 * 1024);
         // Version 1's limits: a quarter of 64 KiB still leaves room for the largest frame.
         assert_eq!(grant_at(64 * 1024, 17 * 1024), 16 * 1024);
         // A window barely over one frame: what is left must carry it, so the hub grants early.
         let (window, frame) = (40 * 1024, 32 * 1024);
         assert_eq!(grant_at(window, frame), window - data_cost(frame));
-        for (window, frame) in [(4u64 << 20, 256 * 1024 + 64), (64 * 1024, 17 * 1024), (40 * 1024, 32 * 1024), (1 << 20, 17 * 1024)] {
+        for (window, frame) in [(8u64 << 20, 512 * 1024 + 64), (4u64 << 20, 256 * 1024 + 64), (64 * 1024, 17 * 1024), (40 * 1024, 32 * 1024), (1 << 20, 17 * 1024)] {
             assert!(window - grant_at(window, frame) >= data_cost(frame), "{window}/{frame}: the relay keeps a frame's credit");
         }
     }

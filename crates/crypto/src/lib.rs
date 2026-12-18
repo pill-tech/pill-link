@@ -95,8 +95,9 @@ pub const HELLO_V2_LEN: usize = 41;
 pub const REPLY_V2_LEN: usize = 105;
 /// The smallest fragment version 2 agrees: version 1's.
 pub const MIN_FRAGMENT: usize = MAX_FRAGMENT;
-/// The largest fragment version 2 agrees.
-pub const MAX_FRAGMENT_V2: usize = 256 * 1024;
+/// The largest fragment version 2 agrees: a power of two, so a hub halves it
+/// down to what an older relay (256 KiB, 16 KiB) carries.
+pub const MAX_FRAGMENT_V2: usize = 512 * 1024;
 /// The largest sealed frame of version 2.
 pub const MAX_SEALED_V2: usize = 1 + MAX_FRAGMENT_V2 + TAG_LEN;
 /// Bytes the AEAD adds to each frame.
