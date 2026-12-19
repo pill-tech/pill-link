@@ -1,4 +1,4 @@
-//! Plain HTTP: health, hub status, pairing links, metrics.
+//! Plain HTTP: health, hub status, pairing and secret-intake links, metrics.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -149,6 +149,81 @@ Open it in the Pill app on the screen you want to pair.</p><p><small>Hub <code>{
         HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
     );
     no_store(response)
+}
+
+/// The secret-intake link's pages: nothing may load, run, submit, frame or
+/// leak a referrer. The fallback page has no style, script or form at all.
+const SECRET_CSP: &str = "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+/// `base` with `segment` appended to its path and `query` to its query
+/// (which it may already have).
+fn join_redirect(base: &str, segment: &str, query: &str) -> String {
+    let (path, own) = base.split_once('?').unwrap_or((base, ""));
+    let path = path.trim_end_matches('/');
+    if own.is_empty() {
+        format!("{path}/{segment}?{query}")
+    } else {
+        format!("{path}/{segment}?{own}&{query}")
+    }
+}
+
+/// Where `/secret/{hub_id}` sends a browser: the secrets origin as
+/// `<secrets_url>/{hub_id}?relay=…`, else the Pill web app's
+/// `<app_url>/secret?relay=…&hub=…`, else nowhere (the fallback page).
+/// Both URLs are checked plain at start ([`Config::validate`]): no
+/// fragment, which would replace the link's own `#k=…&t=…`.
+fn secret_redirect(config: &Config, relay_origin: &str, hub_id: &HubId) -> Option<String> {
+    let relay = percent_encode(relay_origin);
+    if let Some(secrets) = &config.secrets_url {
+        return Some(join_redirect(secrets, hub_id.as_str(), &format!("relay={relay}")));
+    }
+    config
+        .app_url
+        .as_deref()
+        .map(|app| join_redirect(app, "secret", &format!("relay={relay}&hub={hub_id}")))
+}
+
+fn secret_headers(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(SECRET_CSP));
+    headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    headers.insert("x-robots-tag", HeaderValue::from_static("noindex, nofollow"));
+    no_store(response)
+}
+
+/// `/secret/{hub_id}`: where a zero-knowledge secret-intake link through the
+/// relay lands (`<relay>/secret/<hub_id>#k=<hub_key>&t=<token>`). The
+/// fragment never reaches the relay; a browser keeps it across the 303 to
+/// the form. Limited per address before the id is read. Never claimed by
+/// the mobile apps, so an unpaired phone opens the web form in its browser.
+pub(crate) async fn secret(
+    State(relay): State<Arc<Relay>>,
+    Path(raw): Path<String>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    secret_headers(secret_inner(&relay, &raw, &headers, peer))
+}
+
+fn secret_inner(relay: &Relay, raw: &str, headers: &HeaderMap, peer: SocketAddr) -> Response {
+    if !relay.rate_secret.check(&client_ip(&relay.config, headers, peer)) {
+        Metrics::inc(&relay.metrics.rate_limited_total);
+        return (StatusCode::TOO_MANY_REQUESTS, "too many requests").into_response();
+    }
+    let Ok(hub_id) = HubId::parse(raw) else {
+        return (StatusCode::BAD_REQUEST, "bad hub id").into_response();
+    };
+    let relay_origin = origin(&relay.config, headers);
+    if let Some(to) = secret_redirect(&relay.config, &relay_origin, &hub_id) {
+        return Redirect::to(&to).into_response();
+    }
+    Html(format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+<meta name=\"color-scheme\" content=\"light dark\"><meta name=\"robots\" content=\"noindex,nofollow\"><title>Pill secret link</title></head>\
+<body><h1>This relay has no secret form</h1><p>This link asks for a secret for a Pill hub reached through <code>{relay_origin}</code>, \
+but this relay is not set up to open the form. Nothing was sent. Ask for a new link.</p><p><small>Hub <code>{hub_id}</code></small></p></body></html>"
+    ))
+    .into_response()
 }
 
 pub(crate) async fn metrics(State(relay): State<Arc<Relay>>, headers: HeaderMap) -> Response {
@@ -306,6 +381,39 @@ mod tests {
         assert_eq!(origin(&config, &headers), "https://evil.comscript");
         config.public_url = Some("https://pill.link".into());
         assert_eq!(origin(&config, &headers), "https://pill.link");
+    }
+
+    #[test]
+    fn join_redirect_keeps_the_base_path_and_query() {
+        assert_eq!(
+            join_redirect("https://a.example", "secret", "x=1"),
+            "https://a.example/secret?x=1"
+        );
+        assert_eq!(
+            join_redirect("https://a.example/p/", "secret", "x=1"),
+            "https://a.example/p/secret?x=1"
+        );
+        assert_eq!(
+            join_redirect("https://a.example/p?y=2", "h", "x=1"),
+            "https://a.example/p/h?y=2&x=1"
+        );
+    }
+
+    #[test]
+    fn secret_redirect_prefers_the_secrets_url_then_the_app() {
+        let hub = HubId::parse(&"a".repeat(32)).unwrap();
+        let mut config = Config::default();
+        assert_eq!(secret_redirect(&config, "https://pill.link", &hub), None);
+        config.app_url = Some("https://app.pill.link".into());
+        assert_eq!(
+            secret_redirect(&config, "https://pill.link", &hub).unwrap(),
+            format!("https://app.pill.link/secret?relay=https%3A%2F%2Fpill.link&hub={hub}")
+        );
+        config.secrets_url = Some("https://secrets.pill.link".into());
+        assert_eq!(
+            secret_redirect(&config, "https://pill.link", &hub).unwrap(),
+            format!("https://secrets.pill.link/{hub}?relay=https%3A%2F%2Fpill.link")
+        );
     }
 
     #[test]

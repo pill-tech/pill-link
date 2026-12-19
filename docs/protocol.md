@@ -394,6 +394,13 @@ https://<relay>/pair/<hub_id>#k=<hub_key>&t=<token>
 - `GET /pair/{hub_id}` on the relay redirects (303) to
   `PILL_LINK_APP_URL?relay=<relay origin>&hub=<hub_id>`, and the browser
   carries the fragment along. Without an app URL it shows a short page.
+- `GET /secret/{hub_id}` (a secret-intake link, `#k=<hub_key>&t=<token>`
+  the same way) redirects (303) to `PILL_LINK_SECRETS_URL/<hub_id>?relay=<relay origin>`,
+  else `PILL_LINK_APP_URL/secret?relay=<relay origin>&hub=<hub_id>`, with
+  `Cache-Control: no-store`, `Referrer-Policy: no-referrer` and a CSP that
+  allows nothing; without either URL it shows a script-free page. It is
+  limited per address before the id is read, and the mobile apps never
+  claim it, so an unpaired phone opens the web form in its browser.
 
 ## HTTP endpoints
 
@@ -404,6 +411,7 @@ https://<relay>/pair/<hub_id>#k=<hub_key>&t=<token>
 | `GET /healthz` | `{"hubs":N,"ok":true,"protocol":1,"tunnels":M,"version":"0.1.0"}`: counts only, never an id |
 | `GET /v1/hub/{hub_id}/status` | `{"online":true\|false}`, rate-limited per address, `Access-Control-Allow-Origin: *`, `no-store` |
 | `GET /pair/{hub_id}` | redirect or page, as above |
+| `GET /secret/{hub_id}` | redirect or script-free page, as above; `no-store`, `Content-Security-Policy: default-src 'none'; …`, rate-limited per address |
 | `GET /metrics` | Prometheus text, only with `Authorization: Bearer $PILL_LINK_METRICS_TOKEN`; 404 when no token is configured |
 
 Every answer carries `X-Content-Type-Options: nosniff`,

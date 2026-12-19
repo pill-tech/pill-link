@@ -332,6 +332,7 @@ pub struct Relay {
     pub(crate) rate_hub_connect: RateLimiter<IpAddr>,
     pub(crate) rate_hub_takeover: RateLimiter<HubId>,
     pub(crate) rate_status: RateLimiter<IpAddr>,
+    pub(crate) rate_secret: RateLimiter<IpAddr>,
     /// New streams to one hub from one address (its [`ip_key`]), so a
     /// flood from one address cannot use up a hub's opens for everyone.
     ///
@@ -424,6 +425,7 @@ impl Relay {
             rate_hub_connect: RateLimiter::new(config.rate_hub_connect, KEYS),
             rate_hub_takeover: RateLimiter::new(config.rate_hub_takeover, KEYS),
             rate_status: RateLimiter::new(config.rate_status, KEYS),
+            rate_secret: RateLimiter::new(config.rate_secret, KEYS),
             rate_stream_open: RateLimiter::new(config.rate_stream_open, KEYS),
             rate_push: RateLimiter::new(config.rate_push, KEYS),
             rate_push_hub: RateLimiter::new(config.rate_push, KEYS),

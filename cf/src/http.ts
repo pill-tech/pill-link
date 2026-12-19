@@ -38,6 +38,26 @@ export function percentEncode(value: string): string {
   return out;
 }
 
+/**
+ * A setting usable as a redirect's base: http(s), no fragment (a fragment
+ * in Location would replace the link's own `#k=…&t=…`), no space or control
+ * character, trailing slashes trimmed. Anything else is treated as unset.
+ */
+export function redirectBase(value: string | undefined): string | null {
+  const url = value?.trim().replace(/\/+$/, "") ?? "";
+  if (!/^https?:\/\/[^/?#]/.test(url)) return null;
+  if (url.includes("#") || !/^[\x21-\x7e]+$/.test(url)) return null;
+  return url;
+}
+
+/** `base` with `segment` appended to its path and `query` to its query (which it may already have). */
+export function joinRedirect(base: string, segment: string, query: string): string {
+  const at = base.indexOf("?");
+  const path = (at < 0 ? base : base.slice(0, at)).replace(/\/+$/, "");
+  const own = at < 0 ? "" : base.slice(at + 1);
+  return `${path}/${segment}?${own ? `${own}&` : ""}${query}`;
+}
+
 export function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 }

@@ -7,6 +7,13 @@
 //   GET /healthz                   {"ok":true,"protocol":1,"version":"0.1.0"}
 //   GET /pair/{hub_id}             303 to PILL_LINK_APP_URL?relay=…&hub=…, or a short page
 //                                  (429 past PAIR_LIMITER, per address)
+//   GET /secret/{hub_id}           303 to PILL_LINK_SECRETS_URL/{hub_id}?relay=…, else
+//                                  PILL_LINK_APP_URL/secret?relay=…&hub=…, else a
+//                                  script-free page (429 past PAIR_LIMITER, per address).
+//                                  The fragment (#k=…&t=…) never reaches the relay; the
+//                                  browser keeps it across the 303. Never claimed by the
+//                                  mobile apps (src/well_known.ts): an unpaired phone opens
+//                                  the end-to-end encrypted web form in its browser.
 //   GET /v1/hub/{hub_id}/status    {"online":bool}, CORS *, no-store
 //   WS  /v1/hub/connect/{hub_id}   the hub
 //   WS  /v1/tunnel/{hub_id}        a device
@@ -22,7 +29,17 @@
 // routes by id before reading a byte needs the id up front.
 
 import { canonicalOrigin, isHubId } from "./auth.ts";
-import { addressKey, escapeHtml, json, percentEncode, relayOrigin, text, withSecurityHeaders } from "./http.ts";
+import {
+  addressKey,
+  escapeHtml,
+  joinRedirect,
+  json,
+  percentEncode,
+  redirectBase,
+  relayOrigin,
+  text,
+  withSecurityHeaders,
+} from "./http.ts";
 import { type Env, HubRelay } from "./hub_relay.ts";
 import { edgeCountry, emitHubMetric, isPairVisit, metricsEnabled, withEdgeCountry } from "./metrics.ts";
 import { handlePush, PUSH_PATH, type PushEnv } from "./push.ts";
@@ -35,13 +52,65 @@ export type { Env };
  * The Worker's bindings: the relay's, the push relay's optional limiter and
  * provider credentials, and the mobile apps' optional link settings.
  */
-type WorkerEnv = Env & PushEnv & WellKnownEnv;
+type WorkerEnv = Env & PushEnv & WellKnownEnv & SecretEnv;
+
+/** What `/secret/{hub_id}` reads beyond the relay's own settings. */
+export interface SecretEnv {
+  /**
+   * The isolated secret-intake form's origin (`https://secrets.pill.link`):
+   * `/secret/{hub_id}` sends browsers to `<url>/{hub_id}?relay=…`. Unset:
+   * `PILL_LINK_APP_URL/secret`.
+   */
+  PILL_LINK_SECRETS_URL?: string;
+}
 
 const VERSION = "0.1.0";
 const ROOT_TEXT =
   "pill-link relay: end-to-end encrypted tunnels for self-hosted Pill hubs. https://github.com/pill-tech/pill-link\n";
 const PAIR_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+/**
+ * The secret-intake link's pages: nothing may load, run, submit, frame or
+ * leak a referrer. The fallback page has no style, script or form at all.
+ */
+const SECRET_CSP = "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+/**
+ * Where `/secret/{hub_id}` sends a browser: the secrets origin, else the
+ * Pill web app's `/secret`, else nowhere (null: the fallback page).
+ */
+export function secretRedirect(env: SecretEnv & { PILL_LINK_APP_URL?: string }, origin: string, hubId: string): string | null {
+  const relay = percentEncode(origin);
+  const secrets = redirectBase(env.PILL_LINK_SECRETS_URL);
+  if (secrets) return joinRedirect(secrets, hubId, `relay=${relay}`);
+  const app = redirectBase(env.PILL_LINK_APP_URL);
+  if (app) return joinRedirect(app, "secret", `relay=${relay}&hub=${hubId}`);
+  return null;
+}
+
+async function secret(env: Env & SecretEnv, request: Request, hubId: string): Promise<Response> {
+  const headers = {
+    "Content-Security-Policy": SECRET_CSP,
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+    "X-Robots-Tag": "noindex, nofollow",
+  };
+  // Limited before anything else, a bad id included, under the pairing
+  // links' per-address allowance. No metrics point: nothing about who
+  // opens a secret link is recorded.
+  if (!(await allowed(env.PAIR_LIMITER, request))) return text("too many requests", 429, headers);
+  if (!isHubId(hubId)) return text("bad hub id", 400, headers);
+  const origin = relayOrigin(env, request);
+  const to = secretRedirect(env, origin, hubId);
+  if (to) return new Response(null, { status: 303, headers: { Location: to, ...headers } });
+  const page =
+    `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">` +
+    `<meta name="color-scheme" content="light dark"><meta name="robots" content="noindex,nofollow"><title>Pill secret link</title></head>` +
+    `<body><h1>This relay has no secret form</h1><p>This link asks for a secret for a Pill hub reached through <code>${escapeHtml(origin)}</code>, ` +
+    `but this relay is not set up to open the form. Nothing was sent. Ask for a new link.</p><p><small>Hub <code>${hubId}</code></small></p></body></html>`;
+  return new Response(page, { headers: { "Content-Type": "text/html; charset=utf-8", ...headers } });
+}
 
 async function pair(env: Env, request: Request, hubId: string, ctx: ExecutionContext): Promise<Response> {
   // Limited before anything else, a bad id included: the metrics point and
@@ -114,6 +183,7 @@ async function route(request: Request, env: WorkerEnv, ctx: ExecutionContext): P
     return json({ ok: true, protocol: 1, version: VERSION }, 200, { "Cache-Control": "no-store" });
   }
   if (parts.length === 3 && parts[1] === "pair") return await pair(env, request, parts[2] ?? "", ctx);
+  if (parts.length === 3 && parts[1] === "secret") return await secret(env, request, parts[2] ?? "");
   if (parts[1] === ".well-known") return wellKnown(path, env) ?? text("not found\n", 404);
 
   // /v1/hub/{hub_id}/status

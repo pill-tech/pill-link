@@ -104,6 +104,8 @@ pub struct Config {
     pub rate_hub_takeover: Rate,
     /// Status lookups from one address.
     pub rate_status: Rate,
+    /// Secret-intake links (`/secret/{hub_id}`) opened from one address.
+    pub rate_secret: Rate,
     /// New streams to one hub.
     pub rate_stream_open: Rate,
     /// Pushes (`POST /v1/push/send`) per address, and the same again per
@@ -125,6 +127,11 @@ pub struct Config {
     /// Where `/pair/{hub_id}` sends a browser (the Pill web app). When
     /// unset, the relay shows a short page instead.
     pub app_url: Option<String>,
+    /// Where `/secret/{hub_id}` sends a browser first: the isolated
+    /// secret-intake form's origin (`https://secrets.pill.link`), as
+    /// `<url>/{hub_id}?relay=…`. When unset, `<app_url>/secret`; when both
+    /// are unset, the relay shows a short page instead.
+    pub secrets_url: Option<String>,
     /// This relay's public origin, such as `https://pill.link`. Hubs sign
     /// it into their proof of key, so a proof made for one relay is no good
     /// at another; it is also used for the links the relay hands out.
@@ -166,6 +173,7 @@ impl Default for Config {
             rate_hub_connect: Rate::new(30, 10),
             rate_hub_takeover: Rate::new(12, 6),
             rate_status: Rate::new(60, 20),
+            rate_secret: Rate::new(60, 20),
             rate_stream_open: Rate::new(600, 120),
             rate_push: Rate::new(120, 30),
             push_topics: vec![DEFAULT_APNS_TOPIC.to_owned()],
@@ -173,6 +181,7 @@ impl Default for Config {
             client_ip_header: None,
             metrics_token: None,
             app_url: None,
+            secrets_url: None,
             public_url: None,
             shutdown_grace: Duration::from_secs(10),
             hsts_include_subdomains: false,
@@ -205,6 +214,7 @@ impl fmt::Debug for Config {
             .field("client_ip_header", &self.client_ip_header)
             .field("metrics", &self.metrics_token.as_ref().map(|_| "<token set>"))
             .field("app_url", &self.app_url)
+            .field("secrets_url", &self.secrets_url)
             .field("public_url", &self.public_url)
             .field("hsts_include_subdomains", &self.hsts_include_subdomains)
             .field("rate_push", &self.rate_push)
@@ -376,6 +386,11 @@ impl Config {
             &mut c.rate_status,
         )?;
         rate(
+            "PILL_LINK_RATE_SECRET",
+            get("PILL_LINK_RATE_SECRET"),
+            &mut c.rate_secret,
+        )?;
+        rate(
             "PILL_LINK_RATE_STREAM_OPEN",
             get("PILL_LINK_RATE_STREAM_OPEN"),
             &mut c.rate_stream_open,
@@ -396,6 +411,7 @@ impl Config {
         }
         c.metrics_token = get("PILL_LINK_METRICS_TOKEN");
         c.app_url = get("PILL_LINK_APP_URL").map(|u| u.trim_end_matches('/').to_owned());
+        c.secrets_url = get("PILL_LINK_SECRETS_URL").map(|u| u.trim_end_matches('/').to_owned());
         c.public_url = get("PILL_LINK_PUBLIC_URL").map(|u| u.trim_end_matches('/').to_owned());
         if let Some(value) = get("PILL_LINK_HSTS_INCLUDE_SUBDOMAINS") {
             c.hsts_include_subdomains = match value.to_ascii_lowercase().as_str() {
@@ -472,6 +488,7 @@ impl Config {
             ("rate_hub_connect", self.rate_hub_connect),
             ("rate_hub_takeover", self.rate_hub_takeover),
             ("rate_status", self.rate_status),
+            ("rate_secret", self.rate_secret),
             ("rate_stream_open", self.rate_stream_open),
             ("rate_push", self.rate_push),
         ] {
@@ -487,14 +504,19 @@ impl Config {
         {
             return Err("PILL_LINK_METRICS_TOKEN must be at least 16 characters".into());
         }
-        if let Some(url) = &self.app_url {
+        for (name, url) in [
+            ("PILL_LINK_APP_URL", &self.app_url),
+            ("PILL_LINK_SECRETS_URL", &self.secrets_url),
+        ] {
+            let Some(url) = url else { continue };
             if !(url.starts_with("https://") || url.starts_with("http://")) {
-                return Err("PILL_LINK_APP_URL must start with https:// or http://".into());
+                return Err(format!("{name} must start with https:// or http://"));
             }
             // It becomes a Location header, and the relay adds its own
-            // query: no fragment, no spaces or control characters.
+            // path and query: no fragment (it would replace the link's own
+            // `#k=…&t=…`), no spaces or control characters.
             if url.contains('#') || !url.bytes().all(|b| b.is_ascii_graphic()) {
-                return Err("PILL_LINK_APP_URL must be a plain URL with no fragment (#)".into());
+                return Err(format!("{name} must be a plain URL with no fragment (#)"));
             }
         }
         match &self.public_url {
@@ -598,6 +620,8 @@ mod tests {
             ("PILL_LINK_CLIENT_IP_HEADER", "Fly-Client-IP"),
             ("PILL_LINK_METRICS_TOKEN", "0123456789abcdef0123"),
             ("PILL_LINK_APP_URL", "https://app.example.com/"),
+            ("PILL_LINK_SECRETS_URL", "https://secrets.example.com/"),
+            ("PILL_LINK_RATE_SECRET", "7/3"),
         ])
         .unwrap();
         assert_eq!(c.listen, "127.0.0.1:9000".parse().unwrap());
@@ -607,6 +631,8 @@ mod tests {
         assert_eq!(c.rate_status, Rate::new(5, 5));
         assert_eq!(c.client_ip_header.as_ref().unwrap().as_str(), "fly-client-ip");
         assert_eq!(c.app_url.as_deref(), Some("https://app.example.com"));
+        assert_eq!(c.secrets_url.as_deref(), Some("https://secrets.example.com"));
+        assert_eq!(c.rate_secret, Rate::new(7, 3));
         assert_eq!(c.max_hubs_per_ip, 3);
         assert_eq!(c.buffer_budget, 1_048_576);
         assert_eq!(c.write_timeout, Duration::from_millis(2500));
@@ -649,6 +675,10 @@ mod tests {
         assert!(local(("PILL_LINK_WINDOW", "999999999")).is_err());
         assert!(local(("PILL_LINK_APP_URL", "https://app.example.com/#frag")).is_err());
         assert!(local(("PILL_LINK_APP_URL", "https://app.example.com/a b")).is_err());
+        assert!(local(("PILL_LINK_SECRETS_URL", "https://secrets.example.com/#frag")).is_err());
+        assert!(local(("PILL_LINK_SECRETS_URL", "https://secrets.example.com/a b")).is_err());
+        assert!(local(("PILL_LINK_SECRETS_URL", "javascript:alert(1)")).is_err());
+        assert!(local(("PILL_LINK_RATE_SECRET", "99999999")).is_err());
         assert!(local(("PILL_LINK_PUBLIC_URL", "https://pill.link/base")).is_err());
         assert!(local(("PILL_LINK_PUBLIC_URL", "https://user@pill.link")).is_err());
         assert!(local(("PILL_LINK_MAX_HUBS_PER_IP", "0")).is_err());

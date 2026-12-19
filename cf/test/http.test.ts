@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { addressKey, percentEncode, relayOrigin, text, withSecurityHeaders } from "../src/http.ts";
+import { addressKey, joinRedirect, percentEncode, redirectBase, relayOrigin, text, withSecurityHeaders } from "../src/http.ts";
 
 test("percent-encoding as the Rust relay", () => {
   assert.equal(percentEncode("https://pill.link:443"), "https%3A%2F%2Fpill.link%3A443");
@@ -35,4 +35,19 @@ test("the relay origin is its public URL, else where it was reached", () => {
   assert.equal(relayOrigin({}, request), "http://127.0.0.1:8787");
   // A public URL with a path is not an origin: it matches no proof.
   assert.equal(relayOrigin({ PILL_LINK_PUBLIC_URL: "https://pill.link/a" }, request), "invalid:PILL_LINK_PUBLIC_URL");
+});
+
+test("redirectBase: http(s) only, no fragment, space or control character; trailing slashes trimmed", () => {
+  assert.equal(redirectBase("https://app.pill.link/"), "https://app.pill.link");
+  assert.equal(redirectBase(" https://app.pill.link// "), "https://app.pill.link");
+  assert.equal(redirectBase("http://127.0.0.1:5173/x?a=1"), "http://127.0.0.1:5173/x?a=1");
+  for (const bad of [undefined, "", "javascript:alert(1)", "https://", "https:///x", "https://a/#k", "https://a b", "https://a\u0000", "//a.example"]) {
+    assert.equal(redirectBase(bad), null, String(bad));
+  }
+});
+
+test("joinRedirect appends a path segment and a query, keeping the base's own", () => {
+  assert.equal(joinRedirect("https://a.example", "secret", "x=1"), "https://a.example/secret?x=1");
+  assert.equal(joinRedirect("https://a.example/p/", "secret", "x=1"), "https://a.example/p/secret?x=1");
+  assert.equal(joinRedirect("https://a.example/p?y=2", "h", "x=1"), "https://a.example/p/h?y=2&x=1");
 });

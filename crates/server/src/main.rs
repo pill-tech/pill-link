@@ -25,7 +25,10 @@ SETTINGS (environment):
     PILL_LINK_LISTEN                 address to listen on (default 0.0.0.0:8080, or 0.0.0.0:$PORT)
     PILL_LINK_PUBLIC_URL             this relay's origin, e.g. https://pill.link; hubs sign it into
                                      their proof of key. Required unless listening on loopback.
-    PILL_LINK_APP_URL                where /pair/{hub_id} sends browsers (the Pill web app)
+    PILL_LINK_APP_URL                where /pair/{hub_id} sends browsers (the Pill web app);
+                                     /secret/{hub_id} goes to its /secret
+    PILL_LINK_SECRETS_URL            where /secret/{hub_id} sends browsers first, as <url>/{hub_id}
+                                     (the isolated secret form, e.g. https://secrets.pill.link)
     PILL_LINK_CLIENT_IP_HEADER       client address header set by a trusted proxy (e.g. fly-client-ip)
     PILL_LINK_METRICS_TOKEN          enables /metrics for `Authorization: Bearer <token>` (16+ chars)
     PILL_LINK_MAX_FRAME              largest frame payload in bytes (default 17408)
@@ -52,6 +55,7 @@ SETTINGS (environment):
     PILL_LINK_RATE_HUB_CONNECT       per minute[/burst] per address (default 30/10)
     PILL_LINK_RATE_HUB_TAKEOVER      per minute[/burst] per hub (default 12/6)
     PILL_LINK_RATE_STATUS            per minute[/burst] per address (default 60/20)
+    PILL_LINK_RATE_SECRET            secret links opened, per minute[/burst] per address (default 60/20)
     PILL_LINK_RATE_STREAM_OPEN       per minute[/burst] per address per hub, 10x per hub (default 600/120)
     PILL_LINK_RATE_PUSH              per minute[/burst] per address, and per hub (default 120/30)
     PILL_LINK_PUSH_TOPICS            APNs bundle ids a push may name, comma-separated (default dev.pill.app)

@@ -63,6 +63,7 @@ pub fn router(relay: Arc<Relay>) -> Router {
         .route("/healthz", get(http::healthz))
         .route("/metrics", get(http::metrics))
         .route("/pair/{hub_id}", get(http::pair))
+        .route("/secret/{hub_id}", get(http::secret))
         .route("/v1/hub/connect", get(hub::connect))
         .route("/v1/hub/connect/{hub_id}", get(hub::connect_as))
         .route("/v1/hub/{hub_id}/status", get(http::status))
