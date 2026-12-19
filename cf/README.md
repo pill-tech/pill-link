@@ -211,19 +211,20 @@ setting a new one, changes every hub's hash, and retention history starts again 
 
 | Column | Field | Value |
 | --- | --- | --- |
-| `index1`, `blob1` | `event` | `hub_online`, `hub_heartbeat`, `hub_offline`, `tunnel_open`, `tunnel_close`, `pair_redirect` (`push_wake` is reserved for a future push relay, not written yet) |
+| `index1`, `blob1` | `event` | `hub_online`, `hub_heartbeat`, `hub_offline`, `tunnel_open`, `tunnel_close`, `pair_redirect`, `push_wake` (written by the push relay, `POST /v1/push/send`, once a provider took the push) |
 | `blob2` | `hub_cohort_hash` | the first 64 bits, 16 lowercase hex characters, of HMAC-SHA256(pepper, hub_id): stable across days, not reversible without the pepper |
-| `blob3` | `intensity_bucket` | `idle` (no frames, no bytes), `light` (under 64 KiB and under 50 frames), `moderate` (64 KiB to under 4 MiB, or 50+ frames), `heavy` (4 MiB+); `""` on `pair_redirect`, `hub_online` and `tunnel_open` |
-| `blob4` | `country` | `request.cf.country` on `pair_redirect`, `hub_online` (its connect request) and `tunnel_open`; `""` on the others |
+| `blob3` | `intensity_bucket` | `idle` (no frames, no bytes), `light` (under 64 KiB and under 50 frames), `moderate` (64 KiB to under 4 MiB, or 50+ frames), `heavy` (4 MiB+); `""` on `pair_redirect`, `push_wake`, `hub_online` and `tunnel_open` |
+| `blob4` | `country` | `request.cf.country` on `pair_redirect`, `push_wake`, `hub_online` (its connect request) and `tunnel_open`; `""` on the others |
 | `double1` | `duration_ms` | the session (`hub_offline`), the tunnel (`tunnel_close`) or the window since the last heartbeat (`hub_heartbeat`); 0 otherwise |
-| `double2` | `active_clients` | open tunnels on the hub when written (after a close, without it); 0 on `pair_redirect` |
+| `double2` | `active_clients` | open tunnels on the hub when written (after a close, without it); 0 on `pair_redirect` and `push_wake` |
 | `double3` | `frames_bucket` | data frames forwarded, floored to 0, 1, 10, 100, 1000, 10000 |
 | `double4` | `bytes_bucket` | ciphertext bytes forwarded, floored to 0, 1 KiB, 16 KiB, 64 KiB, 512 KiB, 4 MiB, 32 MiB |
 
 **When.** `pair_redirect` on a valid `GET /pair/{hub_id}` that someone opened: not `HEAD`, not a bad
 id, not a link preview (`Slackbot`, `Discordbot`, `WhatsApp`, `TelegramBot`, `facebookexternalhit`,
 `Twitterbot`, `LinkedInBot`, `Applebot`), not a prefetch or prerender (`Purpose`, `Sec-Purpose`), and,
-when the client sends `Sec-Fetch-Mode`, only a `navigate`. `hub_online`
+when the client sends `Sec-Fetch-Mode`, only a `navigate`. `push_wake` once per push a provider
+(APNs or FCM) accepted; a refused push or a provider failure writes nothing. `hub_online`
 when a hub is welcomed; `hub_offline` when an authenticated hub goes (its unreported traffic).
 `tunnel_open` / `tunnel_close` per device tunnel (a closed tunnel's whole traffic). `hub_heartbeat`
 at most every 15 minutes, and only when something already woke the hub's object (a message, a

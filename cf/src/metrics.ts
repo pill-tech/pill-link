@@ -19,7 +19,7 @@
 // Never: client addresses, raw hub ids, keys, challenges, nonces, payloads,
 // pairing fragments (`#k=…&t=…` never reaches a server anyway).
 //
-// Dataset `pill_relay_analytics`, fixed column layout (downstream SQL reads by position):
+// Dataset `pill_relay_analytics`, fixed column layout (SQL reads by position):
 //   indexes: [event]
 //   blobs:   [event, hub_cohort_hash, intensity_bucket, country]
 //   doubles: [duration_ms, active_clients, frames_bucket, bytes_bucket]
@@ -48,7 +48,7 @@ export const RELAY_EVENTS: readonly RelayEvent[] = [
 
 /**
  * How busy a window was. `""` on events that carry no traffic
- * (`pair_redirect`, `hub_online`, `tunnel_open`).
+ * (`pair_redirect`, `push_wake`, `hub_online`, `tunnel_open`).
  */
 export type IntensityBucket = "" | "idle" | "light" | "moderate" | "heavy";
 
