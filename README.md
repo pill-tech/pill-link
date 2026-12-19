@@ -67,7 +67,7 @@ for the full analysis.
 | `crates/crypto` (`pill-link-crypto`) | The end-to-end handshake and framing: X25519, HKDF-SHA256, ChaCha20-Poly1305, Ed25519 hub authentication |
 | `crates/client` (`pill-link-client`) | Both tunnel ends for Rust: `HubConnection` / `serve()` for hubs, `connect_device()` for screens and nodes, `PairingLink` |
 | `crates/server` (`pill-link-server`) | The relay: the `pill-link` binary, built on axum and tokio, with no database, and `pill-link service` (launchd / systemd) |
-| `web/src/tunnel.ts` | Browser client (WebCrypto with a bundled ChaCha20-Poly1305), with no dependencies |
+| `web/src/tunnel.ts` | Browser client (WebCrypto with a bundled ChaCha20-Poly1305, and bundled X25519 / Ed25519 where WebCrypto lacks them), with no dependencies |
 | `web/test/vectors.json` | Test vectors the Rust and TypeScript sides both check against |
 | `cf/` | The same relay on Cloudflare Workers + Durable Objects: it serves `pill.link`, and deploys to your account in one click |
 | `docker-compose.yml`, `docker/`, `Dockerfile` | The container image and the compose setup, with optional Caddy auto-TLS ([docs/containers.md](docs/containers.md)) |
@@ -108,7 +108,9 @@ for (let m = await tunnel.recv(); m !== null; m = await tunnel.recv()) {
 }
 ```
 
-It needs WebCrypto X25519 and Ed25519 (current Chrome, Edge, Firefox and Safari; Node 22+).
+It uses WebCrypto's X25519 and Ed25519 where it has them (current Chrome, Edge, Firefox and Safari; Node 22+), and
+`web/src/curve25519.ts` where it does not (Chromium before 133 or 137, as many Android WebViews, Safari before 17,
+Firefox before 130). SHA-256, SHA-512 and HKDF always come from WebCrypto.
 
 ## Self-hosting
 

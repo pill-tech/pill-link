@@ -3,7 +3,10 @@
 //
 // The wire format is docs/protocol.md; web/test/vectors.json (made by the
 // Rust implementation) pins every byte. X25519, Ed25519, SHA-256 and HKDF
-// come from WebCrypto; ChaCha20-Poly1305 from ./chacha20poly1305.ts.
+// come from WebCrypto; ChaCha20-Poly1305 from ./chacha20poly1305.ts. Where
+// WebCrypto lacks X25519 or Ed25519 (`NotSupportedError`: Chromium before 133
+// or 137, as many Android WebViews, Safari before 17, Firefox before 130),
+// ./curve25519.ts does them instead.
 //
 //   const link = await parsePairingLink(location.href);
 //   const tunnel = await PillLinkTunnel.connect(link.relay, link.hubKey);
@@ -11,6 +14,7 @@
 //   for (let m = await tunnel.recv(); m !== null; m = await tunnel.recv()) { … }
 
 import { open as aeadOpen, seal as aeadSeal } from "./chacha20poly1305.ts";
+import { ed25519VerifyStrict, x25519, x25519PublicKey } from "./curve25519.ts";
 
 export const MAGIC = new Uint8Array([0x50, 0x4c, 0x4b, 0x31]); // "PLK1"
 export const KIND_FINAL = 0;
@@ -434,14 +438,29 @@ async function hkdf(ikm: Bytes, salt: Bytes, info: string, bytes: number): Promi
   return new Uint8Array(bits);
 }
 
+/**
+ * Whether WebCrypto refused because it does not know the algorithm (X25519 or
+ * Ed25519 on an older engine): a `NotSupportedError`, never a key or data
+ * error, which still fails.
+ */
+export function isAlgorithmUnsupported(err: unknown): boolean {
+  return typeof err === "object" && err !== null && (err as { name?: unknown }).name === "NotSupportedError";
+}
+
 /** The device's side of the handshake. */
 export class Initiator {
-  private readonly privateKey: CryptoKey;
+  /** The ephemeral X25519 key in WebCrypto; null where WebCrypto lacks X25519 (`secret` holds it instead). */
+  private readonly privateKey: CryptoKey | null;
+  /** The ephemeral X25519 secret's bytes, where WebCrypto lacks X25519: wiped once `finish()` is done, either way. */
+  private secret: Bytes | null;
   private readonly publicKey: Bytes;
   private readonly hubKey: Bytes;
+  /** Set by the first `finish()` (or `dispose()`): an ephemeral key makes one session, never two. */
+  private finished = false;
 
-  private constructor(privateKey: CryptoKey, publicKey: Bytes, hubKey: Bytes) {
+  private constructor(privateKey: CryptoKey | null, secret: Bytes | null, publicKey: Bytes, hubKey: Bytes) {
     this.privateKey = privateKey;
+    this.secret = secret;
     this.publicKey = publicKey;
     this.hubKey = hubKey;
   }
@@ -452,20 +471,64 @@ export class Initiator {
    */
   static async create(hubKey: string, ephemeralSecret?: Uint8Array): Promise<Initiator> {
     const key = decodeHubKey(hubKey);
-    if (ephemeralSecret) {
-      const privateKey = await crypto.subtle.importKey(
-        "pkcs8",
-        concat(X25519_PKCS8_PREFIX, ephemeralSecret),
-        { name: "X25519" },
-        true,
-        ["deriveBits"],
-      );
-      const jwk = await crypto.subtle.exportKey("jwk", privateKey);
-      return new Initiator(privateKey, base64urlDecode(jwk.x ?? ""), key);
+    try {
+      if (ephemeralSecret) {
+        const privateKey = await crypto.subtle.importKey(
+          "pkcs8",
+          concat(X25519_PKCS8_PREFIX, ephemeralSecret),
+          { name: "X25519" },
+          true,
+          ["deriveBits"],
+        );
+        const jwk = await crypto.subtle.exportKey("jwk", privateKey);
+        return new Initiator(privateKey, null, base64urlDecode(jwk.x ?? ""), key);
+      }
+      const pair = (await crypto.subtle.generateKey({ name: "X25519" }, false, ["deriveBits"])) as CryptoKeyPair;
+      const publicKey = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
+      return new Initiator(pair.privateKey, null, publicKey, key);
+    } catch (e) {
+      if (!isAlgorithmUnsupported(e)) throw e;
     }
-    const pair = (await crypto.subtle.generateKey({ name: "X25519" }, false, ["deriveBits"])) as CryptoKeyPair;
-    const publicKey = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
-    return new Initiator(pair.privateKey, publicKey, key);
+    // No X25519 in WebCrypto: the secret is kept as bytes (a copy: the caller's are never changed or wiped).
+    if (ephemeralSecret && ephemeralSecret.length !== 32) throw new TunnelError("an ephemeral secret is 32 bytes");
+    const secret = ephemeralSecret ? copy(ephemeralSecret) : crypto.getRandomValues(new Uint8Array(32));
+    return new Initiator(null, secret, x25519PublicKey(secret), key);
+  }
+
+  /** The X25519 shared secret with the hub's ephemeral key: WebCrypto's, or ./curve25519.ts's from `secret`. */
+  private async agree(hubEphemeral: Bytes): Promise<Bytes> {
+    if (this.privateKey === null) {
+      if (this.secret === null) throw new TunnelError("the handshake is already finished");
+      return x25519(this.secret, hubEphemeral);
+    }
+    const peer = await crypto.subtle.importKey("raw", hubEphemeral, { name: "X25519" }, false, []);
+    try {
+      return new Uint8Array(await crypto.subtle.deriveBits({ name: "X25519", public: peer }, this.privateKey, 256));
+    } catch {
+      throw new TunnelError("non-contributory key exchange");
+    }
+  }
+
+  /** Whether the hub signed `message` with its key: WebCrypto's Ed25519, or ./curve25519.ts's where it has none. */
+  private async verified(signature: Bytes, message: Bytes): Promise<boolean> {
+    try {
+      const verifyKey = await crypto.subtle.importKey("raw", this.hubKey, { name: "Ed25519" }, false, ["verify"]);
+      return await crypto.subtle.verify({ name: "Ed25519" }, verifyKey, signature, message);
+    } catch (e) {
+      if (!isAlgorithmUnsupported(e)) throw e;
+    }
+    return ed25519VerifyStrict(this.hubKey, signature, message);
+  }
+
+  /**
+   * Done with this handshake, finished or not: wipes the ephemeral secret's
+   * bytes (where WebCrypto lacks X25519) and refuses a later `finish()`. Safe
+   * to call again, and after `finish()`.
+   */
+  dispose(): void {
+    this.finished = true;
+    this.secret?.fill(0);
+    this.secret = null;
   }
 
   /** The 37-byte hello to send first. */
@@ -473,40 +536,45 @@ export class Initiator {
     return concat(MAGIC, new Uint8Array([HELLO]), this.publicKey);
   }
 
-  /** Checks the hub's reply (its signature against the expected key) and makes the session. */
+  /**
+   * Checks the hub's reply (its signature against the expected key) and makes
+   * the session. Once only: a second call is refused.
+   */
   async finish(reply: Uint8Array): Promise<Session> {
+    if (this.finished) throw new TunnelError("the handshake is already finished");
+    this.finished = true;
+    const secrets: Uint8Array[] = [];
+    try {
+      return await this.finishOnce(reply, secrets);
+    } finally {
+      // Done with the ephemeral secret and the shared one, whatever came of
+      // it: wipe these copies (WebCrypto keeps its own, where it holds them).
+      for (const bytes of secrets) bytes.fill(0);
+      this.secret?.fill(0);
+      this.secret = null;
+    }
+  }
+
+  /** `finish()`'s work; each secret it holds goes in `secrets`, for `finish()` to wipe. */
+  private async finishOnce(reply: Uint8Array, secrets: Uint8Array[]): Promise<Session> {
     if (reply.length !== REPLY_LEN || !MAGIC.every((b, i) => reply[i] === b) || reply[4] !== REPLY) {
       throw new TunnelError("malformed handshake reply");
     }
     const hubEphemeral = copy(reply.subarray(5, 37));
     const signature = copy(reply.subarray(37));
     // As verify_strict (and the relay's check of a hub's auth): a signature
-    // whose R or S no strict verifier accepts is refused before WebCrypto.
+    // whose R or S no strict verifier accepts is refused before WebCrypto (or
+    // ./curve25519.ts, which checks all of it again).
     if (!isStrictSignature(signature)) throw new TunnelError("the hub's signature does not match its key");
     const th = await sha256(encoder.encode("pill-link/v1/e2e-transcript"), this.hubKey, this.publicKey, hubEphemeral);
-    const verifyKey = await crypto.subtle.importKey("raw", this.hubKey, { name: "Ed25519" }, false, ["verify"]);
-    const ok = await crypto.subtle.verify(
-      { name: "Ed25519" },
-      verifyKey,
-      signature,
-      concat(encoder.encode("pill-link/v1/e2e-signature"), th),
-    );
+    const ok = await this.verified(signature, concat(encoder.encode("pill-link/v1/e2e-signature"), th));
     if (!ok) throw new TunnelError("the hub's signature does not match its key");
-    const peer = await crypto.subtle.importKey("raw", hubEphemeral, { name: "X25519" }, false, []);
-    let shared: Bytes;
-    try {
-      shared = new Uint8Array(
-        await crypto.subtle.deriveBits({ name: "X25519", public: peer }, this.privateKey, 256),
-      );
-    } catch {
-      throw new TunnelError("non-contributory key exchange");
-    }
+    const shared = await this.agree(hubEphemeral);
+    secrets.push(shared);
     if (shared.every((b) => b === 0)) throw new TunnelError("non-contributory key exchange");
     const c2h = await hkdf(shared, th, "pill-link/v1 c2h", 32);
     const h2c = await hkdf(shared, th, "pill-link/v1 h2c", 32);
     const sessionId = await hkdf(shared, th, "pill-link/v1 sid", 16);
-    // Done with the shared secret: wipe this copy (WebCrypto keeps its own).
-    shared.fill(0);
     return { sealer: new Sealer(c2h), opener: new Opener(h2c), sessionId };
   }
 }
@@ -637,9 +705,19 @@ export class PillLinkTunnel {
 
   /** Opens a tunnel at a full `wss://…/v1/tunnel/<hub_id>` address. */
   static async connectUrl(url: string, hubKey: string, options: TunnelOptions = {}): Promise<PillLinkTunnel> {
+    const initiator = await Initiator.create(hubKey);
+    try {
+      return await PillLinkTunnel.handshake(url, initiator, options);
+    } finally {
+      // However it ended (a session made, the relay or the hub not answering,
+      // a close): the ephemeral secret is not kept past the attempt.
+      initiator.dispose();
+    }
+  }
+
+  private static async handshake(url: string, initiator: Initiator, options: TunnelOptions): Promise<PillLinkTunnel> {
     const WS = options.WebSocket ?? globalThis.WebSocket;
     const timeoutMs = options.handshakeTimeoutMs ?? 15_000;
-    const initiator = await Initiator.create(hubKey);
     const ws = new WS(url);
     ws.binaryType = "arraybuffer";
     const inbox = new Inbox(options.maxQueued ?? DEFAULT_MAX_QUEUED);
