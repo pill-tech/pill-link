@@ -87,7 +87,7 @@ test("isCanonicalScalar: below L only", () => {
 });
 
 test("decodeHubKey refuses an off-curve key, as well as small-order and non-canonical ones", async () => {
-  // isUsableHubKey agrees with decodeHubKey (M1): an off-curve key is not one a hub could hold.
+  // isUsableHubKey agrees with decodeHubKey: an off-curve key is not one a hub could hold.
   assert.equal(isUsablePoint(hex(OFF_CURVE)), true);
   assert.equal(isUsableHubKey(hex(OFF_CURVE)), false);
   assert.equal(isUsableHubKey(decodeHubKey(v.hub_key)), true);

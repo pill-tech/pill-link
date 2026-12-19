@@ -633,7 +633,7 @@ async fn raw_device_from(relay_url: &str, identity: &HubIdentity, ip: &str) -> W
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_flood_of_stream_opens_from_one_address_does_not_lock_out_another() {
-    // R2-P2-2. Someone who knows a hub's id opens streams to it as fast as
+    // Someone who knows a hub's id opens streams to it as fast as
     // they may: they use up their own address's opens, not the hub's.
     let mut config = config();
     config.client_ip_header = Some("x-forwarded-for".parse().unwrap());
@@ -662,7 +662,7 @@ async fn a_flood_of_stream_opens_from_one_address_does_not_lock_out_another() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn connections_are_capped_per_address_before_any_request() {
-    // R2-P2-4. Sockets that never send a request count against their
+    // Sockets that never send a request count against their
     // address as soon as they are accepted.
     use tokio::io::AsyncReadExt;
     let mut config = config();
@@ -706,7 +706,7 @@ async fn connections_are_capped_per_address_before_any_request() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_hub_flooding_its_devices_cannot_starve_another_hub() {
-    // R2-P1-1. An attacker hub floods frames, big and one-byte, into
+    // An attacker hub floods frames, big and one-byte, into
     // devices that never read. Its streams are shed (4029) once its own
     // share is spent, and another hub and its device keep talking with
     // nothing dropped, though the relay-wide budget holds only a few

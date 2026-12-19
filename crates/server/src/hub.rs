@@ -600,7 +600,7 @@ mod tests {
 
     #[test]
     fn a_hub_flooding_tiny_frames_is_capped_by_its_share_and_others_are_untouched() {
-        // R2-P1-1. An attacker hub floods one-byte frames into devices that
+        // An attacker hub floods one-byte frames into devices that
         // never read. Each frame costs the budget exactly its credit (129
         // bytes), so a stream holds at most a window, and the hub as a whole
         // at most its share: its streams past that are shed (4029) while

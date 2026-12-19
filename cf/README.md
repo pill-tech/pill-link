@@ -83,7 +83,7 @@ An authenticated hub with idle tunnels lets its object hibernate, and nothing wa
     stays queued on its socket.
 
   Either can keep the object awake until TCP gives up on that socket. How often they happen in
-  production is being measured (the 24 h billing audit) before a fix is chosen.
+  production is being measured before a fix is chosen.
 
 So the bill is requests and messages actually relayed, not connected time.
 
