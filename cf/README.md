@@ -214,7 +214,7 @@ setting a new one, changes every hub's hash, and retention history starts again 
 | `index1`, `blob1` | `event` | `hub_online`, `hub_heartbeat`, `hub_offline`, `tunnel_open`, `tunnel_close`, `pair_redirect`, `push_wake` (written by the push relay, `POST /v1/push/send`, once a provider took the push) |
 | `blob2` | `hub_cohort_hash` | the first 64 bits, 16 lowercase hex characters, of HMAC-SHA256(pepper, hub_id): stable across days, not reversible without the pepper |
 | `blob3` | `intensity_bucket` | `idle` (no frames, no bytes), `light` (under 64 KiB and under 50 frames), `moderate` (64 KiB to under 4 MiB, or 50+ frames), `heavy` (4 MiB+); `""` on `pair_redirect`, `push_wake`, `hub_online` and `tunnel_open` |
-| `blob4` | `country` | `request.cf.country` on `pair_redirect`, `push_wake`, `hub_online` (its connect request) and `tunnel_open`; `""` on the others |
+| `blob4` | `country` | `request.cf.country` on `pair_redirect`, `push_wake` (the hub's send request), `hub_online` (its connect request) and `tunnel_open`; `""` on the others |
 | `double1` | `duration_ms` | the session (`hub_offline`), the tunnel (`tunnel_close`) or the window since the last heartbeat (`hub_heartbeat`); 0 otherwise |
 | `double2` | `active_clients` | open tunnels on the hub when written (after a close, without it); 0 on `pair_redirect` and `push_wake` |
 | `double3` | `frames_bucket` | data frames forwarded, floored to 0, 1, 10, 100, 1000, 10000 |
@@ -239,12 +239,12 @@ retried a minute later with its whole window, never marked reported. A code
 deploy drops sockets without a close, so a hub may have no `hub_offline`; retention reads
 `hub_online` and `hub_heartbeat`.
 
-**Never written:** hub ids, client addresses (points carry only the edge's country, which the Worker
-passes the Durable Object in an `X-Pill-Country` header it sets itself after dropping any a client
-sent; the object still gets `CF-Connecting-IP` for its per-address limits, as before, and that never
-reaches a point), keys,
-challenges, nonces, payloads, or pairing fragments (`#k=…&t=…` never leaves the browser). Frames are
-counted by length; their contents are never read.
+**Never written:** hub ids, client addresses (points carry only the edge's country: the Worker
+writes `pair_redirect` and `push_wake` straight from `request.cf.country`, and passes the Durable
+Object the country in an `X-Pill-Country` header it sets itself after dropping any a client sent; the
+object still gets `CF-Connecting-IP` for its per-address limits, as before, and that never reaches a
+point), device tokens, the push provider, keys, challenges, nonces, payloads, or pairing fragments
+(`#k=…&t=…` never leaves the browser). Frames are counted by length; their contents are never read.
 
 ## Develop and test
 
