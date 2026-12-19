@@ -338,8 +338,8 @@ hub → device   REPLY = "PLK2" ‖ 0x02 ‖ e_h ‖ fragment (u32) ‖ sig     
 ```
 
 - `max_fragment` is the most `data` per frame the device takes (16 KiB to
-  512 KiB; devices and hubs before Phase 3b offer at most 256 KiB). The hub
-  answers `fragment`: at most that, at most what its way to the device
+  512 KiB; older version 2 devices and hubs offer at most 256 KiB). The
+  hub answers `fragment`: at most that, at most what its way to the device
   carries (through a relay, the largest power of two from 16 KiB to 512 KiB
   whose sealed frame fits `max_frame` and two of which fit the stream's
   window; straight to the hub, up to 512 KiB: a hub may agree less there,
