@@ -1,4 +1,4 @@
-// The hot path of Phase 3b: a hub's fair-use byte bucket (4029, no timer),
+// The relay's hot path: a hub's fair-use byte bucket (4029, no timer),
 // hub → device data forwarded without a copy (and only its own bytes), and a
 // pump that keeps its fastest beat while a large frame drains mid-way.
 

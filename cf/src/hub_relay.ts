@@ -97,7 +97,7 @@ export const CODE = {
 
 /**
  * The largest Data payload: a 512 KiB fragment sealed end to end (`PLK2`, docs/protocol.md), with room to spare, under
- * Cloudflare's 1 MiB WebSocket message. Twice Phase 2's 256 KiB: half the billed incoming messages per byte. Peers on
+ * Cloudflare's 1 MiB WebSocket message. Twice the earlier 256 KiB: half the billed incoming messages per byte. Peers on
  * `PLK1` still send 16 KiB fragments, and hubs or devices that top out at 256 KiB still agree 256 KiB: a larger limit
  * only lets hubs that read it from `welcome` agree larger ones with their devices.
  */

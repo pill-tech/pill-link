@@ -379,7 +379,7 @@ async function hubWithTunnel(): Promise<{ hub: Peer; keys: Awaited<ReturnType<ty
   return { hub, keys };
 }
 
-test("a device that stops reading: grants stop, the stream closes 4008 on both sides (P1)", live, async () => {
+test("a device that stops reading: grants stop, the stream closes 4008 on both sides", live, async () => {
   const { hub, keys } = await hubWithTunnel();
   const device = await RawWebSocket.connect(`${wsBase(relay)}/v1/tunnel/${keys.hubId}`);
   device.pause();
@@ -461,7 +461,7 @@ test("a hub sending past its window to a stalled device loses the stream (4000)"
   hub.ws.close(1000);
 });
 
-test("a hub that went quiet is probed when a tunnel opens: no answer, 4014, tunnels 4012, then 4004 (P2-1)", live, async () => {
+test("a hub that went quiet is probed when a tunnel opens: no answer, 4014, tunnels 4012, then 4004", live, async () => {
   const keys = await newHubKeys();
   const { hub } = await rawHub(relay, keys);
   // The hub now reads nothing and answers nothing (its socket stays open).
@@ -496,7 +496,7 @@ test("a hub that answers the probe stays online", live, async () => {
   hub.ws.close(1000);
 });
 
-test("silent pending connects cannot keep the real hub out (P2-2)", live, async () => {
+test("silent pending connects cannot keep the real hub out", live, async () => {
   const keys = await newHubKeys();
   const squatters = await Promise.all(Array.from({ length: 16 }, () => rawHub(relay, keys, { answer: false })));
   const { hub, answer } = await rawHub(relay, keys);

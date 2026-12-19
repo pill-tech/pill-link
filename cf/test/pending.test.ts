@@ -1,7 +1,7 @@
-// The pending room of the real HubRelay, driven with chosen client addresses
-// (Review 2 N1 on the CF relay). The live P2-2 test runs from one loopback
-// address; this one rotates IPv6 /64s and /56s inside one /48, which local
-// workerd cannot fake.
+// The pending room of the real HubRelay, driven with chosen client addresses.
+// The live test "silent pending connects cannot keep the real hub out"
+// (live.test.ts) runs from one loopback address; this one rotates IPv6 /64s and
+// /56s inside one /48, which local workerd cannot fake.
 
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
@@ -124,7 +124,7 @@ function assertEvicted(ws: FakeSocket): void {
   assert.deepEqual(JSON.parse(ws.sent.at(-1) ?? "{}"), { t: "bye", code: 4029, reason: "too many hubs authenticating" });
 }
 
-test("a /48 rotating through its /64s and /56s cannot evict a pending hub from elsewhere (N1)", async (t) => {
+test("a /48 rotating through its /64s and /56s cannot evict a pending hub from elsewhere", async (t) => {
   const { connect, pending } = setup(t);
   const next = flood();
   const early: FakeSocket[] = [];

@@ -1,6 +1,6 @@
 // The prefixes an address counts under, and which pending hub connection a
-// full room gives up (Review 2 N1 on the CF relay: a /48 rotating through its
-// /64s could evict a real hub's pending socket within its auth round trip).
+// full room gives up (a /48 rotating through its /64s could evict a real hub's
+// pending socket within its auth round trip).
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -107,7 +107,7 @@ test("equal groups give up the oldest of all, as before", () => {
   assert.equal(evict([...room].reverse(), "203.0.113.200"), "v4-0");
 });
 
-test("a /48 rotating through its /64s never evicts a hub from elsewhere (N1)", () => {
+test("a /48 rotating through its /64s never evicts a hub from elsewhere", () => {
   let pending: Conn[] = [];
   const add = (c: Conn, ip: string): string | undefined => {
     const out = evict(pending, ip);
