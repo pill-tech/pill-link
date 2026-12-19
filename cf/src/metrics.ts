@@ -19,7 +19,7 @@
 // Never: client addresses, raw hub ids, keys, challenges, nonces, payloads,
 // pairing fragments (`#k=…&t=…` never reaches a server anyway).
 //
-// Dataset `pill_relay_analytics`, column layout locked with ops/growth (S4):
+// Dataset `pill_relay_analytics`, fixed column layout (downstream SQL reads by position):
 //   indexes: [event]
 //   blobs:   [event, hub_cohort_hash, intensity_bucket, country]
 //   doubles: [duration_ms, active_clients, frames_bucket, bytes_bucket]

@@ -207,7 +207,7 @@ off.
 Secrets, which cannot be read back. Every cohort hash comes from it: rotating it, or losing it and
 setting a new one, changes every hub's hash, and retention history starts again from zero.
 
-**Columns** (locked with `ops/growth`; its SQL reads them by position):
+**Columns** (fixed order: downstream SQL reads them by position):
 
 | Column | Field | Value |
 | --- | --- | --- |
