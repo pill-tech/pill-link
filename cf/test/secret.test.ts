@@ -2,8 +2,8 @@
 // link (`https://<relay>/secret/<hub_id>#k=<hub_key>&t=<token>`). The
 // fragment never reaches the relay; a 303 (no Location fragment) lets the
 // browser carry it to the form. PILL_LINK_SECRETS_URL first, then
-// PILL_LINK_APP_URL/secret, then a script-free page. Behind PAIR_LIMITER
-// (before the id is read), no-store, no-referrer, a strict CSP, and never
+// PILL_LINK_APP_URL/secret, then a script-free page. Behind SECRET_LIMITER
+// (before the id is read; apart from /pair's PAIR_LIMITER), no-store, no-referrer, a strict CSP, and never
 // claimed by the mobile apps' association files.
 
 import assert from "node:assert/strict";
@@ -23,11 +23,11 @@ registerHooks({
 type Limiter = { limit(options: { key: string }): Promise<{ success: boolean }> };
 type Worker = { fetch(request: Request, env: Record<string, unknown>, ctx: unknown): Promise<Response> };
 // Imported by URL so the test's type check does not pull in the Workers types.
-const mod = (await import(new URL("../src/index.ts", import.meta.url).href)) as {
-  default: Worker;
+const worker = ((await import(new URL("../src/index.ts", import.meta.url).href)) as { default: Worker }).default;
+// The pure helper lives in src/http.ts.
+const mod = (await import(new URL("../src/http.ts", import.meta.url).href)) as {
   secretRedirect(env: Record<string, string | undefined>, origin: string, hubId: string): string | null;
 };
-const worker = mod.default;
 
 const HUB_ID = "a".repeat(32);
 const APP = "https://app.pill.link";
@@ -100,9 +100,9 @@ test("/secret with a bad hub id is 400, no redirect", async () => {
   assert.equal(deeper.status, 404);
 });
 
-test("/secret is limited per address under PAIR_LIMITER, before the id is read", async () => {
+test("/secret is limited per address under SECRET_LIMITER, before the id is read", async () => {
   const pair = limiter(false);
-  const env = { PILL_LINK_PUBLIC_URL: "https://pill.link", PILL_LINK_APP_URL: APP, PAIR_LIMITER: pair };
+  const env = { PILL_LINK_PUBLIC_URL: "https://pill.link", PILL_LINK_APP_URL: APP, SECRET_LIMITER: pair };
   for (const id of [HUB_ID, "NOPE"]) {
     const answer = await worker.fetch(secretRequest(id, "GET", "2001:db8:1:2::9"), env, ctx);
     assert.equal(answer.status, 429, id);
@@ -113,7 +113,7 @@ test("/secret is limited per address under PAIR_LIMITER, before the id is read",
   assert.deepEqual(pair.keys, ["2001:db8:1:2::/64", "2001:db8:1:2::/64"]);
 
   const allowed = limiter(true);
-  const ok = await worker.fetch(secretRequest(), { ...env, PAIR_LIMITER: allowed }, ctx);
+  const ok = await worker.fetch(secretRequest(), { ...env, SECRET_LIMITER: allowed }, ctx);
   assert.equal(ok.status, 303);
   assert.deepEqual(allowed.keys, ["203.0.113.9"]);
 });
@@ -126,7 +126,26 @@ test("/secret's limiter fails open: unbound, or a binding that throws", async ()
       throw new Error("rate limiting unavailable");
     },
   };
-  assert.equal((await worker.fetch(secretRequest(), { ...base, PAIR_LIMITER: broken }, ctx)).status, 303);
+  assert.equal((await worker.fetch(secretRequest(), { ...base, SECRET_LIMITER: broken }, ctx)).status, 303);
+});
+
+test("/pair spends PAIR_LIMITER only and /secret SECRET_LIMITER only", async () => {
+  const pair = limiter(true);
+  const secret = limiter(true);
+  const env = { PILL_LINK_PUBLIC_URL: "https://pill.link", PILL_LINK_APP_URL: APP, PAIR_LIMITER: pair, SECRET_LIMITER: secret };
+  assert.equal((await worker.fetch(secretRequest(), env, ctx)).status, 303);
+  assert.deepEqual([pair.keys, secret.keys], [[], ["203.0.113.9"]]);
+  const pairRequest = new Request(`https://pill.link/pair/${HUB_ID}`, { headers: { "CF-Connecting-IP": "203.0.113.9" } });
+  assert.equal((await worker.fetch(pairRequest, env, ctx)).status, 303);
+  assert.deepEqual([pair.keys, secret.keys], [["203.0.113.9"], ["203.0.113.9"]]);
+
+  // A spent pairing allowance leaves secret links open, and the reverse.
+  const pairSpent = { ...env, PAIR_LIMITER: limiter(false), SECRET_LIMITER: limiter(true) };
+  assert.equal((await worker.fetch(secretRequest(), pairSpent, ctx)).status, 303);
+  assert.equal((await worker.fetch(pairRequest, pairSpent, ctx)).status, 429);
+  const secretSpent = { ...env, PAIR_LIMITER: limiter(true), SECRET_LIMITER: limiter(false) };
+  assert.equal((await worker.fetch(secretRequest(), secretSpent, ctx)).status, 429);
+  assert.equal((await worker.fetch(pairRequest, secretSpent, ctx)).status, 303);
 });
 
 test("/secret writes no metrics point", async () => {

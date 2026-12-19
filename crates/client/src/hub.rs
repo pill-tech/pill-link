@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use pill_link_crypto::{DEFAULT_MAX_MESSAGE, HubIdentity, MAX_FRAGMENT_V2, MAX_SEALED, MIN_FRAGMENT, respond_limited, sealed_len};
+use pill_link_crypto::{
+    DEFAULT_MAX_MESSAGE, HubIdentity, MAX_FRAGMENT_V2, MAX_SEALED, MIN_FRAGMENT, respond_limited, sealed_len,
+};
 use pill_link_protocol::auth::decode_challenge;
 use pill_link_protocol::frame::data_cost;
 use pill_link_protocol::{Frame, HubId, HubMessage, Limits, PROTOCOL_VERSION, RelayMessage, close, unix_ms};
@@ -707,7 +709,10 @@ impl Reader {
             identity: self.identity.clone(),
             options: self.options.clone(),
             // Both ways: the Open window (hub → device) and welcome's (device → hub).
-            max_fragment: relay_fragment(self.max_frame, window.min(u32::try_from(self.recv_window).unwrap_or(u32::MAX))),
+            max_fragment: relay_fragment(
+                self.max_frame,
+                window.min(u32::try_from(self.recv_window).unwrap_or(u32::MAX)),
+            ),
         };
         match self.incoming.try_send(pending) {
             Ok(()) => {}
@@ -953,7 +958,10 @@ mod tests {
         assert_eq!(relay_fragment(256 * 1024 + 64, 300 * 1024), 128 * 1024);
         // A relay with large frames whose welcome window is small (device → hub): that window bounds it too.
         let (open, welcome): (u32, u64) = (4 * 1024 * 1024, 64 * 1024);
-        assert_eq!(relay_fragment(256 * 1024 + 64, open.min(u32::try_from(welcome).unwrap())), MIN_FRAGMENT);
+        assert_eq!(
+            relay_fragment(256 * 1024 + 64, open.min(u32::try_from(welcome).unwrap())),
+            MIN_FRAGMENT
+        );
         // A frame limit just under a power of two's sealed frame takes the one below.
         assert_eq!(relay_fragment(sealed_len(64 * 1024) - 1, 16 * 1024 * 1024), 32 * 1024);
     }
@@ -969,8 +977,17 @@ mod tests {
         // A window barely over one frame: what is left must carry it, so the hub grants early.
         let (window, frame) = (40 * 1024, 32 * 1024);
         assert_eq!(grant_at(window, frame), window - data_cost(frame));
-        for (window, frame) in [(8u64 << 20, 512 * 1024 + 64), (4u64 << 20, 256 * 1024 + 64), (64 * 1024, 17 * 1024), (40 * 1024, 32 * 1024), (1 << 20, 17 * 1024)] {
-            assert!(window - grant_at(window, frame) >= data_cost(frame), "{window}/{frame}: the relay keeps a frame's credit");
+        for (window, frame) in [
+            (8u64 << 20, 512 * 1024 + 64),
+            (4u64 << 20, 256 * 1024 + 64),
+            (64 * 1024, 17 * 1024),
+            (40 * 1024, 32 * 1024),
+            (1 << 20, 17 * 1024),
+        ] {
+            assert!(
+                window - grant_at(window, frame) >= data_cost(frame),
+                "{window}/{frame}: the relay keeps a frame's credit"
+            );
         }
     }
 
@@ -993,7 +1010,10 @@ mod tests {
         shared.grant(7, &grant, 200);
         assert!(matches!(rx.try_recv(), Ok(Out::Window(7, _))), "1100 owed: one Window");
         shared.grant(7, &grant, 5000);
-        assert!(rx.try_recv().is_err(), "one queued at a time: it takes what is owed when written");
+        assert!(
+            rx.try_recv().is_err(),
+            "one queued at a time: it takes what is owed when written"
+        );
         assert_eq!(grant.owed.load(Ordering::SeqCst), 6100);
     }
 

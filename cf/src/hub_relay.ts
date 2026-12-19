@@ -70,6 +70,7 @@ export interface Env {
   TUNNEL_LIMITER?: RateLimit;
   STATUS_LIMITER?: RateLimit;
   PAIR_LIMITER?: RateLimit;
+  SECRET_LIMITER?: RateLimit;
   /**
    * Optional zero-knowledge metrics (src/metrics.ts): a Workers Analytics
    * Engine dataset and the secret pepper of hub cohort hashes. Both or

@@ -58,6 +58,29 @@ export function joinRedirect(base: string, segment: string, query: string): stri
   return `${path}/${segment}?${own ? `${own}&` : ""}${query}`;
 }
 
+/** What `/secret/{hub_id}` reads beyond the relay's own settings. */
+export interface SecretEnv {
+  /**
+   * The isolated secret-intake form's origin (`https://secrets.pill.link`):
+   * `/secret/{hub_id}` sends browsers to `<url>/{hub_id}?relay=…`. Unset:
+   * `PILL_LINK_APP_URL/secret`.
+   */
+  PILL_LINK_SECRETS_URL?: string;
+}
+
+/**
+ * Where `/secret/{hub_id}` sends a browser: the secrets origin, else the
+ * Pill web app's `/secret`, else nowhere (null: the fallback page).
+ */
+export function secretRedirect(env: SecretEnv & { PILL_LINK_APP_URL?: string }, origin: string, hubId: string): string | null {
+  const relay = percentEncode(origin);
+  const secrets = redirectBase(env.PILL_LINK_SECRETS_URL);
+  if (secrets) return joinRedirect(secrets, hubId, `relay=${relay}`);
+  const app = redirectBase(env.PILL_LINK_APP_URL);
+  if (app) return joinRedirect(app, "secret", `relay=${relay}&hub=${hubId}`);
+  return null;
+}
+
 export function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 }

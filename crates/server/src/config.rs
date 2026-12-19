@@ -509,8 +509,13 @@ impl Config {
             ("PILL_LINK_SECRETS_URL", &self.secrets_url),
         ] {
             let Some(url) = url else { continue };
-            if !(url.starts_with("https://") || url.starts_with("http://")) {
+            let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) else {
                 return Err(format!("{name} must start with https:// or http://"));
+            };
+            // A host right after the scheme, as the Worker's `redirectBase`
+            // asks (`^https?://[^/?#]`): never `https:///x` or `https://?a`.
+            if rest.is_empty() || rest.starts_with(['/', '?', '#']) {
+                return Err(format!("{name} must name a host after the scheme"));
             }
             // It becomes a Location header, and the relay adds its own
             // path and query: no fragment (it would replace the link's own
@@ -678,6 +683,19 @@ mod tests {
         assert!(local(("PILL_LINK_SECRETS_URL", "https://secrets.example.com/#frag")).is_err());
         assert!(local(("PILL_LINK_SECRETS_URL", "https://secrets.example.com/a b")).is_err());
         assert!(local(("PILL_LINK_SECRETS_URL", "javascript:alert(1)")).is_err());
+        // No host after the scheme (parity with the Worker's redirectBase).
+        for name in ["PILL_LINK_APP_URL", "PILL_LINK_SECRETS_URL"] {
+            for bad in ["https:///x", "https://?a", "http:///", "https://", "http://#x"] {
+                assert!(local((name, bad)).is_err(), "{name}={bad}");
+            }
+            for good in [
+                "https://a",
+                "http://localhost:3000/x?y=1",
+                "https://secrets.example.com",
+            ] {
+                assert!(local((name, good)).is_ok(), "{name}={good}");
+            }
+        }
         assert!(local(("PILL_LINK_RATE_SECRET", "99999999")).is_err());
         assert!(local(("PILL_LINK_PUBLIC_URL", "https://pill.link/base")).is_err());
         assert!(local(("PILL_LINK_PUBLIC_URL", "https://user@pill.link")).is_err());

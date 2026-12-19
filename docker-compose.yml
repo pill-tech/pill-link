@@ -31,6 +31,9 @@ services:
       PILL_LINK_PUBLIC_URL: ${PILL_LINK_PUBLIC_URL:?set PILL_LINK_PUBLIC_URL to this relay origin, e.g. https://relay.example.com}
       # Where pairing links (/pair/{hub_id}) send browsers: the Pill web app.
       PILL_LINK_APP_URL: ${PILL_LINK_APP_URL:-https://app.pill.link}
+      # Optional: where secret-intake links (/secret/{hub_id}) send browsers,
+      # as <url>/{hub_id}?relay=…. Unset: PILL_LINK_APP_URL/secret.
+      PILL_LINK_SECRETS_URL: ${PILL_LINK_SECRETS_URL:-}
       # The proxy in front sets X-Forwarded-For; the relay counts per-address
       # limits by the last entry of its last line. Only trust it while the
       # port above is reachable through that proxy alone. Set it empty for a

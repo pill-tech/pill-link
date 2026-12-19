@@ -444,7 +444,10 @@ mod tests {
             let sealed = device.seal(KIND_FINAL, &big).unwrap();
             assert_eq!(sealed.len(), crate::sealed_len(agreed));
             assert_eq!(hub.open(&sealed).unwrap(), (KIND_FINAL, big.clone()));
-            assert_eq!(device.seal(KIND_FINAL, &vec![0; agreed + 1]), Err(CryptoError::TooLarge));
+            assert_eq!(
+                device.seal(KIND_FINAL, &vec![0; agreed + 1]),
+                Err(CryptoError::TooLarge)
+            );
             let sealed = hub.seal(KIND_MORE, b"back").unwrap();
             assert_eq!(device.open(&sealed).unwrap(), (KIND_MORE, b"back".to_vec()));
         }
@@ -456,7 +459,8 @@ mod tests {
         let hub = HubIdentity::generate();
         let init = Initiator::from_secret_v2(hub.hub_key(), [7; 32], crate::MAX_FRAGMENT_V2);
         let hello = init.hello();
-        let (mut hub_session, reply) = respond_limited_with_secret(&hub, &hello, [8; 32], crate::MAX_FRAGMENT_V2).unwrap();
+        let (mut hub_session, reply) =
+            respond_limited_with_secret(&hub, &hello, [8; 32], crate::MAX_FRAGMENT_V2).unwrap();
         let mut device = init.finish(&reply).unwrap();
         // The device's key, derived here as the spec says.
         let e_h: [u8; 32] = reply[5..37].try_into().unwrap();
@@ -466,7 +470,13 @@ mod tests {
         let cipher = aes_gcm::Aes256Gcm::new((&*keys.c2h).into());
         let nonce = [0u8; 12];
         let plain = cipher
-            .decrypt((&nonce).into(), Payload { msg: &sealed, aad: MAGIC_V2 })
+            .decrypt(
+                (&nonce).into(),
+                Payload {
+                    msg: &sealed,
+                    aad: MAGIC_V2,
+                },
+            )
             .unwrap();
         assert_eq!(plain, [&[KIND_FINAL][..], b"hello hub"].concat());
         assert_eq!(hub_session.open(&sealed).unwrap(), (KIND_FINAL, b"hello hub".to_vec()));
@@ -494,7 +504,10 @@ mod tests {
         let hub = HubIdentity::generate();
         let hello = Initiator::new_v2(hub.hub_key(), crate::MAX_FRAGMENT_V2).hello();
         assert_eq!(hello.len(), HELLO_V2_LEN);
-        assert_eq!(respond_inner(&hub, &hello, StaticSecret::random_from_rng(OsRng)).err(), Some(CryptoError::Malformed));
+        assert_eq!(
+            respond_inner(&hub, &hello, StaticSecret::random_from_rng(OsRng)).err(),
+            Some(CryptoError::Malformed)
+        );
         // And a v2 hub still answers v1 as before.
         let v1 = Initiator::new(hub.hub_key());
         let (_, reply) = respond_limited(&hub, &v1.hello(), crate::MAX_FRAGMENT_V2).unwrap();
@@ -520,7 +533,12 @@ mod tests {
         }
         // A v2 reply to a v1 hello is malformed.
         let v1 = Initiator::new(hub.hub_key());
-        let (_, v2_reply) = respond_limited(&hub, &Initiator::new_v2(hub.hub_key(), MIN_FRAGMENT).hello(), MIN_FRAGMENT).unwrap();
+        let (_, v2_reply) = respond_limited(
+            &hub,
+            &Initiator::new_v2(hub.hub_key(), MIN_FRAGMENT).hello(),
+            MIN_FRAGMENT,
+        )
+        .unwrap();
         assert_eq!(v1.finish(&v2_reply).err(), Some(CryptoError::Malformed));
     }
 
@@ -549,7 +567,10 @@ mod tests {
         let hub = HubIdentity::generate();
         let mut hello = Initiator::new_v2(hub.hub_key(), MIN_FRAGMENT).hello();
         hello[37..41].copy_from_slice(&((MIN_FRAGMENT - 1) as u32).to_be_bytes());
-        assert_eq!(respond_limited(&hub, &hello, crate::MAX_FRAGMENT_V2).err(), Some(CryptoError::Malformed));
+        assert_eq!(
+            respond_limited(&hub, &hello, crate::MAX_FRAGMENT_V2).err(),
+            Some(CryptoError::Malformed)
+        );
     }
 
     #[test]

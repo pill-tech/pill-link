@@ -138,6 +138,34 @@ async fn secret_links_are_rate_limited_per_address_before_the_id_is_read() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_path_that_is_not_utf8_is_this_routes_400_and_spends_a_token() {
+    // `%FF` decodes to a byte that is no UTF-8: the path extractor rejects
+    // it, yet the route still limits first and answers with its own 400
+    // and headers, not axum's bare rejection.
+    let mut config = config();
+    config.app_url = Some("https://app.pill.link".into());
+    config.rate_secret = Rate::new(1, 2);
+    let relay = relay(config).await;
+    for _ in 0..2 {
+        let (status, head, body) = get(relay.addr(), "/secret/%FF", &[]).await;
+        assert_eq!(status, 400, "{head}");
+        assert_eq!(body, "bad hub id");
+        assert_eq!(location(&head), "");
+        assert_secret_headers(&head);
+    }
+    // Both tokens are gone: a good id is now refused too.
+    let hub = HubIdentity::generate().hub_id();
+    let (status, head, body) = get(relay.addr(), &format!("/secret/{hub}"), &[]).await;
+    assert_eq!(status, 429);
+    assert_eq!(body, "too many requests");
+    assert_secret_headers(&head);
+    let (status, head, _) = get(relay.addr(), "/secret/%FF", &[]).await;
+    assert_eq!(status, 429);
+    assert_secret_headers(&head);
+    relay.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn without_an_app_url_a_script_free_page() {
     let mut config = config();
     config.public_url = Some("https://relay.example.com".into());

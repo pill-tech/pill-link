@@ -32,6 +32,9 @@ preview_urls = false
 # Where /pair/{hub_id} sends browsers: the Pill web app, which shows the
 # relay's origin before it pairs.
 PILL_LINK_APP_URL = "https://app.pill.link"
+# Where /secret/{hub_id} sends browsers: an isolated secret-intake origin,
+# as <url>/{hub_id}?relay=…. Left unset, PILL_LINK_APP_URL/secret.
+#   PILL_LINK_SECRETS_URL = "https://secrets.example.com"
 
 [[durable_objects.bindings]]
 name = "HUB_RELAY"
@@ -72,6 +75,14 @@ simple = { limit = 60, period = 60 }
 name = "PUSH_LIMITER"
 namespace_id = "7105"
 simple = { limit = 120, period = 60 }
+
+# GET /secret/{hub_id}: secret-intake links, 60 a minute per address, as the
+# Rust relay's PILL_LINK_RATE_SECRET. A namespace of its own, so opening
+# secret links never spends a pairing link's allowance, nor the reverse.
+[[ratelimits]]
+name = "SECRET_LIMITER"
+namespace_id = "7106"
+simple = { limit = 60, period = 60 }
 
 # Push relay (docs/push-protocol.md): optional. Without the secrets below,
 # /v1/push/send answers 503 push_not_configured for that provider. Set them
@@ -118,6 +129,14 @@ routes = [{ pattern = "pill.link", custom_domain = true }]
 PILL_LINK_PUBLIC_URL = "https://pill.link"
 # Where /pair/{hub_id} sends browsers.
 PILL_LINK_APP_URL = "https://app.pill.link"
+# Where /secret/{hub_id} sends browsers. Left unset on purpose until
+# secrets.pill.link serves the form: /secret falls back to
+# https://app.pill.link/secret meanwhile, and setting it early would send
+# every secret link to an origin that does not answer yet.
+# Deploy checklist (N2), in this order:
+#   1. deploy secrets.pill.link and check it serves /{hub_id}?relay=…
+#   2. uncomment the line below, then `npm run deploy:production`
+#   PILL_LINK_SECRETS_URL = "https://secrets.pill.link"
 
 [[env.production.durable_objects.bindings]]
 name = "HUB_RELAY"
@@ -147,6 +166,11 @@ simple = { limit = 60, period = 60 }
 name = "PUSH_LIMITER"
 namespace_id = "7105"
 simple = { limit = 120, period = 60 }
+
+[[env.production.ratelimits]]
+name = "SECRET_LIMITER"
+namespace_id = "7106"
+simple = { limit = 60, period = 60 }
 
 # Optional zero-knowledge metrics (src/metrics.ts, cf/README.md "Metrics"):
 # lifecycle points to Workers Analytics Engine, keyed by a peppered cohort

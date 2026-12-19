@@ -4,6 +4,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use axum::Json;
+use axum::extract::rejection::PathRejection;
 use axum::extract::{ConnectInfo, Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
@@ -196,21 +197,26 @@ fn secret_headers(mut response: Response) -> Response {
 /// fragment never reaches the relay; a browser keeps it across the 303 to
 /// the form. Limited per address before the id is read. Never claimed by
 /// the mobile apps, so an unpaired phone opens the web form in its browser.
+///
+/// The path is taken as a `Result`: a segment that is not UTF-8 once
+/// decoded (`/secret/%FF`) still spends the caller's allowance and gets
+/// this route's 400 and headers, not axum's bare rejection.
 pub(crate) async fn secret(
     State(relay): State<Arc<Relay>>,
-    Path(raw): Path<String>,
+    raw: Result<Path<String>, PathRejection>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    secret_headers(secret_inner(&relay, &raw, &headers, peer))
+    let raw = raw.ok().map(|Path(raw)| raw);
+    secret_headers(secret_inner(&relay, raw.as_deref(), &headers, peer))
 }
 
-fn secret_inner(relay: &Relay, raw: &str, headers: &HeaderMap, peer: SocketAddr) -> Response {
+fn secret_inner(relay: &Relay, raw: Option<&str>, headers: &HeaderMap, peer: SocketAddr) -> Response {
     if !relay.rate_secret.check(&client_ip(&relay.config, headers, peer)) {
         Metrics::inc(&relay.metrics.rate_limited_total);
         return (StatusCode::TOO_MANY_REQUESTS, "too many requests").into_response();
     }
-    let Ok(hub_id) = HubId::parse(raw) else {
+    let Some(Ok(hub_id)) = raw.map(HubId::parse) else {
         return (StatusCode::BAD_REQUEST, "bad hub id").into_response();
     };
     let relay_origin = origin(&relay.config, headers);

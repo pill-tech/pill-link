@@ -9,7 +9,7 @@
 //                                  (429 past PAIR_LIMITER, per address)
 //   GET /secret/{hub_id}           303 to PILL_LINK_SECRETS_URL/{hub_id}?relay=…, else
 //                                  PILL_LINK_APP_URL/secret?relay=…&hub=…, else a
-//                                  script-free page (429 past PAIR_LIMITER, per address).
+//                                  script-free page (429 past SECRET_LIMITER, per address).
 //                                  The fragment (#k=…&t=…) never reaches the relay; the
 //                                  browser keeps it across the 303. Never claimed by the
 //                                  mobile apps (src/well_known.ts): an unpaired phone opens
@@ -32,11 +32,11 @@ import { canonicalOrigin, isHubId } from "./auth.ts";
 import {
   addressKey,
   escapeHtml,
-  joinRedirect,
   json,
   percentEncode,
-  redirectBase,
   relayOrigin,
+  type SecretEnv,
+  secretRedirect,
   text,
   withSecurityHeaders,
 } from "./http.ts";
@@ -46,23 +46,13 @@ import { handlePush, PUSH_PATH, type PushEnv } from "./push.ts";
 import { type WellKnownEnv, wellKnown } from "./well_known.ts";
 
 export { HubRelay };
-export type { Env };
+export type { Env, SecretEnv };
 
 /**
  * The Worker's bindings: the relay's, the push relay's optional limiter and
  * provider credentials, and the mobile apps' optional link settings.
  */
 type WorkerEnv = Env & PushEnv & WellKnownEnv & SecretEnv;
-
-/** What `/secret/{hub_id}` reads beyond the relay's own settings. */
-export interface SecretEnv {
-  /**
-   * The isolated secret-intake form's origin (`https://secrets.pill.link`):
-   * `/secret/{hub_id}` sends browsers to `<url>/{hub_id}?relay=…`. Unset:
-   * `PILL_LINK_APP_URL/secret`.
-   */
-  PILL_LINK_SECRETS_URL?: string;
-}
 
 const VERSION = "0.1.0";
 const ROOT_TEXT =
@@ -76,19 +66,6 @@ const PAIR_CSP =
  */
 const SECRET_CSP = "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-/**
- * Where `/secret/{hub_id}` sends a browser: the secrets origin, else the
- * Pill web app's `/secret`, else nowhere (null: the fallback page).
- */
-export function secretRedirect(env: SecretEnv & { PILL_LINK_APP_URL?: string }, origin: string, hubId: string): string | null {
-  const relay = percentEncode(origin);
-  const secrets = redirectBase(env.PILL_LINK_SECRETS_URL);
-  if (secrets) return joinRedirect(secrets, hubId, `relay=${relay}`);
-  const app = redirectBase(env.PILL_LINK_APP_URL);
-  if (app) return joinRedirect(app, "secret", `relay=${relay}&hub=${hubId}`);
-  return null;
-}
-
 async function secret(env: Env & SecretEnv, request: Request, hubId: string): Promise<Response> {
   const headers = {
     "Content-Security-Policy": SECRET_CSP,
@@ -96,10 +73,10 @@ async function secret(env: Env & SecretEnv, request: Request, hubId: string): Pr
     "Referrer-Policy": "no-referrer",
     "X-Robots-Tag": "noindex, nofollow",
   };
-  // Limited before anything else, a bad id included, under the pairing
-  // links' per-address allowance. No metrics point: nothing about who
-  // opens a secret link is recorded.
-  if (!(await allowed(env.PAIR_LIMITER, request))) return text("too many requests", 429, headers);
+  // Limited before anything else, a bad id included, under its own
+  // per-address allowance (SECRET_LIMITER, apart from pairing links'). No
+  // metrics point: nothing about who opens a secret link is recorded.
+  if (!(await allowed(env.SECRET_LIMITER, request))) return text("too many requests", 429, headers);
   if (!isHubId(hubId)) return text("bad hub id", 400, headers);
   const origin = relayOrigin(env, request);
   const to = secretRedirect(env, origin, hubId);

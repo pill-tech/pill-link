@@ -10,6 +10,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
+import { redirectBase } from "../src/http.ts";
+
 type Table = Map<string, string>;
 type Toml = { tables: Map<string, Table>; arrays: Map<string, Table[]> };
 
@@ -86,7 +88,7 @@ test("[env.production] repeats every binding the top level has", () => {
   );
   assert.deepEqual(normal(toml.arrays.get("durable_objects.bindings")), [{ name: '"HUB_RELAY"', class_name: '"HubRelay"' }]);
   assert.deepEqual(normal(toml.arrays.get("env.production.ratelimits")), normal(toml.arrays.get("ratelimits")));
-  assert.equal(toml.arrays.get("ratelimits")?.length, 5);
+  assert.equal(toml.arrays.get("ratelimits")?.length, 6);
   assert.ok(
     normal(toml.arrays.get("env.production.ratelimits")).some(
       (r) => r.name === '"PUSH_LIMITER"' && r.namespace_id === '"7105"' && r.simple === "{limit=120,period=60}",
@@ -99,6 +101,28 @@ test("[env.production] repeats every binding the top level has", () => {
   // Migrations are inherited: one list, at the top level, for both.
   assert.equal(toml.arrays.has("env.production.migrations"), false);
   assert.deepEqual(normal(toml.arrays.get("migrations")), [{ tag: '"v1"', new_sqlite_classes: '["HubRelay"]' }]);
+});
+
+test("SECRET_LIMITER is bound in both deployments, in a namespace apart from PAIR_LIMITER", () => {
+  for (const key of ["ratelimits", "env.production.ratelimits"]) {
+    const limiters = normal(toml.arrays.get(key));
+    const secret = limiters.find((r) => r.name === '"SECRET_LIMITER"');
+    const pair = limiters.find((r) => r.name === '"PAIR_LIMITER"');
+    assert.ok(secret, `${key}: SECRET_LIMITER is bound`);
+    assert.ok(pair, `${key}: PAIR_LIMITER is bound`);
+    assert.equal(secret.simple, "{limit=60,period=60}", key);
+    assert.notEqual(secret.namespace_id, pair.namespace_id, `${key}: secret links spend no pairing allowance`);
+    const namespaces = limiters.map((r) => r.namespace_id);
+    assert.equal(new Set(namespaces).size, namespaces.length, `${key}: namespace ids are unique`);
+  }
+});
+
+test("a PILL_LINK_SECRETS_URL set in either deployment is a usable redirect base", () => {
+  for (const table of ["vars", "env.production.vars"]) {
+    const value = unquote(toml.tables.get(table)?.get("PILL_LINK_SECRETS_URL"));
+    if (value === undefined) continue;
+    assert.notEqual(redirectBase(value), null, `${table}.PILL_LINK_SECRETS_URL=${value} would be ignored`);
+  }
 });
 
 test("push secrets are never committed: no APNs or FCM credentials in wrangler.toml", () => {

@@ -51,7 +51,8 @@ The proxy needs WebSockets on and idle timeouts above the relay's 20 s ping; see
 | Variable | Default | |
 | --- | --- | --- |
 | `PILL_LINK_PUBLIC_URL` | required | the origin hubs dial: scheme and host, no path, no trailing slash |
-| `PILL_LINK_APP_URL` | `https://app.pill.link` | where pairing links send browsers |
+| `PILL_LINK_APP_URL` | `https://app.pill.link` | where pairing links send browsers; secret-intake links too (`/secret`) when `PILL_LINK_SECRETS_URL` is unset |
+| `PILL_LINK_SECRETS_URL` | unset | where secret-intake links send browsers, as `<url>/{hub_id}?relay=…`: a plain http(s) URL with a host and no fragment |
 | `PILL_LINK_CLIENT_IP_HEADER` | `x-forwarded-for` | empty for a TCP proxy, to count peers by their own address |
 | `PILL_LINK_METRICS_TOKEN` | unset | enables `/metrics` |
 | `PILL_LINK_BIND` / `PILL_LINK_PORT` | `127.0.0.1` / `8080` | where the relay is published on the host; `0.0.0.0` only for a proxy on another machine, and then trust its header only if nothing else can reach the port |
