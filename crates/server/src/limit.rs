@@ -490,7 +490,8 @@ impl HubCards {
     /// with no lock and no failure inside the burst window. Checks are O(1)
     /// a card ([`CardRecord::evictable`]), never a read of every tier.
     fn oldest_evictable(&self, except: Option<&str>, now: u64) -> Option<String> {
-        self.oldest_evictable_within(except, now, &mut usize::MAX)
+        let mut unbounded = usize::MAX;
+        self.oldest_evictable_within(except, now, &mut unbounded)
     }
 
     /// As [`Self::oldest_evictable`], inspecting at most `budget` cards (each
