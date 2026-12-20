@@ -60,7 +60,6 @@ export const ALLOWED_ANSWER_HEADERS: ReadonlySet<string> = new Set([
   "content-length",
   "content-range",
   "accept-ranges",
-  "content-encoding",
   "content-language",
   "content-disposition",
   "cache-control",
