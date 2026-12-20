@@ -50,9 +50,11 @@ function limiter(success: boolean) {
   return { keys, limit: async ({ key }: { key: string }) => (keys.push(key), { success }) };
 }
 
+/** A relay that serves cards on its own origin (opted in), unless `extra` says otherwise. */
 const base = (extra: Record<string, unknown> = {}): Record<string, unknown> => ({
   PILL_LINK_PUBLIC_URL: "https://pill.link",
   PILL_LINK_APP_URL: APP,
+  PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN: "1",
   HUB_RELAY: relay(),
   ...extra,
 });
@@ -215,4 +217,62 @@ test("a cards origin that is the relay's own counts as unset: the relay's routes
   assert.equal((await worker.fetch(new Request(`https://pill.link/pair/${HUB}`), env, ctx)).status, 303);
   const served = await worker.fetch(new Request(`https://pill.link${CARD}`), env, ctx);
   assert.equal(served.status, 200, "served on the relay's own origin, never a 308 to itself");
+});
+
+test("cards are off by default: /c/… is a 404 that spends no limiter and wakes no hub", async () => {
+  const limit = limiter(true);
+  const env = base({ PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN: undefined, CARD_LIMITER: limit });
+  for (const [method, path] of [
+    ["GET", CARD],
+    ["GET", `${CARD}/og.png`],
+    ["POST", `${CARD}/unlock`],
+    ["GET", "/c/NOPE/x"],
+  ] as const) {
+    const answer = await worker.fetch(
+      new Request(`https://pill.link${path}`, method === "POST" ? { method, body: "password=x" } : { method }),
+      env,
+      ctx,
+    );
+    assert.equal(answer.status, 404, path);
+    assert.equal(answer.headers.get("cache-control"), "no-store", path);
+    assertCardHeaders(answer, path);
+  }
+  assert.deepEqual(limit.keys, [], "no limiter call for a feature that is off");
+  assert.equal((env.HUB_RELAY as ReturnType<typeof relay>).seen.length, 0, "no hub's object is woken");
+  // The relay's own routes are untouched.
+  assert.equal((await worker.fetch(new Request("https://pill.link/healthz"), env, ctx)).status, 200);
+  assert.equal((await worker.fetch(new Request(`https://pill.link/pair/${HUB}`), env, ctx)).status, 303);
+  // "0" or anything but 1/true keeps them off.
+  for (const off of ["0", "false", "yes", ""]) {
+    const answer = await worker.fetch(new Request(`https://pill.link${CARD}`), base({ PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN: off }), ctx);
+    assert.equal(answer.status, 404, off);
+  }
+});
+
+test("cards are on with a cards origin, or with the opt-in for the relay's own origin", async () => {
+  const withOrigin = base({ PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN: undefined, PILL_LINK_CARDS_ORIGIN: "https://cards.pill.link" });
+  assert.equal((await worker.fetch(new Request(`https://cards.pill.link${CARD}`), withOrigin, ctx)).status, 200);
+  assert.equal((await worker.fetch(new Request(`https://pill.link${CARD}`), withOrigin, ctx)).status, 308);
+  for (const on of ["1", "true", "TRUE"]) {
+    const env = base({ PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN: on });
+    assert.equal((await worker.fetch(new Request(`https://pill.link${CARD}`), env, ctx)).status, 200, on);
+    assert.equal((env.HUB_RELAY as ReturnType<typeof relay>).seen.length, 1, on);
+  }
+});
+
+test("with no public URL the cards host still answers nothing but cards and health", async () => {
+  // Compared only against configured origins: the request's own origin on the cards host would always match.
+  const env = base({
+    PILL_LINK_PUBLIC_URL: undefined,
+    PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN: undefined,
+    PILL_LINK_CARDS_ORIGIN: "https://cards.example.com",
+  });
+  for (const path of [`/pair/${HUB}`, `/secret/${HUB}`, `/v1/hub/${HUB}/status`, `/v1/tunnel/${HUB}`, "/"]) {
+    assert.equal((await worker.fetch(new Request(`https://cards.example.com${path}`), env, ctx)).status, 404, path);
+  }
+  assert.equal((await worker.fetch(new Request("https://cards.example.com/healthz"), env, ctx)).status, 200);
+  assert.equal((await worker.fetch(new Request(`https://cards.example.com${CARD}`), env, ctx)).status, 200);
+  const moved = await worker.fetch(new Request(`https://relay.example.com${CARD}`), env, ctx);
+  assert.equal(moved.status, 308);
+  assert.equal(moved.headers.get("location"), `https://cards.example.com${CARD}`);
 });

@@ -155,7 +155,13 @@ test("cards through the relay to the Rust echo hub: headers, Range, unlock verdi
   const aborted = fetch(`${card}/assets/a.bin`, { signal: aborter.signal }).then((r) => r.arrayBuffer());
   aborter.abort();
   await assert.rejects(aborted);
-  const next = await fetch(`${card}/action`, { method: "POST", body: "{}" });
+  // The test relay's 8 streams allow 2 cards at once: the two that left may take a moment to let go of theirs.
+  let next = await fetch(`${card}/action`, { method: "POST", body: "{}" });
+  for (let i = 0; i < 30 && next.status === 503; i++) {
+    await next.body?.cancel();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    next = await fetch(`${card}/action`, { method: "POST", body: "{}" });
+  }
   assert.equal(next.status, 200);
   assert.match(await next.text(), /^card path=\/action /);
   const status = (await (await fetch(`${relay}/v1/hub/${id}/status`)).json()) as { online?: boolean };

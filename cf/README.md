@@ -139,8 +139,10 @@ transfers explain points at objects kept awake without traffic.
 ## Cards
 
 `/c/{hub_id}/{token}[/og.png|/unlock|/action|/assets/…]` serves a hub's cards: public pages,
-previews and files anyone with the link opens without Pill (docs/protocol.md, "Cards"). The
-Worker limits them per address (`CARD_LIMITER`, 60 a minute, before the hub id is read), moves
+previews and files anyone with the link opens without Pill (docs/protocol.md, "Cards"). **They are
+off unless turned on:** with neither `PILL_LINK_CARDS_ORIGIN` set nor
+`PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN=1` (or `true`), `/c/…` is a 404 that spends no limiter call and
+wakes no hub's object. Turned on, the Worker limits them per address (`CARD_LIMITER`, 60 a minute, before the hub id is read), moves
 them to `PILL_LINK_CARDS_ORIGIN` when it is set (308; that host answers only cards and
 `/healthz`), and refuses what the protocol does not allow (404, 405, 413, 414, 431) without
 waking the hub. The hub's object asks the hub over its connection (`CardOpen`, answered by
@@ -151,8 +153,11 @@ counts. Only hubs that dialed with `?cards=1` are asked; any other, or none, get
 Every card answer carries a sandboxed CSP (`sandbox allow-scripts allow-forms`, framed only by the
 relay and `PILL_LINK_APP_URL`'s origin, no `X-Frame-Options`), `Referrer-Policy: no-referrer` and
 `X-Robots-Tag: noindex, nofollow`; unlocks, POSTs, requests with cookies, answers the hub marks
-(`x-pill-card-auth`, `x-pill-card-private`) and errors are `no-store`. The hub's `x-pill-*`
-headers never reach the caller.
+(`x-pill-card-auth`, `x-pill-card-private`) and errors are `no-store`. Of the hub's own headers
+only an allowlist passes (`content-type`, `content-length`, `content-range`, `accept-ranges`,
+`content-encoding`, `content-language`, `content-disposition`, `cache-control`, `etag`,
+`last-modified`, `expires`, `vary`, `location`, `link`, and `set-cookie` as rewritten): every
+hub's cards share one origin, so `NEL`, `Report-To`, `Clear-Site-Data` and the like never pass.
 
 `POST …/unlock` passes a brute-force guard first: per card and address tier (IPv4, or IPv6 /64,
 /56 ×2, /48 ×4), 5 failures lock 60 s, 10 lock 15 min, 15 lock 1 h, 20 and on lock 24 h; 30
@@ -165,18 +170,29 @@ Card bodies wait in the object only for their callers, within a budget of their 
 hub, never the tunnels': a caller that stops reading can never shed a tunnel), each within its
 256 KiB CardOpen window. A card is cut off (4008) when its caller leaves a waiting body unread for
 30 s, also after the hub finished it, and when it has been open 300 s in all, however steadily the
-hub trickles; it counts against the 64 cards per hub until its caller has read the last byte. A
-HEAD, 204, 205 or 304 ends its stream as soon as the head is passed on. The hub's `set-cookie` is
-rewritten for the card alone (no `Domain`, a `Path` at or below `/c/<hub_id>/<token>`, at most 4
-cookies of 4 KiB), as docs/protocol.md "Cookies" says. Guard records are swept a page (128) at a
-time, at most 16 pages an alarm.
+hub trickles; it counts against the hub's card cap (64, and never more than a quarter of
+`PILL_LINK_MAX_STREAMS`, at least 1) until its caller has read the last byte. A HEAD, 204, 205 or
+304 ends its stream as soon as the head is passed on. The hub's `set-cookie` is rewritten for the
+card alone (no `Domain`, a `Path` at or below `/c/<hub_id>/<token>` of at most 1,024 bytes, parts
+trimmed of spaces and tabs only, at most 4 cookies of 4 KiB; callers send back at most 4 KiB of
+`cookie`, so a hub keeps a card's cookies under that in all), as docs/protocol.md "Cookies" says.
+
+Guard records are swept a page (128) at a time, at most 16 pages an alarm: a pass that has more
+to read keeps its cursor and the earliest expiry so far in storage (`cg-pass`), and the next alarm,
+5 s on, resumes there; a finished pass recounts the records (`cg-count`) and arms the alarm for the
+earliest expiry it saw. Only records the sweep changed are written back. One hub's object stores
+at most 1,000 records; past that a new card's unlocks are still guarded, in memory only (lost to
+a hibernation), never refused: only `fail` verdicts on the hub's own real protected cards make
+records that last, so only the hub itself can fill its own.
 
 **Production needs a cards origin.** Without `PILL_LINK_CARDS_ORIGIN`, any hub's pages and forms
 appear at `https://<relay>/c/…`, the domain every pairing link uses. A subdomain of the relay
 (`cards.pill.link`) is still same-site with it and the app; prefer an origin on a separate
-registrable domain. Unset, the code serves cards on the relay's own origin (still sandboxed), so
-pill.link is not to be deployed with cards until the owner sets a cards origin at deploy. A cards
-origin that is the relay's own or the app's counts as unset.
+registrable domain. With it unset (and no opt-in) the code answers 404 to every card, so a deploy of
+`main` never turns cards on at pill.link by accident: the owner turns them on by setting a cards
+origin at deploy. A self-hosted relay that wants cards on its own origin sets
+`PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN=1`. A cards origin that is the configured public URL's or the
+app's counts as unset; it is never compared with the origin a request came in on.
 
 Cards are not end to end encrypted: the relay reads them, as any HTTPS proxy would.
 
@@ -208,7 +224,7 @@ not:
 | `/metrics` | Prometheus, with a token | none (404); use Cloudflare analytics, and the optional lifecycle points of [Metrics](#metrics) |
 | Text `ping` from a device | 1003 | `pong` (edge auto-response) |
 | Text `ping` from a hub after `welcome` | 4000 (unexpected text) | `pong` (the same auto-response covers every socket of the object) |
-| Card bodies (`/c/…`) | streamed as the hub sends them, within the CardOpen window; 2 MiB per hub and 32 MiB relay-wide of their own | wait in the object until the caller reads them, at most CardOpen's 256 KiB window per card and within an 8 MiB card budget of their own, never the tunnels' (else cut off, 4029 "card buffer full"); cut off after 30 s unread or 300 s in all; at most 64 cards at once per hub, counted until the caller has read the last byte, sharing the hub's stream cap with tunnels (503 busy past it) |
+| Card bodies (`/c/…`) | streamed as the hub sends them, within the CardOpen window; 2 MiB per hub and 16 MiB relay-wide of their own | wait in the object until the caller reads them, at most CardOpen's 256 KiB window per card and within an 8 MiB card budget of their own, never the tunnels' (else cut off, 4029 "card buffer full"); cut off after 30 s unread or 300 s in all; at most 64 cards at once per hub (never more than a quarter of the stream cap), counted until the caller has read the last byte, sharing the hub's stream cap with tunnels (503 busy past it); off (404) without a cards origin or `PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN` |
 | Card unlock guard | in memory, gone on restart | one record per card in the hub's object storage, under a SHA-256 of `<hub_id>/<token>` (never the token), deleted by a one-shot alarm once nothing in it matters (24 h after the last failure or lock end) |
 | Logs and storage | short id prefixes in its own log; nothing on disk | no logs of its own, Workers Logs off; per hub id, a takeover bucket in DO storage until full again (~30 s), the time of the last dead-socket reset (`shed`, until a later alarm finds it over 2 minutes old; never given an alarm of its own), pending one-shot alarms, and card unlock guard records (above). Cloudflare sees every request. The zone's Network Error Logging (NEL) must be off: with it on, browsers report failed requests to `a.nel.cloudflare.com` with their full URLs, hub ids included |
 

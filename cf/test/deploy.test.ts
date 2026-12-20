@@ -134,6 +134,16 @@ test("a PILL_LINK_CARDS_ORIGIN set in either deployment is a usable origin", () 
   }
 });
 
+test("cards stay off in both deployments until a cards origin is set: no opt-in for the relay's own origin", () => {
+  for (const table of ["vars", "env.production.vars"]) {
+    assert.equal(
+      toml.tables.get(table)?.get("PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN"),
+      undefined,
+      `${table}: cards on the relay's own origin (pill.link) is never on by config`,
+    );
+  }
+});
+
 test("a PILL_LINK_SECRETS_URL set in either deployment is a usable redirect base", () => {
   for (const table of ["vars", "env.production.vars"]) {
     const value = unquote(toml.tables.get(table)?.get("PILL_LINK_SECRETS_URL"));

@@ -87,6 +87,9 @@ const hubRelay = (await import(new URL("../src/hub_relay.ts", import.meta.url).h
   GUARD_SWEEP_KEY: string;
   GUARD_SWEEP_PAGE: number;
   GUARD_SWEEP_PAGES: number;
+  GUARD_PASS_KEY: string;
+  GUARD_COUNT_KEY: string;
+  GUARD_MAX_RECORDS: number;
   MAX_HELD_TO_CARDS: number;
   MAX_HELD_TOTAL: number;
   CARD_DRAIN_TIMEOUT_MS: number;
@@ -115,6 +118,7 @@ function setup(t: TestContext, options: Options = {}) {
   const sockets: FakeSocket[] = [hub];
   const stored = new Map<string, unknown>();
   const lists: { prefix: string; limit?: number; startAfter?: string }[] = [];
+  const puts: string[] = [];
   const aborts: string[] = [];
   let alarmAt: number | null = null;
   const ctx = {
@@ -135,6 +139,7 @@ function setup(t: TestContext, options: Options = {}) {
       },
       get: async (key: string) => structuredClone(stored.get(key)),
       put: async (key: string, value: unknown) => {
+        puts.push(key);
         stored.set(key, structuredClone(value));
       },
       delete: async (key: string) => stored.delete(key),
@@ -177,7 +182,7 @@ function setup(t: TestContext, options: Options = {}) {
   const head = (stream: number, status: number, headers: [string, string][] = []) =>
     send({ kind: "card-head", stream, status, head: utf8.encode(JSON.stringify({ headers })) });
   const opens = () => hub.frames().filter((f) => f.kind === "card-open");
-  return { relay, hub, ask, send, head, opens, stored, alarm: () => alarmAt, sockets, lists, aborts };
+  return { relay, hub, ask, send, head, opens, stored, alarm: () => alarmAt, sockets, lists, aborts, puts };
 }
 
 /** Lets the relay's awaits (the guard's digest and storage) run. */
@@ -597,4 +602,77 @@ test("a dead socket's reset waits for a live card, and goes once the card has en
   assert.equal((await answer.arrayBuffer()).byteLength, 5);
   await settle(50);
   assert.equal(s.aborts.length, 1, "the reset goes once the card has ended");
+});
+
+test("live records: a pass resumes where it stopped, writes back nothing unchanged, and ends armed for the earliest expiry", async (t) => {
+  const s = setup(t);
+  const count = hubRelay.GUARD_SWEEP_PAGE * hubRelay.GUARD_SWEEP_PAGES + 10;
+  const now = Date.now();
+  // Every record failed an hour ago, some a little longer: none expires for ~23 h.
+  const keys: string[] = [];
+  for (let i = 0; i < count; i++) {
+    const key = `cg:${String(i).padStart(64, "0")}`;
+    keys.push(key);
+    const at = now - 3_600_000 - i;
+    s.stored.set(key, { g: [], gl: 0, t: { ip: { f: 1, l: at, at } } });
+  }
+  const earliest = now - 3_600_000 - (count - 1) + 24 * 3_600_000;
+  s.stored.set(GUARD_SWEEP_KEY, now);
+  await s.relay.alarm();
+  assert.equal(s.lists.length, hubRelay.GUARD_SWEEP_PAGES, "one alarm reads at most its pages");
+  assert.deepEqual(s.puts.filter((k) => k.startsWith("cg:")), [], "nothing unchanged is written back");
+  const pass = s.stored.get(hubRelay.GUARD_PASS_KEY) as { cursor: string };
+  assert.equal(pass.cursor, keys[hubRelay.GUARD_SWEEP_PAGE * hubRelay.GUARD_SWEEP_PAGES - 1], "it keeps where it stopped");
+  const again = s.stored.get(GUARD_SWEEP_KEY) as number;
+  assert.ok(again - Date.now() <= 10_000, "the rest of the pass comes soon");
+
+  t.mock.timers.setTime(again);
+  await s.relay.alarm();
+  const resumed = s.lists.slice(hubRelay.GUARD_SWEEP_PAGES);
+  assert.equal(resumed[0]?.startAfter, pass.cursor, "the next alarm resumes there, never from the first record");
+  assert.equal(resumed.length, 1);
+  assert.deepEqual(s.puts.filter((k) => k.startsWith("cg:")), []);
+  assert.equal([...s.stored.keys()].filter((k) => k.startsWith("cg:")).length, count, "every live record kept");
+  assert.equal(s.stored.get(hubRelay.GUARD_PASS_KEY), undefined, "the finished pass forgets its cursor");
+  assert.equal(s.stored.get(hubRelay.GUARD_COUNT_KEY), count, "and recounts the records");
+  // Done: the next sweep is the earliest expiry, not another pass 5 s on.
+  assert.equal(s.stored.get(GUARD_SWEEP_KEY), earliest);
+  assert.ok(s.alarm() !== null && s.alarm()! - Date.now() > 3_600_000, "no quick re-arm once the pass is done");
+  const lists = s.lists.length;
+  await s.relay.alarm();
+  assert.equal(s.lists.length, lists, "an early alarm sweeps nothing");
+});
+
+test("past 1,000 stored records a new card is still guarded, in memory: never refused, never stored", async (t) => {
+  const s = setup(t);
+  s.stored.set(hubRelay.GUARD_COUNT_KEY, hubRelay.GUARD_MAX_RECORDS);
+  for (let i = 0; i < 5; i++) assert.equal((await unlock(s, "203.0.113.9", "fail")).status, 401);
+  assert.deepEqual([...s.stored.keys()].filter((k) => k.startsWith("cg:")), [], "no record past the cap");
+  assert.equal(s.stored.get(hubRelay.GUARD_COUNT_KEY), hubRelay.GUARD_MAX_RECORDS);
+  const held = await unlock(s, "203.0.113.9", "fail");
+  assert.equal(held.status, 429, "the address is locked all the same");
+});
+
+test("under the cap a new card's record is stored and counted; forgotten, it is counted out again", async (t) => {
+  const s = setup(t);
+  s.stored.set(hubRelay.GUARD_COUNT_KEY, 3);
+  assert.equal((await unlock(s, "198.51.100.1", "fail")).status, 401);
+  assert.equal([...s.stored.keys()].filter((k) => k.startsWith("cg:")).length, 1);
+  assert.equal(s.stored.get(hubRelay.GUARD_COUNT_KEY), 4);
+  // Another address's attempt with no verdict is taken back: the record (and so the count) is as it was.
+  assert.equal((await unlock(s, "198.51.100.2", null)).status, 401);
+  assert.equal(s.stored.get(hubRelay.GUARD_COUNT_KEY), 4);
+});
+
+test("a hub's cards never take more than a quarter of its stream cap", async (t) => {
+  const { ask, opens } = setup(t, { maxStreams: 8 });
+  const first = ask();
+  const second = ask();
+  await settle();
+  assert.equal(opens().length, 2);
+  const third = await ask();
+  assert.equal(third.status, 503, "a third card on an 8-stream hub");
+  assert.match(await third.text(), /busy/);
+  void first;
+  void second;
 });

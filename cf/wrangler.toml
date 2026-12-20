@@ -38,8 +38,11 @@ PILL_LINK_APP_URL = "https://app.pill.link"
 # Where /c/{hub_id}/{token} card links are served: an origin of their own, so
 # a card's page never shares an origin with the relay or the app. /c/… on any
 # other host is a 308 there, and that host answers only cards and /healthz.
-# Left unset, the relay's own origin serves cards (still sandboxed by their CSP).
+# Left unset, cards are off: /c/… is a 404 that wakes no hub.
 #   PILL_LINK_CARDS_ORIGIN = "https://cards.example.com"
+# Or, for a self-hosted relay, serve cards on the relay's own origin (still
+# sandboxed by their CSP) with no cards origin:
+#   PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN = "1"
 
 [[durable_objects.bindings]]
 name = "HUB_RELAY"
@@ -154,10 +157,12 @@ PILL_LINK_APP_URL = "https://app.pill.link"
 # without it any hub's pages and forms appear on pill.link itself, the domain
 # every pairing link uses. A subdomain is still same-site with pill.link and
 # the app: prefer an origin on a separate registrable domain. Unset, this
-# Worker serves cards on pill.link itself, so do not deploy cards to
-# production until the owner sets one (a decision at deploy), and never set it
-# before its route answers: that would 308 every card link to a host that does
-# not. Deploy checklist, in this order:
+# Worker answers 404 to every card (cards are off), so deploying main never
+# turns cards on at pill.link by accident; the owner turns them on by setting
+# one (a decision at deploy). Never set it before its route answers: that would
+# 308 every card link to a host that does not. Never set
+# PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN here: it would serve cards on pill.link
+# itself. Deploy checklist, in this order:
 #   1. add { pattern = "cards.pill.link", custom_domain = true } to routes above
 #      and `npm run deploy:production`; check https://cards.pill.link/healthz
 #   2. uncomment the line below, then `npm run deploy:production`

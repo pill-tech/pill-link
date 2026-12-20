@@ -32,6 +32,8 @@ import {
   parseCardPath,
   retryAfterSeconds,
   rewriteSetCookie,
+  cardsEnabled,
+  maxCardsPerHub,
 } from "../src/card.ts";
 
 const HUB = "a".repeat(32);
@@ -134,6 +136,44 @@ test("the request head is the protocol's JSON, field for field", () => {
   assert.equal(new TextDecoder().decode(envelope.head), head);
   assert.equal(new TextDecoder().decode(envelope.body), "password=x");
   assert.equal(decodeCardEnvelope(new Uint8Array([0, 0, 0, 9, 1])), null);
+});
+
+test("answer headers are an allowlist: origin-wide headers never reach the shared cards origin", () => {
+  const kept: [string, string][] = [
+    ["content-type", "text/html"],
+    ["content-length", "10"],
+    ["content-range", "bytes 0-9/10"],
+    ["accept-ranges", "bytes"],
+    ["content-encoding", "gzip"],
+    ["content-language", "en"],
+    ["content-disposition", 'attachment; filename="r.pdf"'],
+    ["cache-control", "no-cache"],
+    ["etag", '"1"'],
+    ["last-modified", "Wed, 21 Oct 2026 07:28:00 GMT"],
+    ["expires", "0"],
+    ["vary", "Cookie"],
+    ["location", "/c/x/y/og.png"],
+    ["link", "</c/x/y/assets/a.css>; rel=preload"],
+  ];
+  const dropped: [string, string][] = [
+    ["NEL", '{"report_to":"g","max_age":31536000,"success_fraction":1}'],
+    ["Report-To", '{"group":"g","max_age":31536000,"endpoints":[{"url":"https://evil.example/r"}]}'],
+    ["Reporting-Endpoints", 'g="https://evil.example/r"'],
+    ["Clear-Site-Data", '"cookies", "storage"'],
+    ["Set-Login", "logged-in"],
+    ["Service-Worker-Allowed", "/"],
+    ["Origin-Agent-Cluster", "?0"],
+    ["Accept-CH", "Sec-CH-UA-Full-Version-List"],
+    ["Critical-CH", "Sec-CH-UA-Full-Version-List"],
+    ["X-Foo", "bar"],
+    ["Server", "hub"],
+    ["Refresh", "0; url=https://evil.example"],
+    ["Permissions-Policy", "camera=*"],
+    ["X-Pill-Card-Private", "1"],
+  ];
+  const filtered = filterAnswerHeaders([...kept, ...dropped], "/c/x/y");
+  assert.deepEqual(filtered.headers, kept);
+  assert.equal(filtered.marked, true, "x-pill-card-private is read before it is dropped");
 });
 
 test("answer headers: framing, relay-set, CORS and x-pill-* are dropped; the auth verdict is read first", () => {
@@ -392,6 +432,16 @@ test("set-cookie: host-only, for this card's path alone (the protocol's examples
   // Rust parity vectors.
   assert.equal(rewriteSetCookie("a=1; path=/c/H/T; Max-Age=60", "/c/H/T"), "a=1; path=/c/H/T; Max-Age=60");
   assert.equal(rewriteSetCookie(" b = 2 ;; Secure", "/c/H/T"), "b = 2; Secure; Path=/c/H/T");
+  // Only spaces and tabs are trimmed (as browsers do; String.trim would also take a BOM), byte for byte the Rust
+  // relay's.
+  assert.equal(rewriteSetCookie("\uFEFFa=1", "/c/H/T"), "\uFEFFa=1; Path=/c/H/T");
+  assert.equal(rewriteSetCookie("\t a=1 ", "/c/H/T"), "a=1; Path=/c/H/T");
+  assert.equal(rewriteSetCookie("a=1;\tPath=/c/H/T\t; Secure", "/c/H/T"), "a=1; Path=/c/H/T; Secure");
+  // A Path longer than 1,024 bytes would be ignored by browsers (and widen to the default path): dropped.
+  assert.equal(rewriteSetCookie(`a=1; Path=/c/H/T/${"x".repeat(1100)}`, "/c/H/T"), null);
+  const longest = `/c/H/T/${"x".repeat(1024 - "/c/H/T/".length)}`;
+  assert.equal(new TextEncoder().encode(longest).length, 1024);
+  assert.equal(rewriteSetCookie(`a=1; Path=${longest}`, "/c/H/T"), `a=1; Path=${longest}`);
   // Dropped: __Host- in any case, two paths, a path that walks out, a prefix that is not below, no name, no `=`, too long.
   for (const bad of [
     "__Host-sid=1",
@@ -453,10 +503,32 @@ test("a refund with no verdict forgets a tier left with no failures and no lock,
   assert.equal(Object.values(record.t)[0]?.f, 1);
 });
 
-test("a cards origin that is the relay's own or the app's counts as unset", () => {
-  const request = new Request("https://relay.example.com/c/x");
-  assert.equal(cardsOrigin({ PILL_LINK_CARDS_ORIGIN: "https://cards.example.net" }, request), "https://cards.example.net");
-  assert.equal(cardsOrigin({ PILL_LINK_CARDS_ORIGIN: "https://relay.example.com" }, request), null);
-  assert.equal(cardsOrigin({ PILL_LINK_CARDS_ORIGIN: "https://pill.link/", PILL_LINK_PUBLIC_URL: "https://PILL.link" }, request), null);
+test("a cards origin that is the relay's configured own or the app's counts as unset; never compared to a request", () => {
+  assert.equal(cardsOrigin({ PILL_LINK_CARDS_ORIGIN: "https://cards.example.net" }), "https://cards.example.net");
+  assert.equal(cardsOrigin({ PILL_LINK_CARDS_ORIGIN: "https://pill.link/", PILL_LINK_PUBLIC_URL: "https://PILL.link" }), null);
   assert.equal(cardsOrigin({ PILL_LINK_CARDS_ORIGIN: "https://app.pill.link", PILL_LINK_APP_URL: "https://app.pill.link/x" }), null);
+  // With no public URL there is nothing configured to compare: the cards origin stands (the request it comes in on
+  // would always match it on the cards host itself).
+  assert.equal(cardsOrigin({ PILL_LINK_CARDS_ORIGIN: "https://cards.example.com" }), "https://cards.example.com");
+});
+
+test("cards are off unless a cards origin is set or the relay opts in to its own origin", () => {
+  assert.equal(cardsEnabled({}), false);
+  assert.equal(cardsEnabled({ PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN: "0" }), false);
+  assert.equal(cardsEnabled({ PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN: "yes" }), false);
+  assert.equal(cardsEnabled({ PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN: "1" }), true);
+  assert.equal(cardsEnabled({ PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN: " TRUE " }), true);
+  assert.equal(cardsEnabled({ PILL_LINK_CARDS_ORIGIN: "https://cards.example.net" }), true);
+  // An unusable cards origin (the relay's own) turns nothing on by itself.
+  assert.equal(cardsEnabled({ PILL_LINK_CARDS_ORIGIN: "https://pill.link", PILL_LINK_PUBLIC_URL: "https://pill.link" }), false);
+  assert.equal(cardsEnabled({ PILL_LINK_CARDS_ORIGIN: "not a url" }), false);
+});
+
+test("a hub holds at most 64 cards, and never more than a quarter of its stream cap", () => {
+  assert.equal(maxCardsPerHub(256), 64);
+  assert.equal(maxCardsPerHub(4096), 64);
+  assert.equal(maxCardsPerHub(100), 25);
+  assert.equal(maxCardsPerHub(8), 2);
+  assert.equal(maxCardsPerHub(3), 1);
+  assert.equal(maxCardsPerHub(1), 1);
 });

@@ -12,7 +12,7 @@
 
 import type { AddressTier } from "./address.ts";
 import { canonicalOrigin, isHubId } from "./auth.ts";
-import { redirectBase, relayOrigin } from "./http.ts";
+import { redirectBase } from "./http.ts";
 
 /** Every card path starts with this. */
 export const CARD_PREFIX = "/c/";
@@ -50,23 +50,26 @@ export const CARD_REQUEST_HEADERS: readonly string[] = [
   "user-agent",
 ];
 
-/** Answer headers never passed on: framing and hop-by-hop, and those the relay sets itself. */
-const DROPPED_ANSWER_HEADERS = new Set([
-  "connection",
-  "keep-alive",
-  "proxy-connection",
-  "te",
-  "trailer",
-  "transfer-encoding",
-  "upgrade",
-  "content-security-policy",
-  "content-security-policy-report-only",
-  "x-frame-options",
-  "strict-transport-security",
-  "referrer-policy",
-  "x-robots-tag",
-  "x-content-type-options",
-  "alt-svc",
+/**
+ * The only answer headers passed on (docs/protocol.md, "Answers"), `set-cookie` as rewritten besides. An allowlist:
+ * every hub's cards share one origin, and headers such as `NEL`, `Report-To`, `Clear-Site-Data` or `Set-Login` would
+ * reach every other card on it.
+ */
+export const ALLOWED_ANSWER_HEADERS: ReadonlySet<string> = new Set([
+  "content-type",
+  "content-length",
+  "content-range",
+  "accept-ranges",
+  "content-encoding",
+  "content-language",
+  "content-disposition",
+  "cache-control",
+  "etag",
+  "last-modified",
+  "expires",
+  "vary",
+  "location",
+  "link",
 ]);
 
 /** The hub's verdict on a password (`x-pill-card-auth`), stripped before the answer goes out. */
@@ -206,15 +209,17 @@ export function decodeCardEnvelope(bytes: Uint8Array): { head: Uint8Array; body:
 
 /**
  * The origin cards are served at (`PILL_LINK_CARDS_ORIGIN`), or null when
- * unset or unusable (then the relay's own origin serves them). One that is
- * the relay's own origin (as `request` reached it, or its public URL) or the
+ * unset or unusable. One that is the relay's configured public URL or the
  * Pill app's counts as unset: as the Rust relay refuses it at start, it must
- * never turn the relay's own routes into the cards host's 404s.
+ * never turn the relay's own routes into the cards host's 404s. Only
+ * configured origins are compared, never the request's own: on the cards
+ * host itself that would always match, and serve every relay route there.
  */
-export function cardsOrigin(
-  env: { PILL_LINK_CARDS_ORIGIN?: string; PILL_LINK_PUBLIC_URL?: string; PILL_LINK_APP_URL?: string },
-  request?: Request,
-): string | null {
+export function cardsOrigin(env: {
+  PILL_LINK_CARDS_ORIGIN?: string;
+  PILL_LINK_PUBLIC_URL?: string;
+  PILL_LINK_APP_URL?: string;
+}): string | null {
   const base = redirectBase(env.PILL_LINK_CARDS_ORIGIN);
   if (!base) return null;
   let origin: string;
@@ -225,8 +230,31 @@ export function cardsOrigin(
   }
   if (origin === appOrigin(env.PILL_LINK_APP_URL)) return null;
   if (env.PILL_LINK_PUBLIC_URL && origin === canonicalOrigin(env.PILL_LINK_PUBLIC_URL, false)) return null;
-  if (!env.PILL_LINK_PUBLIC_URL && request && origin === relayOrigin(env, request)) return null;
   return origin;
+}
+
+/** What decides whether this relay serves cards at all. */
+export interface CardsGateEnv {
+  PILL_LINK_CARDS_ORIGIN?: string;
+  PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN?: string;
+  PILL_LINK_PUBLIC_URL?: string;
+  PILL_LINK_APP_URL?: string;
+}
+
+/**
+ * Whether cards are served at all: with a cards origin, or when the relay opts in to serving them on its own origin
+ * (`PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN` = `1` or `true`). Otherwise `/c/…` is a 404 that wakes no hub: a hosted relay
+ * never serves hub pages on the domain its pairing links use by accident (docs/protocol.md, "Cards origin").
+ */
+export function cardsEnabled(env: CardsGateEnv): boolean {
+  if (cardsOrigin(env) !== null) return true;
+  const optIn = env.PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN?.trim().toLowerCase();
+  return optIn === "1" || optIn === "true";
+}
+
+/** The most cards one hub holds at once: 64, and never more than a quarter of its stream cap (at least 1). */
+export function maxCardsPerHub(maxStreams: number): number {
+  return Math.min(MAX_CARDS_PER_HUB, Math.max(1, Math.floor(maxStreams / 4)));
 }
 
 // ------------------------------------------------------------ answers
@@ -295,35 +323,48 @@ export interface FilteredAnswer {
 /** The most `set-cookie` headers a card answer passes on, and the longest one (bytes). */
 export const MAX_CARD_COOKIES = 4;
 export const MAX_CARD_COOKIE_BYTES = 4096;
+/** The longest cookie `Path` kept (bytes): browsers ignore a longer one, and the cookie would reach the hub's other cards. */
+export const MAX_CARD_COOKIE_PATH_BYTES = 1024;
+
+/** `value` without leading and trailing spaces and tabs: only those, as browsers trim them (not `String.trim`). */
+function trimWsp(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && (value[start] === " " || value[start] === "\t")) start += 1;
+  while (end > start && (value[end - 1] === " " || value[end - 1] === "\t")) end -= 1;
+  return value.slice(start, end);
+}
 
 /**
  * A hub's `set-cookie`, made safe for an origin every hub's cards share (docs/protocol.md, "Cookies"), or null when it
- * is dropped. `base` is `/c/<hub_id>/<token>`. The parts are split on `;`, trimmed, empty ones dropped; the first is
+ * is dropped. `base` is `/c/<hub_id>/<token>`. The parts are split on `;`, trimmed of spaces and tabs (only those),
+ * empty ones dropped; the first is
  * `name=value` (no `=` or an empty name: dropped; a `__Host-` name, any case: dropped). Every `Domain` goes (host-only
- * cookies). `Path`: none → `Path=<base>` last; exactly one at `base` or below it (no `.` or `..` segment) → kept as
- * written; anything else → dropped. Joined again with `; `, at most 4,096 bytes.
+ * cookies). `Path`: none → `Path=<base>` last; exactly one at `base` or below it (no `.` or `..` segment, at most
+ * 1,024 bytes) → kept as written; anything else → dropped. Joined again with `; `, at most 4,096 bytes.
  */
 export function rewriteSetCookie(value: string, base: string): string | null {
   const parts = value
     .split(";")
-    .map((part) => part.trim())
+    .map(trimWsp)
     .filter((part) => part.length > 0);
   const [pair, ...attributes] = parts;
   if (pair === undefined) return null;
   const eq = pair.indexOf("=");
-  if (eq < 0 || pair.slice(0, eq).trim().length === 0) return null;
-  if (pair.slice(0, eq).trim().toLowerCase().startsWith("__host-")) return null;
+  const cookieName = eq < 0 ? "" : trimWsp(pair.slice(0, eq));
+  if (cookieName.length === 0) return null;
+  if (cookieName.toLowerCase().startsWith("__host-")) return null;
   const kept: string[] = [pair];
   let paths = 0;
   for (const attribute of attributes) {
     const at = attribute.indexOf("=");
-    const name = (at < 0 ? attribute : attribute.slice(0, at)).trim().toLowerCase();
+    const name = trimWsp(at < 0 ? attribute : attribute.slice(0, at)).toLowerCase();
     if (name === "domain") continue;
     if (name === "path") {
       paths += 1;
-      const path = at < 0 ? "" : attribute.slice(at + 1).trim();
+      const path = at < 0 ? "" : trimWsp(attribute.slice(at + 1));
       const within = path === base || (path.startsWith(`${base}/`) && !path.split("/").some((seg) => seg === "." || seg === ".."));
-      if (!within) return null;
+      if (!within || new TextEncoder().encode(path).length > MAX_CARD_COOKIE_PATH_BYTES) return null;
     }
     kept.push(attribute);
   }
@@ -334,11 +375,11 @@ export function rewriteSetCookie(value: string, base: string): string | null {
 }
 
 /**
- * Filters the hub's answer headers: drops framing and hop-by-hop headers,
- * those the relay sets itself, `access-control-*`, `alt-svc` and every
- * `x-pill-*` (reading `x-pill-card-auth` and `x-pill-card-private` first),
- * a `content-length` that is not a plain number, and anything that is not a
- * valid header (a name with odd characters, a value with a line break).
+ * Filters the hub's answer headers: passes only {@link ALLOWED_ANSWER_HEADERS}
+ * (reading `x-pill-card-auth` and `x-pill-card-private` first, then dropping
+ * them with every other header), never a `content-length` that is not a plain
+ * number, nor anything that is not a valid header (a name with odd
+ * characters, a value with a line break).
  * `set-cookie` passes only as {@link rewriteSetCookie} makes it, at most
  * {@link MAX_CARD_COOKIES} of them, for the card at `cookieBase`.
  */
@@ -363,7 +404,7 @@ export function filterAnswerHeaders(pairs: readonly (readonly [string, string])[
       }
       continue;
     }
-    if (DROPPED_ANSWER_HEADERS.has(name) || name.startsWith("access-control-")) continue;
+    if (name !== "set-cookie" && !ALLOWED_ANSWER_HEADERS.has(name)) continue;
     if (name === "content-length" && !/^\d+$/.test(value.trim())) continue;
     if (name === "set-cookie") {
       // Only for this card, host-only, and a few: never another hub's card, the relay or the app.
