@@ -336,9 +336,10 @@ async fn a_hub_that_gives_up_is_a_502_or_a_cut_body() {
     let mut raw = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut raw)).await;
     let raw = String::from_utf8_lossy(&raw);
-    assert!(raw.starts_with("HTTP/1.1 200"), "{raw}");
-    // What was sent before the cut may or may not have been flushed; what
-    // matters is that the body never ends like a whole one.
+    // Whatever was sent before the cut (the head, some body, or nothing:
+    // hyper drops a connection whose body errors without flushing it) may
+    // or may not arrive; what matters is that it never reads as whole.
+    assert!(raw.is_empty() || raw.starts_with("HTTP/1.1 200"), "{raw}");
     assert!(
         !raw.ends_with("0\r\n\r\n"),
         "a cut-off body must not end like a whole one: {raw:?}"
