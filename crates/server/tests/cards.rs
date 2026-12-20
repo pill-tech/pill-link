@@ -220,6 +220,17 @@ async fn answer(request: CardRequest, seen: Arc<Seen>) {
                 ("access-control-allow-origin", "*"),
                 ("x-pill-internal", "secret"),
                 ("connection", "keep-alive"),
+                // Origin-wide: they would reach every other card on the origin.
+                ("NEL", r#"{"report_to":"g","max_age":31536000,"success_fraction":1}"#),
+                (
+                    "report-to",
+                    r#"{"group":"g","max_age":31536000,"endpoints":[{"url":"https://evil.example"}]}"#,
+                ),
+                ("reporting-endpoints", r#"g="https://evil.example""#),
+                ("clear-site-data", r#""cookies""#),
+                ("service-worker-allowed", "/"),
+                ("x-anything", "1"),
+                ("etag", r#""v3""#),
             ]);
             let _ = reply.respond(200, &head, b"\x89PNG").await;
         }
@@ -350,6 +361,18 @@ async fn cards_are_served_with_their_headers_range_and_query() {
     assert_card_headers(&head);
     assert_eq!(header(&head, "cache-control"), Some("public, max-age=60"));
     assert!(!head.contains("access-control-allow-origin"), "{head}");
+    for dropped in [
+        "nel:",
+        "report-to:",
+        "reporting-endpoints:",
+        "clear-site-data:",
+        "service-worker-allowed:",
+        "x-anything:",
+        "connection: keep-alive",
+    ] {
+        assert!(!head.contains(dropped), "{dropped} in {head}");
+    }
+    assert_eq!(header(&head, "etag"), Some(r#""v3""#));
     assert!(!head.contains("default-src *"), "{head}");
 
     // A body far past one window: credit comes back as it is written.

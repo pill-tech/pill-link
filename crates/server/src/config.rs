@@ -609,6 +609,14 @@ impl Config {
         }
     }
 
+    /// Cards one hub may hold open at once: `max_cards_per_hub`, but never
+    /// more than a quarter of its stream cap (at least 1), so cards can never
+    /// take every tunnel's slot.
+    pub fn cards_per_hub(&self) -> usize {
+        let quarter = (self.max_streams_per_hub as usize / 4).max(1);
+        self.max_cards_per_hub.min(quarter)
+    }
+
     /// The canonical cards origin, if one is set.
     pub fn cards_origin(&self) -> Option<String> {
         self.cards_origin.as_deref().and_then(|u| parse_origin(u).ok())
@@ -706,6 +714,18 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(c.rate_card, Rate::new(9, 4));
+        // At the default stream cap, 64 cards; a lower cap takes a quarter.
+        assert_eq!(Config::default().cards_per_hub(), 64);
+        let low = Config {
+            max_streams_per_hub: 8,
+            ..Config::default()
+        };
+        assert_eq!(low.cards_per_hub(), 2);
+        let one = Config {
+            max_streams_per_hub: 1,
+            ..Config::default()
+        };
+        assert_eq!(one.cards_per_hub(), 1);
         assert_eq!(c.cards_origin().as_deref(), Some("https://cards.example.com"));
         assert_eq!(c.app_origin().as_deref(), Some("https://app.example.com"));
         assert_eq!(c.listen, "127.0.0.1:9000".parse().unwrap());

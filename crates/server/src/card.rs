@@ -239,7 +239,7 @@ pub(crate) async fn card(
     // A place among the hub's open cards, then the request's share of the
     // card budget (a CardOpen may be far larger than a data frame), then
     // the stream.
-    let Some(slot) = CardSlot::take(&hub, relay.config.max_cards_per_hub) else {
+    let Some(slot) = CardSlot::take(&hub, relay.config.cards_per_hub()) else {
         return busy(&relay);
     };
     let frame_len = pill_link_protocol::frame::HEADER_LEN + 8 + head.len() + body.len();
@@ -333,7 +333,8 @@ pub(crate) async fn card(
         if name.eq_ignore_ascii_case("content-length") && !is_plain_length(value.trim()) {
             continue;
         }
-        let value = if name.eq_ignore_ascii_case("set-cookie") {
+        let is_cookie = name.eq_ignore_ascii_case("set-cookie");
+        let value = if is_cookie {
             // Only for this card, and only a few (docs/protocol.md, "Cookies").
             if cookies >= MAX_SET_COOKIES {
                 continue;
@@ -341,13 +342,16 @@ pub(crate) async fn card(
             let Some(cookie) = rewrite_set_cookie(value, &base) else {
                 continue;
             };
-            cookies += 1;
             cookie
         } else {
             value.clone()
         };
         if let (Ok(name), Ok(value)) = (HeaderName::try_from(name.as_str()), HeaderValue::from_str(&value)) {
             out.append(name, value);
+            // Counted only once it is really passed on, as on Cloudflare.
+            if is_cookie {
+                cookies += 1;
+            }
         }
     }
     card_headers(&relay, out);

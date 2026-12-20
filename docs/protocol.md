@@ -471,9 +471,11 @@ tunnels, and its life is short:
 **What the relay holds for cards** is its own budget, never the tunnels':
 a card body waiting for its caller can never shed a tunnel (4029). On the
 Rust relay at most 64 cards are open per hub, their bodies hold at most
-2 MiB per hub and 32 MiB relay-wide; on Cloudflare at most 64 cards per
+2 MiB per hub and 16 MiB relay-wide; on Cloudflare at most 64 cards per
 hub (counted until the caller has read the last byte, not only until the
-hub's `Close`), holding at most 8 MiB. A card whose body would pass its
+hub's `Close`), holding at most 8 MiB. Either way a hub never holds more
+cards than a quarter of its stream cap (at least 1), so cards can never
+take every tunnel's slot. A card whose body would pass its
 budget is cut off (4029, "card buffer full"); past the card cap the
 answer is 503 "busy".
 
@@ -484,14 +486,17 @@ counts as `fail`.
 
 ### Answers
 
-The relay passes on the hub's status and headers, except framing and
-hop-by-hop headers (`connection`, `keep-alive`, `proxy-connection`, `te`,
-`trailer`, `transfer-encoding`, `upgrade`), headers it sets itself
-(`content-security-policy`, `content-security-policy-report-only`,
-`x-frame-options`, `strict-transport-security`, `referrer-policy`,
-`x-robots-tag`, `x-content-type-options`), `access-control-*`, `alt-svc`
-and every `x-pill-*` header. `content-length` passes on when it is a plain
-number. `set-cookie` passes on only as below. Every card answer, the
+The relay passes on the hub's status and only these headers (any case):
+`content-type`, `content-length` (a plain number), `content-range`,
+`accept-ranges`, `content-encoding`, `content-language`,
+`content-disposition`, `cache-control`, `etag`, `last-modified`,
+`expires`, `vary`, `location`, `link`, and `set-cookie` as rewritten
+below. Everything else is dropped, `x-pill-card-auth` and
+`x-pill-card-private` included once read. An allowlist, not a denylist:
+every hub's cards share one origin, and headers such as `NEL`,
+`Report-To`, `Reporting-Endpoints`, `Clear-Site-Data`, `Set-Login`,
+`Service-Worker-Allowed`, `Origin-Agent-Cluster`, `Accept-CH` or
+`Critical-CH` would reach every other card on it. Every card answer, the
 relay's own included, carries:
 
 ```text
@@ -519,14 +524,16 @@ on.
 cookies for its own card. With `base` = `/c/<hub_id>/<token>` (as in the
 request path), each `set-cookie`, in order:
 
-1. Split on `;`; each part is trimmed and empty parts are dropped. The
-   first is `name=value` (no `=`, or an empty name: the cookie is
-   dropped). A name starting with `__Host-` (any case) is dropped.
+1. Split on `;`; each part is trimmed of spaces and tabs (only those) and
+   empty parts are dropped. The first is `name=value` (no `=`, or an
+   empty name: the cookie is dropped). A name starting with `__Host-` (any
+   case) is dropped.
 2. Every `Domain` attribute (any case) is dropped: cookies stay host-only.
 3. `Path` (any case): none → `Path=<base>` is appended last; exactly one,
    whose value is `base` or starts with `base/` and has no `.` or `..`
-   segment → kept as written; anything else (a wider or other path, or
-   two `Path`s) → the cookie is dropped.
+   segment and is at most 1,024 bytes → kept as written; anything else (a
+   wider or other path, a longer one browsers would ignore, or two
+   `Path`s) → the cookie is dropped.
 4. The parts are joined again with `; `. A cookie longer than 4,096 bytes
    is dropped, and only the first 4 that survive pass on.
 
@@ -534,7 +541,8 @@ So `sid=1; Domain=pill.link; HttpOnly; SameSite=Lax` becomes
 `sid=1; HttpOnly; SameSite=Lax; Path=/c/<hub_id>/<token>`,
 `sid=1;Path=/c/<hub_id>/<token>/assets ; Secure` becomes
 `sid=1; Path=/c/<hub_id>/<token>/assets; Secure`, and `sid=1; Path=/` is
-dropped.
+dropped. Callers send back at most 4,096 bytes of `cookie` (above): a
+hub must keep a card's cookies under 4 KiB in all, or lose them.
 
 **Hub offline.** When no hub with that id is connected, or it did not dial
 with `?cards=1`, the answer is a static 503 page ("This Pill Hub is
@@ -557,6 +565,14 @@ every pairing link uses. A subdomain (`cards.pill.link`) is still
 same-site with the relay and the app, so prefer an origin on a separate
 registrable domain. pill.link turns cards on only once one is set (an
 owner decision at deploy).
+
+**On Cloudflare this is enforced:** `/c/…` answers 404, without waking any
+hub's object, unless `PILL_LINK_CARDS_ORIGIN` is set, or a self-hosted
+relay opts in to cards on its own origin with
+`PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN=1` (or `true`). The cards origin is
+compared only against the configured `PILL_LINK_PUBLIC_URL` and
+`PILL_LINK_APP_URL`, never the request's own origin. The Rust relay, run
+by its own operator, serves cards on its own origin when none is set.
 
 ### Brute-force protection
 
@@ -589,9 +605,15 @@ refund that leaves a tier at no failures and no lock forgets the tier at
 once, and a card with nothing left is forgotten too, so answers without a
 verdict (a random token's 404) leave nothing behind. The Rust relay
 tracks at most 1,000 cards per hub, 2,048 tiers per card and 250,000
-tiers relay-wide, forgetting the oldest unlocked ones first (the same
-hub's before another's); Cloudflare keeps a record per card in the hub's
-own object and sweeps them a page at a time.
+tiers and cards relay-wide, and sweeps a few records on every unlock. A
+hub at its own cap only ever pushes out its own records (unlocked ones
+first); at the relay-wide cap the caller's own hub goes first, unlocked
+then locked, and only then the fullest hub's. Cloudflare keeps a record
+per card in the hub's own object (at most 1,000 stored; past that, new
+cards are still guarded, in the object's memory only), and sweeps them a
+page at a time, resuming where the last pass stopped, writing back only
+what changed. Only `fail` answers from the hub's own cards make lasting
+records, so only a hub can fill its own object.
 
 **Per address.** Every request under `/c/` is limited to 60 a minute per
 address (`CARD_LIMITER` on Cloudflare, `PILL_LINK_RATE_CARD` on the Rust

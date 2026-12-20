@@ -67,25 +67,30 @@ pub const FORWARDED_REQUEST_HEADERS: &[&str] = &[
     "user-agent",
 ];
 
-/// Response headers the relay never passes on from a hub (lowercase), on
-/// top of every `access-control-*` and `x-pill-*` one.
-const DROPPED_RESPONSE_HEADERS: &[&str] = &[
-    "connection",
-    "keep-alive",
-    "proxy-connection",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
-    "content-security-policy",
-    "content-security-policy-report-only",
-    "x-frame-options",
-    "strict-transport-security",
-    "referrer-policy",
-    "x-robots-tag",
-    "x-content-type-options",
-    "alt-svc",
+/// The only response headers the relay passes on from a hub (lowercase),
+/// `set-cookie` after [`rewrite_set_cookie`]. An allowlist: every hub's
+/// cards share one origin, and headers such as `NEL`, `Report-To` or
+/// `Clear-Site-Data` would reach every other card on it.
+pub const ANSWER_HEADERS: &[&str] = &[
+    "content-type",
+    "content-length",
+    "content-range",
+    "accept-ranges",
+    "content-encoding",
+    "content-language",
+    "content-disposition",
+    "cache-control",
+    "etag",
+    "last-modified",
+    "expires",
+    "vary",
+    "location",
+    "link",
+    "set-cookie",
 ];
+/// The longest cookie `Path` browsers honour (RFC 6265bis): a longer one is
+/// ignored, and the cookie would get a wider default path.
+pub const MAX_COOKIE_PATH: usize = 1024;
 
 /// The static page for a hub that is offline (or takes no cards).
 pub const OFFLINE_PAGE: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
@@ -261,12 +266,16 @@ pub fn request_header_forwarded(name: &str) -> bool {
     FORWARDED_REQUEST_HEADERS.iter().any(|h| h.eq_ignore_ascii_case(name))
 }
 
-/// Whether a hub's response header (any case) is passed to the caller.
+/// Whether a hub's response header (any case) is passed to the caller
+/// ([`ANSWER_HEADERS`]).
 pub fn response_header_allowed(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    !(DROPPED_RESPONSE_HEADERS.contains(&name.as_str())
-        || name.starts_with("access-control-")
-        || name.starts_with("x-pill-"))
+    ANSWER_HEADERS.iter().any(|h| h.eq_ignore_ascii_case(name))
+}
+
+/// `s` without leading and trailing spaces and tabs: what browsers trim in a
+/// cookie (never other whitespace, so both relays give the same bytes).
+fn trim_wsp(s: &str) -> &str {
+    s.trim_matches([' ', '\t'])
 }
 
 /// A hub's `set-cookie` value, rewritten so it can only reach its own card
@@ -276,24 +285,24 @@ pub fn response_header_allowed(name: &str) -> bool {
 /// [`MAX_SET_COOKIE_LEN`] bytes. The Cloudflare relay's `rewriteSetCookie`
 /// gives the same bytes.
 pub fn rewrite_set_cookie(value: &str, base: &str) -> Option<String> {
-    let mut parts = value.split(';').map(str::trim).filter(|p| !p.is_empty());
+    let mut parts = value.split(';').map(trim_wsp).filter(|p| !p.is_empty());
     let pair = parts.next()?;
     let (name, _) = pair.split_once('=')?;
-    let name = name.trim();
+    let name = trim_wsp(name);
     if name.is_empty() || name.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("__host-")) {
         return None;
     }
     let mut out = vec![pair];
     let mut paths = 0;
     for part in parts {
-        let key = part.split_once('=').map_or(part, |(k, _)| k).trim();
+        let key = trim_wsp(part.split_once('=').map_or(part, |(k, _)| k));
         if key.eq_ignore_ascii_case("domain") {
             continue;
         }
         if key.eq_ignore_ascii_case("path") {
             paths += 1;
-            let path = part.split_once('=').map_or("", |(_, v)| v.trim());
-            if !path_within(path, base) {
+            let path = trim_wsp(part.split_once('=').map_or("", |(_, v)| v));
+            if path.len() > MAX_COOKIE_PATH || !path_within(path, base) {
                 return None;
             }
         }
@@ -493,15 +502,11 @@ mod tests {
         assert!(!request_header_forwarded("cf-connecting-ip"));
         assert!(!request_header_forwarded("authorization"));
         assert!(!request_header_forwarded("x-pill-card-auth"));
-        for kept in [
-            "content-type",
-            "Content-Range",
-            "accept-ranges",
-            "set-cookie",
-            "etag",
-            "cache-control",
-            "content-length",
-        ] {
+        for kept in ANSWER_HEADERS
+            .iter()
+            .copied()
+            .chain(["Content-Range", "ETag", "Set-Cookie"])
+        {
             assert!(response_header_allowed(kept), "{kept}");
         }
         for dropped in [
@@ -515,6 +520,20 @@ mod tests {
             "access-control-allow-origin",
             "strict-transport-security",
             "alt-svc",
+            // Origin-wide: they would reach every other card on the origin.
+            "nel",
+            "Report-To",
+            "reporting-endpoints",
+            "clear-site-data",
+            "set-login",
+            "service-worker-allowed",
+            "origin-agent-cluster",
+            "accept-ch",
+            "critical-ch",
+            "permissions-policy",
+            "x-foo",
+            "server",
+            "",
         ] {
             assert!(!response_header_allowed(dropped), "{dropped}");
         }
@@ -641,5 +660,15 @@ mod tests {
         );
         // __Secure- cookies are fine (they only demand Secure).
         assert!(rw("__Secure-a=1; Secure").is_some());
+        // A Path browsers would ignore (over 1,024 bytes) would widen it: dropped.
+        let long = format!("{base}/{}", "x".repeat(MAX_COOKIE_PATH - base.len() - 1));
+        assert_eq!(long.len(), MAX_COOKIE_PATH);
+        assert!(rw(&format!("a=1; Path={long}")).is_some());
+        assert_eq!(rw(&format!("a=1; Path={long}x")), None);
+        assert_eq!(rw(&format!("a=1; Path=/c/H/T/{}", "x".repeat(1100))), None);
+        // Only spaces and tabs are trimmed (as browsers do), the same on both relays.
+        assert_eq!(rw("\u{feff}a=1").as_deref(), Some("\u{feff}a=1; Path=/c/H/T"));
+        assert_eq!(rw("\t a=1 ").as_deref(), Some("a=1; Path=/c/H/T"));
+        assert_eq!(rw("a=1\u{85}").as_deref(), Some("a=1\u{85}; Path=/c/H/T"));
     }
 }
