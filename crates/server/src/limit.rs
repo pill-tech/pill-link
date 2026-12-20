@@ -270,6 +270,13 @@ const CARD_FULL_WAIT_MS: u64 = CARD_LOCKS_MS[0];
 /// Records the guard looks at again on every unlock, to forget those with
 /// nothing left that no unlock touches.
 const CARD_SWEEP_PER_ATTEMPT: usize = 4;
+/// Hubs one relay-wide eviction looks at: the few holding the most units,
+/// picked in one pass with no sort and no allocation per hub.
+const CARD_EVICT_HUBS: usize = 16;
+/// Cards one relay-wide eviction may inspect in all. Past it the unlock
+/// fails closed ([`CARD_FULL_WAIT_MS`]): with the guard full of locked cards,
+/// an unlock never scans every record while holding the guard's lock.
+const CARD_EVICT_BUDGET: usize = 4_096;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct TierRecord {
@@ -483,11 +490,26 @@ impl HubCards {
     /// with no lock and no failure inside the burst window. Checks are O(1)
     /// a card ([`CardRecord::evictable`]), never a read of every tier.
     fn oldest_evictable(&self, except: Option<&str>, now: u64) -> Option<String> {
-        self.cards
-            .iter()
-            .filter(|(k, r)| Some(k.as_str()) != except && r.evictable(now))
-            .min_by_key(|(_, r)| r.touched)
-            .map(|(k, _)| k.clone())
+        self.oldest_evictable_within(except, now, &mut usize::MAX)
+    }
+
+    /// As [`Self::oldest_evictable`], inspecting at most `budget` cards (each
+    /// one inspected is taken off it): the oldest among those inspected.
+    fn oldest_evictable_within(&self, except: Option<&str>, now: u64, budget: &mut usize) -> Option<String> {
+        let mut best: Option<(&String, u64)> = None;
+        for (key, record) in &self.cards {
+            if *budget == 0 {
+                break;
+            }
+            *budget -= 1;
+            if Some(key.as_str()) != except
+                && record.evictable(now)
+                && best.is_none_or(|(_, touched)| record.touched < touched)
+            {
+                best = Some((key, record.touched));
+            }
+        }
+        best.map(|(key, _)| key.clone())
     }
 }
 
@@ -593,24 +615,63 @@ impl Guarded {
         }
     }
 
-    /// Makes room under the relay-wide bound: among hubs holding an
-    /// evictable card, the one holding the most units gives up its evictable
-    /// card touched longest ago. Which hub the request named plays no part
-    /// (an attacker names any hub), and a locked card, or one under active
-    /// guessing, is never taken. Whether it made room.
+    /// Makes room under the relay-wide bound: among the
+    /// [`CARD_EVICT_HUBS`] hubs holding the most units, the first (most
+    /// units first) holding an evictable card gives up its evictable card
+    /// touched longest ago. Which hub the request named plays no part (an
+    /// attacker names any hub), and a locked card, or one under active
+    /// guessing, is never taken. Bounded under the guard's lock: one pass
+    /// over the hubs' counts (O(1) each), and at most [`CARD_EVICT_BUDGET`]
+    /// cards inspected; none found within that, it fails closed. Whether it
+    /// made room.
     fn evict_global(&mut self, hub: &str, except: &str, now: u64) -> bool {
-        let mut hubs: Vec<(usize, &String)> = self.hubs.iter().map(|(h, c)| (c.units(), h)).collect();
-        hubs.sort_unstable_by_key(|(units, _)| std::cmp::Reverse(*units));
-        let found = hubs.into_iter().find_map(|(_, h)| {
+        self.evict_global_within(hub, except, now, CARD_EVICT_HUBS, CARD_EVICT_BUDGET)
+            .0
+    }
+
+    /// [`Self::evict_global`] with its bounds given: whether it made room,
+    /// and how many cards it inspected.
+    fn evict_global_within(
+        &mut self,
+        hub: &str,
+        except: &str,
+        now: u64,
+        max_hubs: usize,
+        budget: usize,
+    ) -> (bool, usize) {
+        // The top `max_hubs` by units, most first, kept as they come: never
+        // a sort of every hub.
+        let mut top: Vec<(usize, &String)> = Vec::with_capacity(max_hubs.min(self.hubs.len()));
+        for (h, cards) in &self.hubs {
+            let units = cards.units();
+            if top.len() == max_hubs && top.last().is_none_or(|(least, _)| units <= *least) {
+                continue;
+            }
+            let at = top.partition_point(|(u, _)| *u >= units);
+            if top.len() == max_hubs {
+                top.pop();
+            }
+            top.insert(at, (units, h));
+        }
+        let mut left = budget;
+        let mut found = None;
+        for (_, h) in top {
+            if left == 0 {
+                break;
+            }
             let skip = (h.as_str() == hub).then_some(except);
-            self.hubs[h].oldest_evictable(skip, now).map(|key| (h.clone(), key))
-        });
+            if let Some(key) = self.hubs[h].oldest_evictable_within(skip, now, &mut left) {
+                found = Some((h.clone(), key));
+                break;
+            }
+        }
+        let inspected = budget - left;
         match found {
             Some((h, key)) => {
                 self.remove(&h, &key);
-                true
+                (true, inspected)
             }
-            None => false,
+            None => (false, inspected),
         }
     }
 }
@@ -1279,34 +1340,117 @@ mod tests {
 
     #[test]
     fn a_card_under_active_guessing_keeps_its_count_against_thin_filler() {
-        // Filler spread thin, one old card on each of 50 hubs; a victim card
-        // under active guessing (three failures); unlocks of random tokens
-        // on many hubs force room to be made: only filler may go.
-        let guard = CardGuard::new(1_000, 102);
+        // Filler spread thin, one old card on each of 50 hubs (two units
+        // each); a victim card under active guessing: three failures from
+        // its guesser and one from each of three other addresses, so its hub
+        // holds more units than any other and is always looked at first.
+        // Unlocks of random tokens on many hubs, each a failure that stands,
+        // force room to be made every time: only old filler may go, and what
+        // keeps the victim is its burst window, never hub ordering.
+        let guard = CardGuard::new(1_000, 105);
         for n in 0..50u8 {
             let attempt = guard.attempt(&format!("hub{n}"), "filler", v4(n), 0).unwrap();
             guard.settle(attempt, UnlockOutcome::Fail);
         }
         let now = 20 * MIN;
         let victim = v4(200);
-        for _ in 0..3 {
-            let attempt = guard.attempt("victim", "card", victim, now).unwrap();
+        for ip in [victim, victim, victim, v4(201), v4(202), v4(203)] {
+            let attempt = guard.attempt("victim", "card", ip, now).unwrap();
             guard.settle(attempt, UnlockOutcome::Fail);
         }
+        assert_eq!(guard.unit_counts(), (105, 105), "full");
         for n in 0..40u8 {
             let attempt = guard
                 .attempt(&format!("hub{}", n % 50), &format!("random{n}"), v4(150), now)
                 .expect("room from old filler");
-            guard.settle(attempt, UnlockOutcome::Unknown);
+            guard.settle(attempt, UnlockOutcome::Fail);
             let (counted, real) = guard.unit_counts();
             assert_eq!(counted, real);
-            assert!(real <= 102);
+            assert_eq!(real, 105, "{n}: each one pushed out a filler card");
         }
+        // 10 filler cards, 40 random ones and the victim's.
+        assert_eq!(guard.len(), 51);
         // The victim's count survived: two more failures make five, a lock.
         for _ in 0..2 {
             let attempt = guard.attempt("victim", "card", victim, now).unwrap();
             guard.settle(attempt, UnlockOutcome::Fail);
         }
         assert_eq!(guard.attempt("victim", "card", victim, now), Err(MIN));
+    }
+
+    /// A record on `hub`, unlocked and out of its burst window (evictable)
+    /// unless `locked_until` is later than the time asked.
+    fn put_card(g: &mut Guarded, hub: &str, card: &str, touched: u64, locked_until: u64) {
+        g.insert(hub, card);
+        let record = g.hubs.get_mut(hub).unwrap().cards.get_mut(card).unwrap();
+        record.touched = touched;
+        record.lock_until = locked_until;
+    }
+
+    #[test]
+    fn global_eviction_is_bounded_and_fails_closed() {
+        let now = 10 * MIN;
+        let locked = 2 * now;
+        // A hub of 100 locked cards, the most units, and one evictable card
+        // on a smaller hub. A budget spent on the locked cards fails closed.
+        let mut g = Guarded::default();
+        for n in 0..100 {
+            put_card(&mut g, "big", &format!("locked{n}"), 0, locked);
+        }
+        put_card(&mut g, "small", "open", 0, 0);
+        assert_eq!(g.evict_global_within("x", "y", now, 16, 50), (false, 50));
+        assert_eq!(g.units(), 101, "nothing taken");
+        // With room in the budget the open card goes, and never a locked one.
+        assert_eq!(g.evict_global_within("x", "y", now, 16, 200), (true, 101));
+        assert!(!g.hubs.contains_key("small"));
+        assert_eq!(g.hubs["big"].cards.len(), 100);
+
+        // Only the hubs holding the most units are looked at: 20 hubs of 10
+        // locked cards each outrank a hub of one evictable card, so (with
+        // the default 16 hubs) 160 cards are inspected and it fails closed.
+        let mut g = Guarded::default();
+        for h in 0..20 {
+            for n in 0..10 {
+                put_card(&mut g, &format!("hub{h}"), &format!("locked{n}"), 0, locked);
+            }
+        }
+        put_card(&mut g, "small", "open", 0, 0);
+        assert_eq!(
+            g.evict_global_within("small", "other", now, CARD_EVICT_HUBS, CARD_EVICT_BUDGET),
+            (false, CARD_EVICT_HUBS * 10)
+        );
+        assert_eq!(g.units(), 201);
+        // Among the top hubs, the one with the most units goes first, its
+        // card touched longest ago, whichever hub the request named.
+        let mut g = Guarded::default();
+        for n in 0..3 {
+            put_card(&mut g, "most", &format!("card{n}"), 100 + n, 0);
+        }
+        put_card(&mut g, "named", "card", 0, 0);
+        assert!(g.evict_global_within("named", "new", now, 16, 64).0);
+        assert!(!g.hubs["most"].cards.contains_key("card0"));
+        assert!(g.hubs["named"].cards.contains_key("card"));
+    }
+
+    #[test]
+    fn a_guard_full_of_locked_cards_on_many_hubs_fails_closed() {
+        // 200 hubs, each one locked card (a card and a tier): the bound is
+        // full and nothing may go. A new unlock is held back, every lock
+        // stands.
+        let guard = CardGuard::new(1_000, 400);
+        for h in 0..200u32 {
+            let hub = format!("hub{h}");
+            for _ in 0..5 {
+                let attempt = guard.attempt(&hub, "card", v4(1), 0).unwrap();
+                guard.settle(attempt, UnlockOutcome::Fail);
+            }
+        }
+        assert_eq!(guard.unit_counts(), (400, 400));
+        assert_eq!(guard.attempt("hub0", "new", v4(2), 0), Err(CARD_FULL_WAIT_MS));
+        assert_eq!(guard.attempt("other", "new", v4(2), 0), Err(CARD_FULL_WAIT_MS));
+        for h in 0..200u32 {
+            assert_eq!(guard.attempt(&format!("hub{h}"), "card", v4(1), 0), Err(MIN), "{h}");
+        }
+        assert_eq!(guard.unit_counts(), (400, 400));
     }
 }

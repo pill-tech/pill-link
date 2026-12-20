@@ -119,6 +119,7 @@ function setup(t: TestContext, options: Options = {}) {
   const stored = new Map<string, unknown>();
   const lists: { prefix: string; limit?: number; startAfter?: string }[] = [];
   const puts: string[] = [];
+  const deletes: string[] = [];
   const aborts: string[] = [];
   let alarmAt: number | null = null;
   const ctx = {
@@ -142,7 +143,10 @@ function setup(t: TestContext, options: Options = {}) {
         puts.push(key);
         stored.set(key, structuredClone(value));
       },
-      delete: async (key: string) => stored.delete(key),
+      delete: async (key: string) => {
+        deletes.push(key);
+        return stored.delete(key);
+      },
       list: async ({ prefix, limit, startAfter }: { prefix: string; limit?: number; startAfter?: string }) => {
         lists.push({ prefix, limit, startAfter });
         const keys = [...stored.keys()].filter((key) => key.startsWith(prefix) && (startAfter === undefined || key > startAfter)).sort();
@@ -155,7 +159,7 @@ function setup(t: TestContext, options: Options = {}) {
   };
   const env: Record<string, string> = { PILL_LINK_APP_URL: APP };
   if (options.maxStreams !== undefined) env.PILL_LINK_MAX_STREAMS = String(options.maxStreams);
-  const relay = new HubRelay(ctx, env);
+  let relay = new HubRelay(ctx, env);
 
   /** A card request as the Worker hands it over. */
   const ask = (
@@ -182,7 +186,27 @@ function setup(t: TestContext, options: Options = {}) {
   const head = (stream: number, status: number, headers: [string, string][] = []) =>
     send({ kind: "card-head", stream, status, head: utf8.encode(JSON.stringify({ headers })) });
   const opens = () => hub.frames().filter((f) => f.kind === "card-open");
-  return { relay, hub, ask, send, head, opens, stored, alarm: () => alarmAt, sockets, lists, aborts, puts };
+  return {
+    get relay() {
+      return relay;
+    },
+    /** A new object over the same storage and sockets, as after a hibernation: nothing in memory survives. */
+    revive: () => {
+      relay = new HubRelay(ctx, env);
+    },
+    hub,
+    ask,
+    send,
+    head,
+    opens,
+    stored,
+    alarm: () => alarmAt,
+    sockets,
+    lists,
+    aborts,
+    puts,
+    deletes,
+  };
 }
 
 /** Lets the relay's awaits (the guard's digest and storage) run. */
@@ -566,6 +590,79 @@ test("unlocks answered without a verdict (a random token's 404) leave no guard r
   for (let i = 0; i < 3; i++) assert.equal((await unlock(s, `198.51.100.${i}`, null)).status, 401);
   await settle();
   assert.deepEqual([...s.stored.keys()].filter((k) => k.startsWith("cg:")), []);
+});
+
+/** An unlock from `ip` sent to the hub and left in flight (pre-charged): its stream and the caller's answer. */
+async function inFlight(s: ReturnType<typeof setup>, ip: string): Promise<{ stream: number; answer: Promise<Response> }> {
+  const before = s.opens().length;
+  const answer = s.ask({ method: "POST", path: "/unlock", body: "password=x", ip });
+  for (let i = 0; i < 10_000 && s.opens().length === before; i++) await settle(1);
+  assert.equal(s.opens().length, before + 1, "sent to the hub");
+  return { stream: s.opens().at(-1)!.stream, answer };
+}
+
+/** The hub answers an unlock in flight with `verdict` (none: a 404). */
+async function answerUnlock(s: ReturnType<typeof setup>, stream: number, verdict: "ok" | "fail" | null): Promise<void> {
+  const status = verdict === "ok" ? 303 : verdict === "fail" ? 401 : 404;
+  await s.head(stream, status, verdict ? [["x-pill-card-auth", verdict]] : []);
+  await s.send({ kind: "close", stream, code: 1000, reason: "" });
+  await settle();
+}
+
+const guardWrites = (s: ReturnType<typeof setup>) => [...s.puts, ...s.deletes].filter((k) => k.startsWith("cg"));
+
+test("charges wait in memory for their verdict: no verdict writes nothing; parallel guesses are still held back; fail persists", async (t) => {
+  const s = setup(t);
+  // Unlocks of random tokens (404, no verdict): no guard write at all, not even a record put then deleted.
+  for (let i = 0; i < 3; i++) assert.equal((await unlock(s, `198.51.100.${i}`, null)).status, 401);
+  assert.deepEqual(guardWrites(s), [], "no storage write for answers without a verdict");
+  assert.equal(s.alarm(), null);
+
+  // Five in flight at once from one address: all charged (in memory only), so a sixth is held back at the edge.
+  const five = [];
+  for (let i = 0; i < 5; i++) five.push(await inFlight(s, "203.0.113.9"));
+  assert.deepEqual(guardWrites(s), [], "nothing written before a verdict");
+  assert.equal((await unlock(s, "203.0.113.9", "fail")).status, 429, "the in-flight charges hold the sixth back");
+  // Four come back with no verdict: still nothing written. The fifth fails: that failure is written.
+  for (const { stream } of five.slice(0, 4)) await answerUnlock(s, stream, null);
+  assert.deepEqual(guardWrites(s), []);
+  await answerUnlock(s, five[4]!.stream, "fail");
+  assert.ok(guardWrites(s).some((k) => k.startsWith("cg:")), "a failure that stands is stored");
+  assert.equal(s.stored.get(hubRelay.GUARD_COUNT_KEY), 1);
+
+  // The lock the fifth's charge set stands with its failure, and outlives the object (a hibernation loses memory,
+  // never a lock that was written).
+  const opened = s.opens().length;
+  assert.equal((await unlock(s, "203.0.113.9", "fail")).status, 429);
+  s.revive();
+  const held = await unlock(s, "203.0.113.9", "fail");
+  assert.equal(held.status, 429, "locked after a hibernation");
+  assert.equal(held.headers.get("retry-after"), "60");
+  assert.equal(s.opens().length, opened, "neither reached the hub");
+  void five;
+});
+
+test("a verdict written while other unlocks are in flight is corrected by the last of them, if it had no verdict", async (t) => {
+  const s = setup(t);
+  const a = await inFlight(s, "198.51.100.1");
+  const b = await inFlight(s, "198.51.100.2");
+  // B fails while A is still in flight: the record is written, A's charge in it for now.
+  await answerUnlock(s, b.stream, "fail");
+  const [key] = [...s.stored.keys()].filter((k) => k.startsWith("cg:"));
+  assert.ok(key);
+  assert.equal(Object.keys((s.stored.get(key!) as { t: object }).t).length, 2);
+  // A comes back with no verdict, the last in flight: its charge is taken back in storage too.
+  await answerUnlock(s, a.stream, null);
+  const record = s.stored.get(key!) as { g: number[]; t: Record<string, { f: number }> };
+  assert.equal(Object.keys(record.t).length, 1, "only B's tier is left");
+  assert.equal(Object.values(record.t)[0]!.f, 1);
+  assert.equal(record.g.length, 1, "one failure in the burst history");
+  // Nothing in flight, nothing stands for A: a further no-verdict answer writes nothing.
+  const writes = guardWrites(s).length;
+  assert.equal((await unlock(s, "198.51.100.3", null)).status, 401);
+  assert.equal(guardWrites(s).length, writes);
+  void a.answer;
+  void b.answer;
 });
 
 test("the alarm sweeps guard records a page at a time, and comes back soon for the rest", async (t) => {

@@ -610,14 +610,18 @@ tiers and cards relay-wide, and sweeps a few records on every unlock.
 Only a card with no lock and no failure inside the 15 min burst window
 may be forgotten to make room, the one touched longest ago: a hub at its
 own cap forgets only its own, and at the relay-wide cap the hub holding
-the most gives one up, whichever hub the request named. When nothing may
-be forgotten the unlock is held back (429, `Retry-After: 60`) rather than
-a lock lifted: the guard fails closed. A card already held back is
-answered so before any of this. Cloudflare keeps a record
-per card in the hub's own object (at most 1,000 stored; past that, new
-cards are still guarded, in the object's memory only), and sweeps them a
-page at a time, resuming where the last pass stopped, writing back only
-what changed. Only `fail` answers from the hub's own cards make lasting
+the most gives one up, whichever hub the request named (looking at only
+the 16 hubs holding the most, and at most 4,096 cards per eviction). When
+nothing may be forgotten within that, the unlock is held back (429,
+`Retry-After: 60`) rather than a lock lifted: the guard fails closed. A
+card already held back is answered so before any of this. Cloudflare keeps
+a record per card in the hub's own object (at most 1,000 stored; past
+that, new cards are still guarded, in the object's memory only), and
+sweeps them a page at a time, resuming where the last pass stopped,
+writing back only what changed. An unlock's charge waits in the object's
+memory (the request in flight keeps it awake) and is written only with a
+verdict that stands (`fail`, or `ok`): an answer without one writes
+nothing. Only `fail` answers from the hub's own cards make lasting
 records, so only a hub can fill its own object.
 
 **Per address.** Every request under `/c/` is limited to 60 a minute per
