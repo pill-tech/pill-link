@@ -45,8 +45,10 @@ import {
   COUNTRY_HEADER,
   HEARTBEAT_INTERVAL_MS,
   HubMetrics,
+  type RelayChannel,
   type RelayEvent,
   type RelayPoint,
+  classifyHubUserAgent,
   cleanCountry,
   intensityBucket,
   metricsEnabled,
@@ -358,6 +360,11 @@ type HubAttachment = {
   // times, never contents.
   /** The country Cloudflare gave the connect request (ISO 3166-1 alpha-2). */
   cc?: string;
+  /**
+   * What its User-Agent said it is (`classifyHubUserAgent`): a `stable` or `redpill` release, or `x`, one of Pill's
+   * own dev/QA/CI/sandbox hubs, which writes no point at all. Absent: unknown (no usable version, an older hub).
+   */
+  cl?: "stable" | "redpill" | "x";
   /** When it authenticated, and when its last heartbeat point was written. */
   ma?: number;
   mh?: number;
@@ -406,6 +413,13 @@ type DeviceAttachment = {
 };
 
 type Attachment = HubAttachment | DeviceAttachment;
+
+/** A hub's class for metrics: its channel, or `x` (never written). "" is unknown. */
+type HubClass = RelayChannel | "x";
+
+function classOf(att: HubAttachment): HubClass {
+  return att.cl ?? "";
+}
 
 /** The hub's window toward the device of `att`. */
 function windowOf(att: DeviceAttachment): number {
@@ -527,6 +541,8 @@ export class HubRelay extends DurableObject<Env> {
   private heartbeatDue: number | undefined;
   /** The hub id this object serves, once seen. */
   private hubId: string | undefined;
+  /** The class of the hub this object last served (metrics only), refreshed at each auth; lost to hibernation. */
+  private hubClass: HubClass | undefined;
   /**
    * Each socket's attachment as this object knows it, the copy every lookup reads and every change is made on.
    * Changes on the hot path (credit, counts, when the hub was heard) are only marked (`dirty`) and written by `flush`
@@ -677,6 +693,10 @@ export class HubRelay extends DurableObject<Env> {
     if (this.metrics) {
       this.hubId = hubId;
       att.cc = cleanCountry(request.headers.get(COUNTRY_HEADER));
+      // The class only, never the User-Agent itself.
+      const cls = classifyHubUserAgent(request.headers.get("User-Agent"));
+      if (cls === "excluded") att.cl = "x";
+      else if (cls === "stable" || cls === "redpill") att.cl = cls;
     }
     // The auth timeout is armed before the hub can answer.
     await this.armAlarm(now + AUTH_TIMEOUT_MS);
@@ -746,7 +766,7 @@ export class HubRelay extends DurableObject<Env> {
     if (this.metrics) {
       this.hubId = hubAtt.id;
       const country = cleanCountry(request.headers.get(COUNTRY_HEADER));
-      this.quietly(() => this.emit("tunnel_open", { activeClients: open.length + (evict ? 0 : 1), country }));
+      this.quietly(() => this.emit("tunnel_open", { activeClients: open.length + (evict ? 0 : 1), country }, hubAtt));
     }
     // A hub that went quiet may be gone without a close: ask it.
     await this.probeIfQuiet(hub.ws, hubAtt);
@@ -1058,7 +1078,7 @@ export class HubRelay extends DurableObject<Env> {
       if (this.openDevices().length > 0) return false;
       // The hub's cohort hash is worked out now, so its offline point is written at once at the reset, not queued.
       const hub = this.hub();
-      if (hub && this.metrics) await this.metrics.cohort(hub.att.id).catch(() => null);
+      if (hub && this.metrics && hub.att.cl !== "x") await this.metrics.cohort(hub.att.id).catch(() => null);
       if (this.openDevices().length > 0) return false;
       await this.ctx.storage.put(SHED_KEY, now);
       await this.forgetTakeoverIfFull(now);
@@ -1160,9 +1180,10 @@ export class HubRelay extends DurableObject<Env> {
     safeSend(ws, JSON.stringify({ t: "welcome", v: 1, hub_id: current.id, replaced, limits: limits(this.cfg) }));
     if (this.metrics) {
       this.hubId = current.id;
+      this.hubClass = classOf(current);
       this.heartbeatDue = current.hd + HEARTBEAT_INTERVAL_MS;
       const country = current.cc ?? "";
-      this.quietly(() => this.emit("hub_online", { activeClients: this.openDevices().length, country }));
+      this.quietly(() => this.emit("hub_online", { activeClients: this.openDevices().length, country }, current));
     }
     // Only what is still due stays armed: no alarm while the hub is idle
     // (beyond its takeover bucket's one-shot expiry).
@@ -1601,9 +1622,10 @@ export class HubRelay extends DurableObject<Env> {
   /**
    * Marks a device stream ended (no more frames either way). `hubGone`: the
    * hub's own offline point already counts what this tunnel carried since
-   * the last heartbeat, and `activeAfter` the tunnels still open after it.
+   * the last heartbeat, `activeAfter` the tunnels still open after it, and
+   * `hub` that hub's attachment (its class, for metrics).
    */
-  private endDevice(ws: WebSocket, att: DeviceAttachment, hubGone?: { activeAfter: number }): void {
+  private endDevice(ws: WebSocket, att: DeviceAttachment, hubGone?: { activeAfter: number; hub: HubAttachment }): void {
     att.s = "done";
     this.save(ws, att);
     this.dropFlow(att.id);
@@ -1628,14 +1650,14 @@ export class HubRelay extends DurableObject<Env> {
     if (hub) safeSend(hub.ws, encode({ kind: "close", stream, code, reason }));
   }
 
-  /** Closes every device stream, telling each why (the hub is gone). */
-  private closeAllDevices(code: number, reason: string): void {
+  /** Closes every device stream, telling each why (the hub of `hub` is gone). */
+  private closeAllDevices(code: number, reason: string, hub: HubAttachment): void {
     const open = this.openDevices();
     let active = open.length;
     for (const { ws, att } of open) {
       active -= 1;
       const established = this.established(att);
-      this.endDevice(ws, att, { activeAfter: active });
+      this.endDevice(ws, att, { activeAfter: active, hub });
       if (established) this.closeAndWatch(ws, code, reason);
       else safeClose(ws, code, reason);
     }
@@ -1670,7 +1692,7 @@ export class HubRelay extends DurableObject<Env> {
     this.save(ws, att);
     if (!opts?.dead) safeSend(ws, JSON.stringify({ t: "bye", code, reason }));
     safeClose(ws, code, reason);
-    if (wasAuthed) this.closeAllDevices(CODE.HUB_GONE, "hub disconnected");
+    if (wasAuthed) this.closeAllDevices(CODE.HUB_GONE, "hub disconnected", att);
   }
 
   override async webSocketClose(ws: WebSocket, code: number, reason: string, _wasClean: boolean): Promise<void> {
@@ -1701,7 +1723,7 @@ export class HubRelay extends DurableObject<Env> {
       if (wasAuthed && this.metrics) this.quietly(() => this.hubOffline(ws));
       att.s = "done";
       this.save(ws, att);
-      if (wasAuthed) this.closeAllDevices(CODE.HUB_GONE, "hub disconnected");
+      if (wasAuthed) this.closeAllDevices(CODE.HUB_GONE, "hub disconnected", att);
     } else if (att.r === "dev" && att.s === "open") {
       this.endDevice(ws, att);
       // As the Rust relay: a device's own close code when it may be sent,
@@ -1727,11 +1749,16 @@ export class HubRelay extends DurableObject<Env> {
   }
 
   /**
-   * Writes one point for this object's hub; tunnel points only within the
-   * per-hub tunnel budget. Whether it was taken (written, or queued behind
+   * Writes one point for this object's hub, tagged with its channel; tunnel
+   * points only within the per-hub tunnel budget. `from`: the attachment of
+   * the hub the point is about (a closing or replaced socket's own), else the
+   * hub's ({@link activeHubClass}). Nothing at all for one of Pill's own
+   * dev/QA/CI/sandbox hubs. Whether it was taken (written, or queued behind
    * the first hash).
    */
-  private emit(event: RelayEvent, point: Omit<RelayPoint, "event" | "hubCohortHash">): boolean {
+  private emit(event: RelayEvent, point: Omit<RelayPoint, "event" | "hubCohortHash" | "channel">, from?: HubAttachment): boolean {
+    const cl = from ? classOf(from) : this.activeHubClass();
+    if (cl === "x") return false;
     const hubId = this.metricsHubId();
     if (!this.metrics || !hubId) return false;
     if (event === "tunnel_open" || event === "tunnel_close") {
@@ -1739,7 +1766,23 @@ export class HubRelay extends DurableObject<Env> {
       this.tunnelPoints ??= new Bucket(TUNNEL_POINTS.burst, TUNNEL_POINTS.everyMs, now);
       if (!this.tunnelPoints.take(now)) return false;
     }
-    return this.metrics.emit(hubId, { ...point, event });
+    return this.metrics.emit(hubId, { ...point, event, channel: cl });
+  }
+
+  /**
+   * The class of the hub this object serves: the authenticated hub's (kept), else the one kept, else (after a
+   * hibernation with no hub authenticated) that of the hub socket that connected last and got past its challenge.
+   */
+  private activeHubClass(): HubClass {
+    const hub = this.hub();
+    if (hub) return (this.hubClass = classOf(hub.att));
+    if (this.hubClass !== undefined) return this.hubClass;
+    let last: HubAttachment | undefined;
+    for (const ws of this.ctx.getWebSockets(TAG_HUB)) {
+      const att = this.att(ws);
+      if (att?.r === "hub" && att.s !== "pending" && (!last || att.at > last.at)) last = att;
+    }
+    return last ? classOf(last) : "";
   }
 
   /** The hub id this object serves: seen already, else read off a hub socket. */
@@ -1770,6 +1813,11 @@ export class HubRelay extends DurableObject<Env> {
       this.heartbeatDue = undefined;
       return;
     }
+    if (hub.att.cl === "x") {
+      // Never written for Pill's own dev/QA/CI/sandbox hubs: nothing to count or keep.
+      this.heartbeatDue = now + HEARTBEAT_INTERVAL_MS;
+      return;
+    }
     const last = hub.att.mh ?? hub.att.ma;
     if (last === undefined) {
       // Authenticated before metrics were on: start its clock now.
@@ -1795,13 +1843,17 @@ export class HubRelay extends DurableObject<Env> {
       bytes += b;
       unreported.push(device);
     }
-    const written = this.emit("hub_heartbeat", {
-      durationMs: now - last,
-      activeClients: open.length,
-      intensity: intensityBucket(frames, bytes),
-      frames,
-      bytes,
-    });
+    const written = this.emit(
+      "hub_heartbeat",
+      {
+        durationMs: now - last,
+        activeClients: open.length,
+        intensity: intensityBucket(frames, bytes),
+        frames,
+        bytes,
+      },
+      hub.att,
+    );
     if (!written) {
       // Nothing is marked reported: the next try carries the whole window.
       this.heartbeatDue = now + HEARTBEAT_RETRY_MS;
@@ -1822,7 +1874,8 @@ export class HubRelay extends DurableObject<Env> {
   /**
    * The hub's offline point: how long it was online, the tunnels it had,
    * and the traffic not yet reported by a heartbeat. Read from the socket's
-   * own attachment, the freshest copy, before it is marked done.
+   * own attachment, the freshest copy, before it is marked done, and tagged
+   * with that socket's own class (a replaced hub's, not its successor's).
    */
   private hubOffline(ws: WebSocket): void {
     const att = this.att(ws);
@@ -1837,13 +1890,17 @@ export class HubRelay extends DurableObject<Env> {
       bytes += (dev.mb ?? 0) - (dev.hb ?? 0);
     }
     this.heartbeatDue = undefined;
-    this.emit("hub_offline", {
-      durationMs: att.ma === undefined ? 0 : now - att.ma,
-      activeClients: open.length,
-      intensity: intensityBucket(frames, bytes),
-      frames,
-      bytes,
-    });
+    this.emit(
+      "hub_offline",
+      {
+        durationMs: att.ma === undefined ? 0 : now - att.ma,
+        activeClients: open.length,
+        intensity: intensityBucket(frames, bytes),
+        frames,
+        bytes,
+      },
+      att,
+    );
   }
 
   /**
@@ -1851,14 +1908,16 @@ export class HubRelay extends DurableObject<Env> {
    * since the hub's last heartbeat is handed to the hub's next one, unless
    * the hub itself is going (its offline point counted it already).
    */
-  private tunnelClosed(att: DeviceAttachment, hubGone?: { activeAfter: number }): void {
+  private tunnelClosed(att: DeviceAttachment, hubGone?: { activeAfter: number; hub: HubAttachment }): void {
     const frames = att.mf ?? 0;
     const bytes = att.mb ?? 0;
     let activeAfter = hubGone?.activeAfter;
+    let from = hubGone?.hub;
     if (!hubGone) {
       const f = frames - (att.hf ?? 0);
       const b = bytes - (att.hb ?? 0);
       const hub = this.hub();
+      from = hub?.att;
       if (hub && (f > 0 || b > 0)) {
         hub.att.mf = (hub.att.mf ?? 0) + f;
         hub.att.mb = (hub.att.mb ?? 0) + b;
@@ -1866,13 +1925,17 @@ export class HubRelay extends DurableObject<Env> {
       }
       activeAfter = this.openDevices().length;
     }
-    this.emit("tunnel_close", {
-      durationMs: att.mo === undefined ? 0 : Date.now() - att.mo,
-      activeClients: activeAfter ?? 0,
-      intensity: intensityBucket(frames, bytes),
-      frames,
-      bytes,
-    });
+    this.emit(
+      "tunnel_close",
+      {
+        durationMs: att.mo === undefined ? 0 : Date.now() - att.mo,
+        activeClients: activeAfter ?? 0,
+        intensity: intensityBucket(frames, bytes),
+        frames,
+        bytes,
+      },
+      from,
+    );
   }
 }
 

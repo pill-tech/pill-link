@@ -19,6 +19,10 @@ use rand_core::{OsRng, RngCore};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::handshake::client::Request;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::http::header::USER_AGENT;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::stream::SecureStream;
@@ -69,6 +73,12 @@ pub struct HubOptions {
     pub replaced_reset_after: Duration,
     /// How long [`serve`] waits after being taken over before trying again.
     pub replaced_backoff: Duration,
+    /// The `User-Agent` the hub connects to the relay with, such as
+    /// `pill-hub/0.4.2` (trimmed; `None`, empty or not a valid header value:
+    /// none is sent). A relay with metrics on reads only the release channel
+    /// off it (`stable` or `redpill`), and counts nothing for Pill's own
+    /// dev, CI and sandbox hubs.
+    pub user_agent: Option<String>,
 }
 
 impl Default for HubOptions {
@@ -83,6 +93,7 @@ impl Default for HubOptions {
             stop_after_replaced: 3,
             replaced_reset_after: Duration::from_secs(300),
             replaced_backoff: Duration::from_secs(15),
+            user_agent: None,
         }
     }
 }
@@ -225,6 +236,20 @@ pub struct HubConnection {
     stop: Option<oneshot::Sender<()>>,
 }
 
+/// The hub's WebSocket handshake request to `url`, with `user_agent` as its
+/// `User-Agent` when it is set, not blank and a valid header value.
+fn hub_request(url: String, user_agent: Option<&str>) -> Result<Request, ClientError> {
+    let mut request = url.into_client_request()?;
+    if let Some(value) = user_agent
+        .map(str::trim)
+        .filter(|ua| !ua.is_empty())
+        .and_then(|ua| HeaderValue::from_str(ua).ok())
+    {
+        request.headers_mut().insert(USER_AGENT, value);
+    }
+    Ok(request)
+}
+
 impl HubConnection {
     /// Connects to `relay` (such as `https://pill.link`) as the hub with
     /// `identity`.
@@ -240,13 +265,14 @@ impl HubConnection {
     ) -> Result<Self, ClientError> {
         tls_init();
         let url = hub_connect_url(relay, &identity.hub_id())?;
+        let request = hub_request(url, options.user_agent.as_deref())?;
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_WS_MESSAGE))
             .max_frame_size(Some(MAX_WS_MESSAGE));
         let timeout = options.auth_timeout;
         let (ws, _) = tokio::time::timeout(
             timeout,
-            tokio_tungstenite::connect_async_with_config(url, Some(config), true),
+            tokio_tungstenite::connect_async_with_config(request, Some(config), true),
         )
         .await
         .map_err(|_| ClientError::Timeout("connecting to the relay"))??;
@@ -1033,5 +1059,66 @@ mod tests {
         assert_eq!(takeovers_in_a_row(2, reset - Duration::from_millis(1), reset), 3);
         assert_eq!(takeovers_in_a_row(u32::MAX, quick, reset), u32::MAX);
         assert_eq!(HubOptions::default().replaced_reset_after, reset);
+    }
+
+    #[test]
+    fn hub_request_sets_the_user_agent_only_when_usable() {
+        let url = "wss://relay.example/v1/hub/connect/abc".to_string();
+        let ua = |options: Option<&str>| {
+            hub_request(url.clone(), options)
+                .unwrap()
+                .headers()
+                .get(USER_AGENT)
+                .map(|v| v.to_str().unwrap().to_string())
+        };
+        assert_eq!(HubOptions::default().user_agent, None);
+        assert_eq!(ua(None), None);
+        assert_eq!(ua(Some("")), None);
+        assert_eq!(ua(Some("   ")), None);
+        assert_eq!(ua(Some("bad\nagent")), None, "not a header value: none sent");
+        assert_eq!(ua(Some("pill-hub/0.4.2")).as_deref(), Some("pill-hub/0.4.2"));
+        assert_eq!(
+            ua(Some("  pill-hub/0.1.1-redpill.28 \t")).as_deref(),
+            Some("pill-hub/0.1.1-redpill.28")
+        );
+        // The handshake headers are still there.
+        let request = hub_request(url.clone(), Some("pill-hub/1.0.0")).unwrap();
+        assert!(request.headers().contains_key("sec-websocket-key"));
+        assert_eq!(request.uri().path(), "/v1/hub/connect/abc");
+        assert!(hub_request("not a url".into(), None).is_err());
+    }
+
+    #[tokio::test]
+    async fn connect_with_sends_the_user_agent_on_the_wire() {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request as ServerRequest, Response};
+
+        async fn seen(user_agent: Option<&str>) -> Option<String> {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let relay = format!("ws://{}", listener.local_addr().unwrap());
+            let (tx, rx) = oneshot::channel();
+            let server = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let ws = tokio_tungstenite::accept_hdr_async(tcp, move |req: &ServerRequest, res: Response| {
+                    let ua = req.headers().get(USER_AGENT).map(|v| v.to_str().unwrap().to_string());
+                    let _ = tx.send(ua);
+                    Ok(res)
+                })
+                .await;
+                // No challenge: the hub gives up on its own.
+                drop(ws);
+            });
+            let options = HubOptions {
+                auth_timeout: Duration::from_millis(500),
+                user_agent: user_agent.map(str::to_string),
+                ..HubOptions::default()
+            };
+            let identity = Arc::new(HubIdentity::generate());
+            assert!(HubConnection::connect_with(&relay, identity, options).await.is_err());
+            server.await.unwrap();
+            rx.await.unwrap()
+        }
+
+        assert_eq!(seen(Some("pill-hub/0.4.2")).await.as_deref(), Some("pill-hub/0.4.2"));
+        assert_eq!(seen(None).await, None);
     }
 }

@@ -981,6 +981,39 @@ test("push_wake: one zero-knowledge point after a provider took the push, none o
   assert.equal(points.length, 1);
 });
 
+test("push_wake: tagged with the hub's channel from its User-Agent; dev, QA and CI hubs write nothing", async () => {
+  const points: { indexes?: string[]; blobs?: string[]; doubles?: number[] }[] = [];
+  const env = configured({
+    RELAY_ANALYTICS: { writeDataPoint: (p) => void points.push(p ?? {}) },
+    RELAY_METRICS_PEPPER: "p".repeat(40),
+  });
+  const send = async (userAgent?: string) => {
+    points.length = 0;
+    const c = ctx();
+    const request = post(await signed(), userAgent === undefined ? {} : { "User-Agent": userAgent });
+    assert.equal((await handlePush(request, env, c, network(() => ok()).deps)).status, 200, `${userAgent} is still delivered`);
+    await Promise.all(c.pending);
+    return points.map((p) => p.blobs);
+  };
+  const tagged = async (userAgent: string | undefined, channel: string) => {
+    const blobs = await send(userAgent);
+    assert.equal(blobs.length, 1, `${userAgent}: one point`);
+    assert.equal(blobs[0]!.length, 5);
+    assert.equal(blobs[0]![4], channel, `${userAgent}: blob5`);
+    assert.ok(!JSON.stringify(blobs).includes(userAgent || "pill-hub/"), "never the User-Agent itself");
+  };
+  await tagged("pill-hub/0.1.1-redpill.28", "redpill");
+  await tagged("pill-hub/0.2.0+3d75551", "stable");
+  await tagged("pill-hub/1.0.0-rc.1", "stable");
+  await tagged("pill-hub", "");
+  await tagged(undefined, "");
+  await tagged("curl/8.5.0", "");
+  // Pill's own dev (`cargo build`) and QA sandbox hubs, CI, sandbox, test and bench clients: delivered, never counted.
+  for (const internal of ["pill-hub/0.1.0", "pill-hub/0.1.0+deadbeef", "pill-ci/1", "pill-sandbox/1", "pill-test", "pill-bench", "pill-node/0.2.0"]) {
+    assert.deepEqual(await send(internal), [], `${internal}: no point`);
+  }
+});
+
 // ---------------------------------------------------------------- the Worker
 
 test("the Worker routes POST /v1/push/send to the push relay and keeps every other route GET/HEAD only", async () => {

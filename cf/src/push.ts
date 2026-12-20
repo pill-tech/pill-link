@@ -7,7 +7,9 @@
 // Google (FCM). It never sees plaintext, and it keeps nothing: no device
 // token, ciphertext or hub id is written to storage or to a log. The one
 // trace is the optional zero-knowledge `push_wake` metrics point
-// (src/metrics.ts): an event name, a peppered cohort hash and a country.
+// (src/metrics.ts): an event name, a peppered cohort hash, a country and the
+// hub's release channel (from its User-Agent; Pill's own dev/QA/CI hubs write
+// none).
 //
 // Wire contract and canonical signature input: docs/push-protocol.md, byte
 // for byte as crates/protocol/src/push.rs.
@@ -19,7 +21,7 @@
 
 import { base64urlDecode, base64urlEncode, concat, decodeHubKey, hubIdFromKeyBytes, MAX_ORIGIN, sha256, verifyStrict } from "./auth.ts";
 import { addressKey, json, type OriginEnv, relayOrigin } from "./http.ts";
-import { edgeCountry, emitHubMetric, type MetricsEnv } from "./metrics.ts";
+import { channelOfClass, classifyHubUserAgent, edgeCountry, emitHubMetric, type MetricsEnv } from "./metrics.ts";
 
 const encoder = new TextEncoder();
 
@@ -716,6 +718,12 @@ export async function handlePush(request: Request, env: PushEnv, ctx: PushContex
     topicChosen: check.topic !== null,
   };
   const result = parsed.provider === "apns" ? await sendApns(env, deps, delivery) : await sendFcm(env, deps, delivery);
-  if (result.ok) ctx.waitUntil(emitHubMetric(env, check.hubId, { event: "push_wake", country: edgeCountry(request) }));
+  if (result.ok) {
+    // Dev, QA, CI and sandbox hubs are never counted.
+    const cls = classifyHubUserAgent(request.headers.get("User-Agent"));
+    if (cls !== "excluded") {
+      ctx.waitUntil(emitHubMetric(env, check.hubId, { event: "push_wake", country: edgeCountry(request), channel: channelOfClass(cls) }));
+    }
+  }
   return respond(result);
 }

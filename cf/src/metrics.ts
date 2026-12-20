@@ -13,15 +13,22 @@
 //     Cloudflare secret;
 //   - coarse buckets of frame and byte counts of forwarded ciphertext (counts
 //     and lengths only: frame contents are never read);
-//   - the ISO country Cloudflare assigns a request, on events that have one.
+//   - the ISO country Cloudflare assigns a request, on events that have one;
+//   - the hub's release channel (`stable`, `redpill`, or "" when unknown),
+//     read off its `pill-hub/<version>` User-Agent: the channel only, never
+//     the User-Agent or the version.
+// Pill's own dev, QA, CI and sandbox hubs (`pill-hub/0.1.0`, `pill-ci`,
+// `pill-sandbox`, ...: {@link classifyHubUserAgent}) write nothing at all.
 // A push (`push_wake`, src/push.ts) adds nothing more: never the device
 // token, the provider, the ciphertext or its length.
-// Never: client addresses, raw hub ids, keys, challenges, nonces, payloads,
-// pairing fragments (`#k=…&t=…` never reaches a server anyway).
+// Never: client addresses, raw hub ids, raw User-Agents, versions or commit
+// hashes, keys, challenges, nonces, payloads, pairing fragments (`#k=…&t=…` never reaches a server anyway).
 //
 // Dataset `pill_relay_analytics`, fixed column layout (SQL reads by position):
 //   indexes: [event]
-//   blobs:   [event, hub_cohort_hash, intensity_bucket, country]
+//   blobs:   [event, hub_cohort_hash, intensity_bucket, country, channel]
+//            (blob5, channel: "" | "stable" | "redpill"; "" on points written
+//            before it existed and for hubs that sent no usable version)
 //   doubles: [duration_ms, active_clients, frames_bucket, bytes_bucket]
 //
 // Pure: no Workers-only imports, so cf/test runs it in Node.
@@ -51,6 +58,55 @@ export const RELAY_EVENTS: readonly RelayEvent[] = [
  * (`pair_redirect`, `push_wake`, `hub_online`, `tunnel_open`).
  */
 export type IntensityBucket = "" | "idle" | "light" | "moderate" | "heavy";
+
+/** The hub's release channel as written (blob5): "" when unknown. */
+export type RelayChannel = "" | "stable" | "redpill";
+
+/**
+ * What a hub's User-Agent says it is: a `stable` or `redpill` release, one of
+ * Pill's own dev/QA/CI/sandbox clients (`excluded`: never counted), or
+ * `unknown` (no User-Agent, a plain `pill-hub`, an older hub).
+ */
+export type HubClientClass = "stable" | "redpill" | "unknown" | "excluded";
+
+/** Pill's own CI, sandbox, test and benchmark clients and pill-node, as releases.pill.dev counts them (never). */
+const INTERNAL_AGENT = /^pill-(?:ci|sandbox|test|bench|node)(?:$|[\s/])/i;
+/** A hub's version once its `+build` part is cut. */
+const HUB_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+/** The longest hub version read. */
+export const MAX_HUB_VERSION = 48;
+/** The version a `cargo build` of the hub reports (dev and QA sandbox hubs): never a release. */
+export const DEV_HUB_VERSION = "0.1.0";
+
+/**
+ * Classifies a hub's User-Agent as releases.pill.dev does
+ * (`releases-analytics/src/classify.ts`): `pill-ci`, `pill-sandbox`,
+ * `pill-test`, `pill-bench` and `pill-node` (any version or none) and dev
+ * hubs (`pill-hub/0.1.0`, any `+build`) are `excluded`; `pill-hub/<semver>`
+ * (`+build` cut, at most MAX_HUB_VERSION characters) is `redpill` when the
+ * version holds `-redpill.`, else `stable`; anything else is `unknown`.
+ */
+export function classifyHubUserAgent(userAgent: string | null): HubClientClass {
+  const ua = (userAgent ?? "").trim();
+  if (ua === "") return "unknown";
+  if (INTERNAL_AGENT.test(ua)) return "excluded";
+  const raw = /^pill-hub\/(\S+)/.exec(ua)?.[1];
+  if (raw === undefined) return "unknown";
+  const version = raw.split("+")[0] ?? "";
+  if (version.length > MAX_HUB_VERSION || !HUB_VERSION.test(version)) return "unknown";
+  if (version === DEV_HUB_VERSION) return "excluded";
+  return version.includes("-redpill.") ? "redpill" : "stable";
+}
+
+/** A channel as written (blob5): `stable` or `redpill`, anything else "". */
+export function cleanChannel(value: unknown): RelayChannel {
+  return value === "stable" || value === "redpill" ? value : "";
+}
+
+/** The channel a point carries for a hub of class `cls`: "" for `unknown` (and `excluded`, which is never written). */
+export function channelOfClass(cls: HubClientClass): RelayChannel {
+  return cls === "stable" || cls === "redpill" ? cls : "";
+}
 
 /** A hub's heartbeat is written at most this often, and only when something already woke its object. */
 export const HEARTBEAT_INTERVAL_MS = 15 * 60 * 1000;
@@ -107,6 +163,8 @@ export interface RelayPoint {
   hubCohortHash: string;
   intensity?: IntensityBucket;
   country?: string;
+  /** The hub's release channel ({@link classifyHubUserAgent}); "" or absent when unknown. */
+  channel?: RelayChannel;
   durationMs?: number;
   activeClients?: number;
   /** Data frames forwarded (counted, never read). */
@@ -244,7 +302,7 @@ export function emitRelayMetric(env: MetricsEnv, point: RelayPoint): boolean {
   try {
     env.RELAY_ANALYTICS!.writeDataPoint({
       indexes: [point.event],
-      blobs: [point.event, point.hubCohortHash, point.intensity ?? "", cleanCountry(point.country)],
+      blobs: [point.event, point.hubCohortHash, point.intensity ?? "", cleanCountry(point.country), cleanChannel(point.channel)],
       doubles: [count(point.durationMs), count(point.activeClients), bucketFrames(point.frames ?? 0), bucketBytes(point.bytes ?? 0)],
     });
     return true;

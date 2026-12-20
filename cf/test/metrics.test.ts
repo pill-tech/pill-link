@@ -19,6 +19,9 @@ import {
   MIN_PEPPER_LENGTH,
   bucketBytes,
   bucketFrames,
+  channelOfClass,
+  classifyHubUserAgent,
+  cleanChannel,
   cleanCountry,
   emitHubMetric,
   emitRelayMetric,
@@ -275,9 +278,67 @@ test("a point's columns, in the locked order", () => {
   assert.deepEqual(ds.points, [
     {
       indexes: ["tunnel_close"],
-      blobs: ["tunnel_close", "0123456789abcdef", "moderate", ""],
+      blobs: ["tunnel_close", "0123456789abcdef", "moderate", "", ""],
       doubles: [1234, 3, 100, 65536],
     },
+  ]);
+});
+
+test("classifyHubUserAgent: channels from pill-hub/<semver>, Pill's own dev/QA/CI clients excluded", () => {
+  const cases: [string | null, string][] = [
+    ["pill-hub/0.1.0", "excluded"],
+    ["pill-hub/0.1.0+deadbeef", "excluded"],
+    ["pill-hub/0.1.0 (linux; x86_64)", "excluded"],
+    ["pill-hub/0.1.1-redpill.28", "redpill"],
+    ["pill-hub/0.1.1-redpill.28+3d75551", "redpill"],
+    ["pill-hub/0.2.0", "stable"],
+    ["pill-hub/1.0.0-rc.1", "stable"],
+    ["pill-hub/0.2.0+3d75551", "stable"],
+    ["  pill-hub/0.2.0  ", "stable"],
+    ["pill-ci/1", "excluded"],
+    ["pill-sandbox/1", "excluded"],
+    ["pill-test", "excluded"],
+    ["pill-bench", "excluded"],
+    ["pill-node/0.2.0", "excluded"],
+    ["PILL-CI/2", "excluded"],
+    ["pill-ci", "excluded"],
+    ["pill-hub", "unknown"],
+    ["pill-hub/", "unknown"],
+    ["pill-hub/latest", "unknown"],
+    ["pill-hub/1.2", "unknown"],
+    [`pill-hub/1.0.0-${"a".repeat(48)}`, "unknown"],
+    ["pill-hubx/1.0.0", "unknown"],
+    ["pill-cix/1", "unknown"],
+    ["Pill-Hub/1.0.0", "unknown"],
+    ["tokio-tungstenite/0.30", "unknown"],
+    ["Mozilla/5.0", "unknown"],
+    [null, "unknown"],
+    ["", "unknown"],
+    ["   ", "unknown"],
+  ];
+  for (const [ua, cls] of cases) assert.equal(classifyHubUserAgent(ua), cls, String(ua));
+  assert.equal(channelOfClass("stable"), "stable");
+  assert.equal(channelOfClass("redpill"), "redpill");
+  assert.equal(channelOfClass("unknown"), "");
+  assert.equal(channelOfClass("excluded"), "");
+  assert.equal(cleanChannel("stable"), "stable");
+  assert.equal(cleanChannel("redpill"), "redpill");
+  for (const bad of ["", "x", "excluded", "unknown", "Stable", "pill-hub/0.2.0", undefined, null, 1]) assert.equal(cleanChannel(bad), "");
+});
+
+test("blob5 is the channel, cleaned: stable, redpill or empty", () => {
+  const ds = dataset();
+  const env = { RELAY_ANALYTICS: ds, RELAY_METRICS_PEPPER: PEPPER };
+  const hubCohortHash = "0123456789abcdef";
+  emitRelayMetric(env, { event: "hub_online", hubCohortHash, channel: "redpill" });
+  emitRelayMetric(env, { event: "hub_online", hubCohortHash, channel: "stable" });
+  emitRelayMetric(env, { event: "hub_online", hubCohortHash });
+  emitRelayMetric(env, { event: "hub_online", hubCohortHash, channel: "pill-hub/0.2.0" as never });
+  assert.deepEqual(ds.points.map((p) => p.blobs), [
+    ["hub_online", hubCohortHash, "", "", "redpill"],
+    ["hub_online", hubCohortHash, "", "", "stable"],
+    ["hub_online", hubCohortHash, "", "", ""],
+    ["hub_online", hubCohortHash, "", "", ""],
   ]);
 });
 
@@ -347,7 +408,7 @@ test("pair_redirect on a valid GET /pair/{hub_id}: cohort hash and country, noth
   assert.deepEqual(w.ds.points, [
     {
       indexes: ["pair_redirect"],
-      blobs: ["pair_redirect", await hashHubId(PEPPER, HUB_ID), "", "AE"],
+      blobs: ["pair_redirect", await hashHubId(PEPPER, HUB_ID), "", "AE", ""],
       doubles: [0, 0, 0, 0],
     },
   ]);
@@ -463,9 +524,13 @@ async function relaySetup(t: TestContext, env: Record<string, unknown>) {
   };
   const fullEnv = { PILL_LINK_PUBLIC_URL: "http://relay.test", ...env };
   let relay = new HubRelay(ctx, fullEnv);
-  const request = (path: string, country?: string, ip = "192.0.2.1") =>
+  const request = (path: string, country?: string, ip = "192.0.2.1", userAgent?: string) =>
     new Request(`http://relay.test${path}`, {
-      headers: { "CF-Connecting-IP": ip, ...(country ? { [COUNTRY_HEADER]: country } : {}) },
+      headers: {
+        "CF-Connecting-IP": ip,
+        ...(country ? { [COUNTRY_HEADER]: country } : {}),
+        ...(userAgent !== undefined ? { "User-Agent": userAgent } : {}),
+      },
     });
   const settle = async () => {
     for (let n = -1; n !== waits.length; ) {
@@ -491,9 +556,9 @@ async function relaySetup(t: TestContext, env: Record<string, unknown>) {
     flush: () => (relay as unknown as { flush(): void }).flush(),
     settle,
     tick: (ms: number) => t.mock.timers.tick(ms),
-    /** Connects and authenticates the hub; its server-side socket. */
-    connectHub: async (country?: string) => {
-      await relay.fetch(request(`/v1/hub/connect/${hubId}`, country));
+    /** Connects and authenticates the hub (with `userAgent` as its User-Agent, if given); its server-side socket. */
+    connectHub: async (country?: string, userAgent?: string) => {
+      await relay.fetch(request(`/v1/hub/connect/${hubId}`, country, undefined, userAgent));
       const hub = sockets.filter((ws) => ws.tags.includes("hub")).at(-1)!;
       const challenge = hub.json()[0]!;
       const nonce = crypto.getRandomValues(new Uint8Array(16));
@@ -537,10 +602,10 @@ test("a hub's whole life: online, tunnels, throttled heartbeats across hibernati
   const start = Date.now();
 
   const hub = await s.connectHub("DE");
-  assert.deepEqual(ds.points, [{ indexes: ["hub_online"], blobs: ["hub_online", hash, "", "DE"], doubles: [0, 0, 0, 0] }]);
+  assert.deepEqual(ds.points, [{ indexes: ["hub_online"], blobs: ["hub_online", hash, "", "DE", ""], doubles: [0, 0, 0, 0] }]);
 
   const device = await s.openTunnel("FR");
-  assert.deepEqual(ds.points.at(-1), { indexes: ["tunnel_open"], blobs: ["tunnel_open", hash, "", "FR"], doubles: [0, 1, 0, 0] });
+  assert.deepEqual(ds.points.at(-1), { indexes: ["tunnel_open"], blobs: ["tunnel_open", hash, "", "FR", ""], doubles: [0, 1, 0, 0] });
 
   // Traffic writes nothing per frame: 3 device frames of 100 bytes, 1 hub frame of 2000.
   for (let i = 0; i < 3; i++) await s.relay.webSocketMessage(device, bytes(100));
@@ -563,7 +628,7 @@ test("a hub's whole life: online, tunnels, throttled heartbeats across hibernati
   assert.deepEqual(events(), ["hub_online", "tunnel_open", "hub_heartbeat"]);
   assert.deepEqual(ds.points.at(-1), {
     indexes: ["hub_heartbeat"],
-    blobs: ["hub_heartbeat", hash, "light", ""],
+    blobs: ["hub_heartbeat", hash, "light", "", ""],
     doubles: [HEARTBEAT_INTERVAL_MS, 1, 1, 1024],
   });
 
@@ -581,7 +646,7 @@ test("a hub's whole life: online, tunnels, throttled heartbeats across hibernati
   await s.settle();
   assert.deepEqual(ds.points.at(-1), {
     indexes: ["tunnel_close"],
-    blobs: ["tunnel_close", hash, "light", ""],
+    blobs: ["tunnel_close", hash, "light", "", ""],
     doubles: [Date.now() - start, 0, 1, 1024],
   });
   // What it carried since the heartbeat (the 2 frames after it) waits for the hub's next one.
@@ -593,7 +658,7 @@ test("a hub's whole life: online, tunnels, throttled heartbeats across hibernati
   await s.status();
   assert.deepEqual(ds.points.at(-1), {
     indexes: ["hub_heartbeat"],
-    blobs: ["hub_heartbeat", hash, "light", ""],
+    blobs: ["hub_heartbeat", hash, "light", "", ""],
     doubles: [HEARTBEAT_INTERVAL_MS + 61_000, 0, 1, 0],
   });
 
@@ -604,7 +669,7 @@ test("a hub's whole life: online, tunnels, throttled heartbeats across hibernati
   await s.settle();
   assert.deepEqual(ds.points.at(-1), {
     indexes: ["hub_offline"],
-    blobs: ["hub_offline", hash, "idle", ""],
+    blobs: ["hub_offline", hash, "idle", "", ""],
     doubles: [Date.now() - start, 0, 0, 0],
   });
   assert.deepEqual(events(), ["hub_online", "tunnel_open", "hub_heartbeat", "tunnel_close", "hub_heartbeat", "hub_offline"]);
@@ -742,7 +807,7 @@ test("tunnel churn across minute 14.5 to 15.5 never starves the heartbeat, nor l
   // exactly the window's traffic: the steady tunnel's 20 frames of 1000 bytes.
   assert.deepEqual(beats[0], {
     indexes: ["hub_heartbeat"],
-    blobs: ["hub_heartbeat", await hashHubId(PEPPER, s.hubId), "light", ""],
+    blobs: ["hub_heartbeat", await hashHubId(PEPPER, s.hubId), "light", "", ""],
     doubles: [HEARTBEAT_INTERVAL_MS, 2, 10, 16384],
   });
   assert.ok(countOf(ds.points, "tunnel_open") < 600, "tunnel points were capped meanwhile");
@@ -823,6 +888,140 @@ test("a takeover with tunnels open: the old hub's offline and tunnel closes, the
   await s.status();
   assert.deepEqual(ds.points.at(-1)!.blobs.slice(0, 3), ["hub_heartbeat", await hashHubId(PEPPER, s.hubId), "idle"]);
   assert.deepEqual(ds.points.at(-1)!.doubles, [HEARTBEAT_INTERVAL_MS, 0, 0, 0]);
+});
+
+// ------------------------------------------------------------ channels and exclusion
+
+const REDPILL = "pill-hub/0.1.1-redpill.28";
+const STABLE = "pill-hub/0.2.0+3d75551";
+
+/** Every relay event of a hub's life: online, tunnels, heartbeats across hibernation, a tunnel left open as it goes. */
+async function wholeLife(s: Awaited<ReturnType<typeof relaySetup>>, userAgent?: string) {
+  const hub = await s.connectHub("DE", userAgent);
+  const a = await s.openTunnel("FR", address(1));
+  const b = await s.openTunnel("FR", address(2));
+  for (let i = 0; i < 3; i++) await s.relay.webSocketMessage(a, bytes(100));
+  await s.relay.webSocketMessage(hub, hubData(1, 2000));
+  s.tick(HEARTBEAT_INTERVAL_MS);
+  await s.status();
+  s.hibernate();
+  await s.relay.webSocketClose(a, 1000, "", true);
+  await s.settle();
+  s.hibernate();
+  s.tick(HEARTBEAT_INTERVAL_MS);
+  await s.relay.webSocketMessage(b, bytes(100));
+  await s.settle();
+  s.hibernate();
+  await s.relay.webSocketClose(hub, 1006, "", false);
+  await s.settle();
+  return { hub, a, b };
+}
+
+for (const internal of ["pill-hub/0.1.0", "pill-hub/0.1.0+deadbeef", "pill-sandbox/1", "pill-ci/1"]) {
+  test(`a ${internal} hub writes no point at all, and is relayed as any other`, async (t) => {
+    const ds = dataset();
+    const s = await relaySetup(t, { RELAY_ANALYTICS: ds, RELAY_METRICS_PEPPER: PEPPER });
+    const { hub, a, b } = await wholeLife(s, internal);
+    assert.deepEqual(ds.points, [], "no hub_online, hub_heartbeat, hub_offline, tunnel_open or tunnel_close");
+    // Still relayed: the tunnels opened, the hub's data reached its device, and they closed as usual.
+    assert.equal(hub.json()[1]?.t, "welcome");
+    assert.ok(a.sent.length > 0);
+    assert.equal(b.closed?.code, 4012);
+    // Kept as its class only, never the User-Agent.
+    assert.equal(att(hub).cl, "x");
+    assert.ok(!JSON.stringify(att(hub)).includes(internal));
+  });
+}
+
+for (const [userAgent, channel] of [
+  [REDPILL, "redpill"],
+  [STABLE, "stable"],
+  ["pill-hub", ""],
+  [undefined, ""],
+] as const) {
+  test(`every point of a ${userAgent ?? "User-Agent-less"} hub carries blob5 "${channel}", across hibernation`, async (t) => {
+    const ds = dataset();
+    const s = await relaySetup(t, { RELAY_ANALYTICS: ds, RELAY_METRICS_PEPPER: PEPPER });
+    const { hub } = await wholeLife(s, userAgent);
+    assert.deepEqual(
+      ds.points.map((p) => [p.blobs[0], p.blobs[4]]),
+      [
+        ["hub_online", channel],
+        ["tunnel_open", channel],
+        ["tunnel_open", channel],
+        ["hub_heartbeat", channel],
+        ["tunnel_close", channel],
+        ["hub_heartbeat", channel],
+        ["hub_offline", channel],
+        ["tunnel_close", channel],
+      ],
+    );
+    for (const point of ds.points) assert.equal(point.blobs.length, 5);
+    if (channel) assert.equal(att(hub).cl, channel);
+    else assert.equal(att(hub).cl, undefined);
+    const written = JSON.stringify(ds.points);
+    assert.ok(!written.includes("pill-hub/"), "never the User-Agent or its version");
+    assert.ok(!written.includes("3d75551"), "never a commit hash");
+    assert.ok(!written.includes(s.hubId));
+  });
+}
+
+test("a takeover across channels: the old hub's offline and tunnel closes keep its own channel, the new hub has its own", async (t) => {
+  const ds = dataset();
+  const s = await relaySetup(t, { RELAY_ANALYTICS: ds, RELAY_METRICS_PEPPER: PEPPER });
+  await s.connectHub("US", STABLE);
+  await s.openTunnel(undefined, address(1));
+  s.hibernate();
+  s.tick(1000);
+  await s.connectHub("CA", REDPILL);
+  await s.openTunnel(undefined, address(2));
+  s.hibernate();
+  s.tick(HEARTBEAT_INTERVAL_MS);
+  await s.status();
+  assert.deepEqual(
+    ds.points.map((p) => [p.blobs[0], p.blobs[4]]),
+    [
+      ["hub_online", "stable"],
+      ["tunnel_open", "stable"],
+      ["hub_offline", "stable"],
+      ["tunnel_close", "stable"],
+      ["hub_online", "redpill"],
+      ["tunnel_open", "redpill"],
+      ["hub_heartbeat", "redpill"],
+    ],
+  );
+});
+
+test("a takeover between a release and a dev hub: only the release hub's points are written", async (t) => {
+  const ds = dataset();
+  const s = await relaySetup(t, { RELAY_ANALYTICS: ds, RELAY_METRICS_PEPPER: PEPPER });
+  // Release, then dev: the release hub's offline and tunnel close are still written, as its own.
+  await s.connectHub("US", REDPILL);
+  await s.openTunnel(undefined, address(1));
+  s.tick(1000);
+  const dev = await s.connectHub("CA", "pill-hub/0.1.0");
+  const tunnel = await s.openTunnel(undefined, address(2));
+  s.tick(HEARTBEAT_INTERVAL_MS);
+  await s.status();
+  await s.relay.webSocketClose(tunnel, 1000, "", true);
+  await s.settle();
+  assert.deepEqual(
+    ds.points.map((p) => [p.blobs[0], p.blobs[4]]),
+    [
+      ["hub_online", "redpill"],
+      ["tunnel_open", "redpill"],
+      ["hub_offline", "redpill"],
+      ["tunnel_close", "redpill"],
+    ],
+  );
+  // Dev, then release: the dev hub's going writes nothing, the release hub's arrival does.
+  await s.openTunnel(undefined, address(3));
+  ds.points.length = 0;
+  s.hibernate();
+  s.tick(1000);
+  await s.connectHub("CA", STABLE);
+  assert.equal(dev.closed?.code, 4013);
+  assert.deepEqual(ds.points.map((p) => [p.blobs[0], p.blobs[4]]), [["hub_online", "stable"]]);
 });
 
 test("a metrics hook that throws never keeps a hub or tunnel open, nor fails a request", async (t) => {
