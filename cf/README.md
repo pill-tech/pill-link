@@ -155,7 +155,7 @@ relay and `PILL_LINK_APP_URL`'s origin, no `X-Frame-Options`), `Referrer-Policy:
 `X-Robots-Tag: noindex, nofollow`; unlocks, POSTs, requests with cookies, answers the hub marks
 (`x-pill-card-auth`, `x-pill-card-private`) and errors are `no-store`. Of the hub's own headers
 only an allowlist passes (`content-type`, `content-length`, `content-range`, `accept-ranges`,
-`content-encoding`, `content-language`, `content-disposition`, `cache-control`, `etag`,
+`content-language`, `content-disposition`, `cache-control`, `etag`,
 `last-modified`, `expires`, `vary`, `location`, `link`, and `set-cookie` as rewritten): every
 hub's cards share one origin, so `NEL`, `Report-To`, `Clear-Site-Data` and the like never pass.
 

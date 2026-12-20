@@ -144,7 +144,6 @@ test("answer headers are an allowlist: origin-wide headers never reach the share
     ["content-length", "10"],
     ["content-range", "bytes 0-9/10"],
     ["accept-ranges", "bytes"],
-    ["content-encoding", "gzip"],
     ["content-language", "en"],
     ["content-disposition", 'attachment; filename="r.pdf"'],
     ["cache-control", "no-cache"],
@@ -169,6 +168,8 @@ test("answer headers are an allowlist: origin-wide headers never reach the share
     ["Server", "hub"],
     ["Refresh", "0; url=https://evil.example"],
     ["Permissions-Policy", "camera=*"],
+    // accept-encoding is never passed to the hub, and the Worker would encode the body again.
+    ["Content-Encoding", "gzip"],
     ["X-Pill-Card-Private", "1"],
   ];
   const filtered = filterAnswerHeaders([...kept, ...dropped], "/c/x/y");

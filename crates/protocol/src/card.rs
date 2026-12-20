@@ -76,7 +76,6 @@ pub const ANSWER_HEADERS: &[&str] = &[
     "content-length",
     "content-range",
     "accept-ranges",
-    "content-encoding",
     "content-language",
     "content-disposition",
     "cache-control",
@@ -530,6 +529,9 @@ mod tests {
             "origin-agent-cluster",
             "accept-ch",
             "critical-ch",
+            // Callers' encodings are never passed to the hub, and Cloudflare
+            // would encode the body again: no content-encoding.
+            "content-encoding",
             "permissions-policy",
             "x-foo",
             "server",

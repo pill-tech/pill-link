@@ -263,6 +263,10 @@ const CARD_COOLDOWN_MS: u64 = 15 * 60_000;
 pub(crate) const CARD_MAX_CARDS_PER_HUB: usize = 1_000;
 pub(crate) const CARD_MAX_TIERS: usize = 2_048;
 pub(crate) const CARD_MAX_UNITS: usize = 250_000;
+/// How long an unlock is held back when the guard is full and nothing in it
+/// may be forgotten (every card locked, or under active guessing): it fails
+/// closed, never lifting a lock to make room.
+const CARD_FULL_WAIT_MS: u64 = CARD_LOCKS_MS[0];
 /// Records the guard looks at again on every unlock, to forget those with
 /// nothing left that no unlock touches.
 const CARD_SWEEP_PER_ATTEMPT: usize = 4;
@@ -292,6 +296,10 @@ struct CardRecord {
     /// Which record this is, for the sweep queue ([`Guarded::sweep`]): a
     /// record forgotten and made again is a new one.
     generation: u64,
+    /// When its last lock (a tier's, or the card-wide cooldown) ends, kept
+    /// as they change ([`Self::refresh_lock`]), so eviction can tell a
+    /// locked record without reading its tiers.
+    lock_until: u64,
 }
 
 impl CardRecord {
@@ -351,7 +359,27 @@ impl CardRecord {
                 }
             }
         }
+        self.refresh_lock();
         changes
+    }
+
+    /// Works out [`Self::lock_until`] again after its locks changed.
+    fn refresh_lock(&mut self) {
+        self.lock_until = self
+            .tiers
+            .values()
+            .map(|t| t.locked_until)
+            .fold(self.cooldown_until, u64::max);
+    }
+
+    /// Whether eviction may take it: no lock, and no failure inside the
+    /// burst window (a card under active guessing keeps its count).
+    fn evictable(&self, now: u64) -> bool {
+        !self.locked(now)
+            && !self
+                .recent
+                .back()
+                .is_some_and(|at| now.saturating_sub(*at) < CARD_BURST_WINDOW_MS)
     }
 
     /// Takes back a failure counted ahead of the hub's answer that turned
@@ -385,11 +413,12 @@ impl CardRecord {
                 self.tiers.remove(&key);
             }
         }
+        self.refresh_lock();
     }
 
     /// Whether anything in it holds an unlock back now.
     fn locked(&self, now: u64) -> bool {
-        self.cooldown_until > now || self.tiers.values().any(|t| t.locked_until > now)
+        self.lock_until > now
     }
 
     /// Forgets the tier that failed longest ago, an unlocked one first.
@@ -450,12 +479,13 @@ impl HubCards {
         self.tiers + self.cards.len()
     }
 
-    /// The card touched longest ago other than `except`, among those that
-    /// hold a lock (`locked`) or none.
-    fn oldest(&self, except: Option<&str>, locked: bool, now: u64) -> Option<String> {
+    /// The evictable card touched longest ago, other than `except`: one
+    /// with no lock and no failure inside the burst window. Checks are O(1)
+    /// a card ([`CardRecord::evictable`]), never a read of every tier.
+    fn oldest_evictable(&self, except: Option<&str>, now: u64) -> Option<String> {
         self.cards
             .iter()
-            .filter(|(k, r)| Some(k.as_str()) != except && r.locked(now) == locked)
+            .filter(|(k, r)| Some(k.as_str()) != except && r.evictable(now))
             .min_by_key(|(_, r)| r.touched)
             .map(|(k, _)| k.clone())
     }
@@ -548,72 +578,36 @@ impl Guarded {
         }
     }
 
-    /// Makes room in `hub`'s own share: its records with nothing left go,
-    /// then its oldest unlocked one, then its oldest locked one. Never
-    /// another hub's.
-    fn evict_in_hub(&mut self, hub: &str, except: &str, now: u64) {
-        let stale: Vec<String> = self
-            .hubs
-            .get_mut(hub)
-            .map(|c| {
-                for record in c.cards.values_mut() {
-                    record.prune(now);
-                }
-                c.cards
-                    .iter()
-                    .filter(|(_, r)| r.forgettable(now))
-                    .map(|(k, _)| k.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        // Pruning dropped tiers: count them again for this hub.
-        if let Some(cards) = self.hubs.get_mut(hub) {
-            let real: usize = cards.cards.values().map(|r| r.tiers.len()).sum();
-            self.tiers = self.tiers - cards.tiers + real;
-            cards.tiers = real;
-        }
-        for key in &stale {
-            self.remove(hub, key);
-        }
-        if !stale.is_empty() {
-            return;
-        }
-        let victim = self.hubs.get(hub).and_then(|c| {
-            c.oldest(Some(except), false, now)
-                .or_else(|| c.oldest(Some(except), true, now))
-        });
-        if let Some(key) = victim {
-            self.remove(hub, &key);
+    /// Makes room in `hub`'s own share by forgetting its evictable card
+    /// touched longest ago (records with nothing left are evictable too).
+    /// Never another hub's, never a locked card or one under active
+    /// guessing. Whether it made room. O(the hub's cards), never its tiers.
+    fn evict_in_hub(&mut self, hub: &str, except: &str, now: u64) -> bool {
+        let victim = self.hubs.get(hub).and_then(|c| c.oldest_evictable(Some(except), now));
+        match victim {
+            Some(key) => {
+                self.remove(hub, &key);
+                true
+            }
+            None => false,
         }
     }
 
-    /// Makes room under the relay-wide bound: `hub`'s own records first
-    /// (unlocked, then locked), and only when it has none to give, the
-    /// fullest other hub's (unlocked, then locked). A hub can never push out
-    /// another's unlocked record while it holds a locked one itself.
+    /// Makes room under the relay-wide bound: among hubs holding an
+    /// evictable card, the one holding the most units gives up its evictable
+    /// card touched longest ago. Which hub the request named plays no part
+    /// (an attacker names any hub), and a locked card, or one under active
+    /// guessing, is never taken. Whether it made room.
     fn evict_global(&mut self, hub: &str, except: &str, now: u64) -> bool {
-        let own = self.hubs.get(hub).and_then(|c| {
-            c.oldest(Some(except), false, now)
-                .or_else(|| c.oldest(Some(except), true, now))
+        let mut hubs: Vec<(usize, &String)> = self.hubs.iter().map(|(h, c)| (c.units(), h)).collect();
+        hubs.sort_unstable_by_key(|(units, _)| std::cmp::Reverse(*units));
+        let found = hubs.into_iter().find_map(|(_, h)| {
+            let skip = (h.as_str() == hub).then_some(except);
+            self.hubs[h].oldest_evictable(skip, now).map(|key| (h.clone(), key))
         });
-        if let Some(key) = own {
-            self.remove(hub, &key);
-            return true;
-        }
-        let fullest = self
-            .hubs
-            .iter()
-            .filter(|(h, _)| h.as_str() != hub)
-            .max_by_key(|(_, c)| c.units())
-            .map(|(h, _)| h.clone());
-        let Some(other) = fullest else { return false };
-        let victim = self
-            .hubs
-            .get(&other)
-            .and_then(|c| c.oldest(None, false, now).or_else(|| c.oldest(None, true, now)));
-        match victim {
-            Some(key) => {
-                self.remove(&other, &key);
+        match found {
+            Some((h, key)) => {
+                self.remove(&h, &key);
                 true
             }
             None => false,
@@ -656,13 +650,31 @@ impl CardGuard {
         let mut guarded = self.inner.lock().expect("card guard lock");
         let g = &mut *guarded;
         g.sweep(now, CARD_SWEEP_PER_ATTEMPT);
-        let known = g.hubs.get(hub).is_some_and(|c| c.cards.contains_key(card));
-        if !known && g.hubs.get(hub).is_some_and(|c| c.cards.len() >= self.max_cards_per_hub) {
-            g.evict_in_hub(hub, card, now);
+        let record = g.hubs.get(hub).and_then(|c| c.cards.get(card));
+        // A held card answers at once, before any bound is even looked at.
+        if let Some(wait) = record.and_then(|r| r.held_for(ip, now)) {
+            return Err(wait);
         }
-        // Room for what this failure may add, within the bound for all.
-        let need = tiers(ip).len() + usize::from(!known);
-        while g.units() + need > self.max_units && g.evict_global(hub, card, now) {}
+        let known = record.is_some();
+        // What this failure may add: the card, and the caller's tiers it does
+        // not hold yet.
+        let need = usize::from(!known)
+            + tiers(ip)
+                .into_iter()
+                .filter(|(key, _)| !record.is_some_and(|r| r.tiers.contains_key(key)))
+                .count();
+        if !known
+            && g.hubs.get(hub).is_some_and(|c| c.cards.len() >= self.max_cards_per_hub)
+            && !g.evict_in_hub(hub, card, now)
+        {
+            // Nothing evictable: hold the unlock back rather than lift a lock.
+            return Err(CARD_FULL_WAIT_MS);
+        }
+        while g.units() + need > self.max_units {
+            if !g.evict_global(hub, card, now) {
+                return Err(CARD_FULL_WAIT_MS);
+            }
+        }
         if !g.hubs.get(hub).is_some_and(|c| c.cards.contains_key(card)) {
             g.insert(hub, card);
         }
@@ -697,6 +709,7 @@ impl CardGuard {
                 for (key, _) in tiers(attempt.ip) {
                     record.tiers.remove(&key);
                 }
+                record.refresh_lock();
             }
         });
     }
@@ -1055,12 +1068,24 @@ mod tests {
 
     #[test]
     fn the_guard_is_bounded() {
+        // One card every 16 minutes: the oldest is out of its burst window,
+        // unlocked, and so may go.
         let guard = CardGuard::new(10, CARD_MAX_UNITS);
         for n in 0..100 {
-            let attempt = guard.attempt("hub", &format!("card{n}"), v4(1), 0).unwrap();
+            let attempt = guard.attempt("hub", &format!("card{n}"), v4(1), n * 16 * MIN).unwrap();
             guard.settle(attempt, UnlockOutcome::Fail);
             assert!(guard.len() <= 10);
         }
+        // A burst of new cards at once: the share is full of cards under
+        // active guessing, so the eleventh is held back, never let in by
+        // forgetting one of them.
+        let guard = CardGuard::new(10, CARD_MAX_UNITS);
+        for n in 0..10 {
+            let attempt = guard.attempt("hub", &format!("card{n}"), v4(1), 0).unwrap();
+            guard.settle(attempt, UnlockOutcome::Fail);
+        }
+        assert_eq!(guard.attempt("hub", "card10", v4(1), 0), Err(CARD_FULL_WAIT_MS));
+        assert_eq!(guard.len(), 10);
         // Tiers per card too: 29 failures per 15 minutes (never a card
         // cooldown), each from a new address, past the cap.
         let guard = CardGuard::default();
@@ -1099,8 +1124,9 @@ mod tests {
         fail_n(&guard, v4(1), 5, 0);
         // An attacker's hub fills its own share many times over.
         for n in 0..100 {
-            let attempt = guard.attempt("attacker", &format!("card{n}"), v4(2), 0).unwrap();
-            guard.settle(attempt, UnlockOutcome::Fail);
+            if let Ok(attempt) = guard.attempt("attacker", &format!("card{n}"), v4(2), 0) {
+                guard.settle(attempt, UnlockOutcome::Fail);
+            }
         }
         assert_eq!(
             guard.attempt("hub", "card", v4(1), 0),
@@ -1178,5 +1204,109 @@ mod tests {
         }
         assert_eq!(guard.len(), 0);
         assert_eq!(guard.unit_counts(), (0, 0));
+    }
+
+    #[test]
+    fn an_unlock_naming_the_victims_hub_never_lifts_its_lock() {
+        // Review 2b's repro: the bound is full, the victim's card locked; an
+        // unlock of a random token on the victim's own hub must not make
+        // room by forgetting it.
+        let guard = CardGuard::new(1_000, 22);
+        fail_n(&guard, v4(1), 5, 0);
+        for n in 0..10 {
+            let attempt = guard.attempt("attacker", &format!("filler{n}"), v4(2), 0).unwrap();
+            guard.settle(attempt, UnlockOutcome::Fail);
+        }
+        assert_eq!(guard.unit_counts(), (22, 22));
+        if let Ok(attempt) = guard.attempt("hub", "random", v4(3), 0) {
+            guard.settle(attempt, UnlockOutcome::Unknown);
+        }
+        assert_eq!(guard.attempt("hub", "card", v4(1), 0), Err(MIN), "the lock stands");
+        // Later, with the filler out of its burst window, the random token
+        // may push the filler out, never the lock.
+        let later = 20 * MIN;
+        let attempt = guard
+            .attempt("hub", "random2", v4(3), later)
+            .expect("room from the filler");
+        guard.settle(attempt, UnlockOutcome::Unknown);
+        fail_n(&guard, v4(1), 0, later);
+        let (counted, real) = guard.unit_counts();
+        assert_eq!(counted, real);
+        assert!(real <= 22);
+    }
+
+    #[test]
+    fn guessing_one_card_never_pushes_out_another_card_of_the_same_hub() {
+        let guard = CardGuard::new(1_000, 22);
+        // Card A, locked, and filler from elsewhere fill the bound.
+        fail_n(&guard, v4(1), 5, 0);
+        for n in 0..10 {
+            let attempt = guard.attempt("attacker", &format!("filler{n}"), v4(2), 0).unwrap();
+            guard.settle(attempt, UnlockOutcome::Fail);
+        }
+        // Guesses at card B of the same hub, now and later.
+        for at in [0, 20 * MIN, 40 * MIN] {
+            for n in 0..3u8 {
+                if let Ok(attempt) = guard.attempt("hub", "b", v4(10 + n), at) {
+                    guard.settle(attempt, UnlockOutcome::Fail);
+                }
+            }
+        }
+        // A's lock was set at 0 for 60 s; it is a day-old count now, but
+        // its record must have been kept while locked: check right away.
+        let guard2 = CardGuard::new(1_000, 22);
+        fail_n(&guard2, v4(1), 5, 0);
+        for n in 0..10 {
+            let attempt = guard2.attempt("attacker", &format!("filler{n}"), v4(2), 0).unwrap();
+            guard2.settle(attempt, UnlockOutcome::Fail);
+        }
+        for n in 0..3u8 {
+            if let Ok(attempt) = guard2.attempt("hub", "b", v4(10 + n), 30_000) {
+                guard2.settle(attempt, UnlockOutcome::Fail);
+            }
+        }
+        assert_eq!(
+            guard2.attempt("hub", "card", v4(1), 30_000),
+            Err(30_000),
+            "A stays locked"
+        );
+        for g in [&guard, &guard2] {
+            let (counted, real) = g.unit_counts();
+            assert_eq!(counted, real);
+            assert!(real <= 22);
+        }
+    }
+
+    #[test]
+    fn a_card_under_active_guessing_keeps_its_count_against_thin_filler() {
+        // Filler spread thin, one old card on each of 50 hubs; a victim card
+        // under active guessing (three failures); unlocks of random tokens
+        // on many hubs force room to be made: only filler may go.
+        let guard = CardGuard::new(1_000, 102);
+        for n in 0..50u8 {
+            let attempt = guard.attempt(&format!("hub{n}"), "filler", v4(n), 0).unwrap();
+            guard.settle(attempt, UnlockOutcome::Fail);
+        }
+        let now = 20 * MIN;
+        let victim = v4(200);
+        for _ in 0..3 {
+            let attempt = guard.attempt("victim", "card", victim, now).unwrap();
+            guard.settle(attempt, UnlockOutcome::Fail);
+        }
+        for n in 0..40u8 {
+            let attempt = guard
+                .attempt(&format!("hub{}", n % 50), &format!("random{n}"), v4(150), now)
+                .expect("room from old filler");
+            guard.settle(attempt, UnlockOutcome::Unknown);
+            let (counted, real) = guard.unit_counts();
+            assert_eq!(counted, real);
+            assert!(real <= 102);
+        }
+        // The victim's count survived: two more failures make five, a lock.
+        for _ in 0..2 {
+            let attempt = guard.attempt("victim", "card", victim, now).unwrap();
+            guard.settle(attempt, UnlockOutcome::Fail);
+        }
+        assert_eq!(guard.attempt("victim", "card", victim, now), Err(MIN));
     }
 }

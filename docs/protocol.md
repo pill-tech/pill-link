@@ -488,16 +488,17 @@ counts as `fail`.
 
 The relay passes on the hub's status and only these headers (any case):
 `content-type`, `content-length` (a plain number), `content-range`,
-`accept-ranges`, `content-encoding`, `content-language`,
-`content-disposition`, `cache-control`, `etag`, `last-modified`,
+`accept-ranges`, `content-language`, `content-disposition`, `cache-control`, `etag`, `last-modified`,
 `expires`, `vary`, `location`, `link`, and `set-cookie` as rewritten
 below. Everything else is dropped, `x-pill-card-auth` and
 `x-pill-card-private` included once read. An allowlist, not a denylist:
 every hub's cards share one origin, and headers such as `NEL`,
 `Report-To`, `Reporting-Endpoints`, `Clear-Site-Data`, `Set-Login`,
 `Service-Worker-Allowed`, `Origin-Agent-Cluster`, `Accept-CH` or
-`Critical-CH` would reach every other card on it. Every card answer, the
-relay's own included, carries:
+`Critical-CH` would reach every other card on it. `content-encoding` is
+not passed either: callers' `accept-encoding` never reaches the hub, so a
+hub sends bodies unencoded and the relay (or Cloudflare's edge) encodes
+them for the caller. Every card answer, the relay's own included, carries:
 
 ```text
 Content-Security-Policy: sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; frame-ancestors 'self' https://app.pill.link; base-uri 'none'
@@ -605,10 +606,14 @@ refund that leaves a tier at no failures and no lock forgets the tier at
 once, and a card with nothing left is forgotten too, so answers without a
 verdict (a random token's 404) leave nothing behind. The Rust relay
 tracks at most 1,000 cards per hub, 2,048 tiers per card and 250,000
-tiers and cards relay-wide, and sweeps a few records on every unlock. A
-hub at its own cap only ever pushes out its own records (unlocked ones
-first); at the relay-wide cap the caller's own hub goes first, unlocked
-then locked, and only then the fullest hub's. Cloudflare keeps a record
+tiers and cards relay-wide, and sweeps a few records on every unlock.
+Only a card with no lock and no failure inside the 15 min burst window
+may be forgotten to make room, the one touched longest ago: a hub at its
+own cap forgets only its own, and at the relay-wide cap the hub holding
+the most gives one up, whichever hub the request named. When nothing may
+be forgotten the unlock is held back (429, `Retry-After: 60`) rather than
+a lock lifted: the guard fails closed. A card already held back is
+answered so before any of this. Cloudflare keeps a record
 per card in the hub's own object (at most 1,000 stored; past that, new
 cards are still guarded, in the object's memory only), and sweeps them a
 page at a time, resuming where the last pass stopped, writing back only
