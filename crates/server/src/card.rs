@@ -273,7 +273,7 @@ pub(crate) async fn card(
         opened_at: relay.now_ms(),
         polled_at: AtomicU64::new(relay.now_ms()),
         sent: AtomicU64::new(0),
-        _slot: slot,
+        slot: std::sync::Mutex::new(Some(slot)),
     });
     // From here, dropping the request (the caller went away) ends the card.
     let body = CardBody(state.clone());
@@ -309,7 +309,7 @@ pub(crate) async fn card(
             return own(&relay, StatusCode::BAD_GATEWAY, "bad answer from the hub\n", false);
         }
         Ok(Some(DeviceOut::Close(..)) | None) => {
-            state.done.store(true, Ordering::SeqCst);
+            state.finish();
             return own(&relay, StatusCode::BAD_GATEWAY, "the hub did not answer\n", false);
         }
     };
@@ -446,13 +446,23 @@ struct CardState {
     polled_at: AtomicU64,
     /// Body bytes passed on so far.
     sent: AtomicU64,
-    _slot: CardSlot,
+    /// Its place among the hub's open cards, given back as soon as the card
+    /// ends: hyper may hold the body (and so this state) for as long as a
+    /// caller that stopped reading keeps its socket open.
+    slot: std::sync::Mutex<Option<CardSlot>>,
 }
 
 impl CardState {
+    /// Marks the card ended and gives its slot back. Whether it already was.
+    fn finish(&self) -> bool {
+        let was = self.done.swap(true, Ordering::SeqCst);
+        self.slot.lock().expect("card slot lock").take();
+        was
+    }
+
     /// Ends the stream at the hub, if it is still open there.
     fn end(&self, code: u16, reason: &str) {
-        if self.done.swap(true, Ordering::SeqCst) {
+        if self.finish() {
             return;
         }
         if self.hub.remove_stream(self.id).is_some() {
@@ -517,7 +527,7 @@ impl CardState {
                 Some(Ok(bytes))
             }
             Ok(Some(DeviceOut::Close(code, _))) => {
-                self.done.store(true, Ordering::SeqCst);
+                self.finish();
                 if code == close::NORMAL {
                     None
                 } else {
@@ -530,7 +540,7 @@ impl CardState {
                 cut("bad answer from the hub")
             }
             Ok(None) => {
-                self.done.store(true, Ordering::SeqCst);
+                self.finish();
                 cut("the hub went away")
             }
         }
