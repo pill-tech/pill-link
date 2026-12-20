@@ -1,0 +1,195 @@
+// The Worker's side of cards (src/index.ts): CARD_LIMITER before the hub id
+// is read, the cards origin (308 there, nothing but cards and health on it),
+// the protocol's refusals without waking the hub, and what is handed to the
+// hub's object: the head it builds (Range passed through, nothing else of the
+// caller's), the body, and the caller's address.
+
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import { test } from "node:test";
+
+registerHooks({
+  resolve(specifier, context, next) {
+    if (specifier === "cloudflare:workers") {
+      const source = "export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }";
+      return { url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true };
+    }
+    return next(specifier, context);
+  },
+});
+
+const { cardSecurityHeaders, decodeCardEnvelope, decodeRequestHead } = (await import(new URL("../src/card.ts", import.meta.url).href)) as typeof import("../src/card.ts");
+
+type Worker = { fetch(request: Request, env: Record<string, unknown>, ctx: unknown): Promise<Response> };
+const worker = ((await import(new URL("../src/index.ts", import.meta.url).href)) as { default: Worker }).default;
+
+const HUB = "a".repeat(32);
+const TOKEN = "Q2FyZHNBcmVQdWJsaWNMaW5r";
+const CARD = `/c/${HUB}/${TOKEN}`;
+const APP = "https://app.pill.link";
+const CSP = `sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; frame-ancestors 'self' ${APP}; base-uri 'none'`;
+const ctx = { waitUntil: () => {}, passThroughOnException: () => {} };
+
+/** A HUB_RELAY namespace whose object records what it is handed and answers `answer`. */
+function relay(answer: () => Response = () => new Response("card", { headers: cardSecurityHeaders({ PILL_LINK_APP_URL: APP }) })) {
+  const seen: { name: string; request: Request }[] = [];
+  return {
+    seen,
+    idFromName: (name: string) => name,
+    get: (name: string) => ({
+      fetch: async (request: Request) => {
+        seen.push({ name, request });
+        return answer();
+      },
+    }),
+  };
+}
+
+function limiter(success: boolean) {
+  const keys: string[] = [];
+  return { keys, limit: async ({ key }: { key: string }) => (keys.push(key), { success }) };
+}
+
+const base = (extra: Record<string, unknown> = {}) => ({
+  PILL_LINK_PUBLIC_URL: "https://pill.link",
+  PILL_LINK_APP_URL: APP,
+  HUB_RELAY: relay(),
+  ...extra,
+});
+
+function assertCardHeaders(answer: Response, what: string): void {
+  assert.equal(answer.headers.get("content-security-policy"), CSP, what);
+  assert.equal(answer.headers.get("referrer-policy"), "no-referrer", what);
+  assert.equal(answer.headers.get("x-robots-tag"), "noindex, nofollow", what);
+  assert.equal(answer.headers.get("x-content-type-options"), "nosniff", what);
+  assert.equal(answer.headers.get("x-frame-options"), null, `${what}: frame-ancestors decides`);
+}
+
+test("CARD_LIMITER: 429 per address before the hub id is even read, with the card headers", async () => {
+  for (const path of [CARD, "/c/NOPE/x", "/c"]) {
+    const env = base({ CARD_LIMITER: limiter(false) });
+    const answer = await worker.fetch(new Request(`https://pill.link${path}`, { headers: { "CF-Connecting-IP": "2001:db8::9" } }), env, ctx);
+    assert.equal(answer.status, 429, path);
+    assert.equal(answer.headers.get("cache-control"), "no-store");
+    assertCardHeaders(answer, path);
+    assert.deepEqual((env.CARD_LIMITER as { keys: string[] }).keys, ["2001:db8:0:0::/64"]);
+    assert.equal((env.HUB_RELAY as ReturnType<typeof relay>).seen.length, 0, "the hub's object is never asked");
+  }
+});
+
+test("CARD_LIMITER limits cards only", async () => {
+  const card = limiter(false);
+  const env = base({ CARD_LIMITER: card });
+  assert.equal((await worker.fetch(new Request("https://pill.link/healthz"), env, ctx)).status, 200);
+  assert.deepEqual(card.keys, []);
+});
+
+test("refused without waking the hub: bad paths 404, wrong methods 405 with Allow, long queries 414, big bodies 413", async () => {
+  const env = base();
+  const ask = (path: string, init?: RequestInit) => worker.fetch(new Request(`https://pill.link${path}`, init), env, ctx);
+  for (const path of ["/c", `/c/${HUB}`, `/c/NOPE/${TOKEN}`, `${CARD}/other`, `${CARD}/assets/%2e%2e/x`]) {
+    const answer = await ask(path);
+    assert.equal(answer.status, 404, path);
+    assertCardHeaders(answer, path);
+  }
+  const post = await ask(CARD, { method: "POST", body: "x" });
+  assert.equal(post.status, 405);
+  assert.equal(post.headers.get("allow"), "GET, HEAD");
+  const put = await ask(`${CARD}/unlock`, { method: "PUT", body: "x" });
+  assert.equal(put.status, 405);
+  assert.equal(put.headers.get("allow"), "GET, HEAD, POST");
+  assert.equal((await ask(`${CARD}?${"q".repeat(2049)}`)).status, 414);
+  assert.equal((await ask(`${CARD}/unlock`, { method: "POST", body: new Uint8Array(65_537) })).status, 413);
+  assert.equal((env.HUB_RELAY as ReturnType<typeof relay>).seen.length, 0);
+});
+
+test("the hub's object gets the head the Worker built (Range passed through), the body and the address: nothing else", async () => {
+  const env = base();
+  const answer = await worker.fetch(
+    new Request(`https://pill.link${CARD}/assets/clip.mp4?v=3`, {
+      headers: {
+        Range: "bytes=0-1023",
+        "CF-Connecting-IP": "203.0.113.9",
+        "X-Pill-Card-Auth": "ok",
+        Authorization: "Bearer nope",
+        Cookie: "pill_card=s",
+      },
+    }),
+    env,
+    ctx,
+  );
+  assert.equal(answer.status, 200);
+  assert.equal(await answer.text(), "card");
+  assertCardHeaders(answer, "the object's answer");
+  assert.equal(answer.headers.get("strict-transport-security"), "max-age=31536000; includeSubDomains");
+  const { seen } = env.HUB_RELAY as ReturnType<typeof relay>;
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0]!.name, HUB);
+  const forwarded = seen[0]!.request;
+  assert.equal(new URL(forwarded.url).pathname, `/c/${HUB}`);
+  assert.equal(forwarded.headers.get("cf-connecting-ip"), "203.0.113.9");
+  for (const name of forwarded.headers.keys()) {
+    assert.ok(["cf-connecting-ip", "content-length", "content-type"].includes(name), `${name} is not the caller's to pass`);
+  }
+  const envelope = decodeCardEnvelope(new Uint8Array(await forwarded.arrayBuffer()));
+  assert.ok(envelope);
+  assert.equal(envelope.body.length, 0, "a GET's body is never passed on");
+  assert.deepEqual(decodeRequestHead(new TextDecoder().decode(envelope.head)), {
+    method: "GET",
+    token: TOKEN,
+    path: "/assets/clip.mp4",
+    query: "v=3",
+    origin: "https://pill.link",
+    headers: [
+      ["cookie", "pill_card=s"],
+      ["range", "bytes=0-1023"],
+    ],
+  });
+});
+
+test("POST /unlock passes its body on", async () => {
+  const env = base();
+  await worker.fetch(
+    new Request(`https://pill.link${CARD}/unlock`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: "password=hunter2",
+    }),
+    env,
+    ctx,
+  );
+  const forwarded = (env.HUB_RELAY as ReturnType<typeof relay>).seen[0]!.request;
+  const envelope = decodeCardEnvelope(new Uint8Array(await forwarded.arrayBuffer()));
+  assert.equal(new TextDecoder().decode(envelope!.body), "password=hunter2");
+  assert.equal(decodeRequestHead(new TextDecoder().decode(envelope!.head))?.method, "POST");
+});
+
+test("PILL_LINK_CARDS_ORIGIN: cards elsewhere are a 308 there; the cards host answers cards and health only", async () => {
+  const env = base({ PILL_LINK_CARDS_ORIGIN: "https://cards.pill.link" });
+  const moved = await worker.fetch(new Request(`https://pill.link${CARD}/og.png?v=2`), env, ctx);
+  assert.equal(moved.status, 308);
+  assert.equal(moved.headers.get("location"), `https://cards.pill.link${CARD}/og.png?v=2`);
+  assert.equal(moved.headers.get("cache-control"), "no-store");
+  assert.equal((env.HUB_RELAY as ReturnType<typeof relay>).seen.length, 0, "the hub is not woken for a redirect");
+
+  const served = await worker.fetch(new Request(`https://cards.pill.link${CARD}`), env, ctx);
+  assert.equal(served.status, 200);
+  const head = decodeRequestHead(
+    new TextDecoder().decode(
+      decodeCardEnvelope(new Uint8Array(await (env.HUB_RELAY as ReturnType<typeof relay>).seen[0]!.request.arrayBuffer()))!.head,
+    ),
+  );
+  assert.equal(head?.origin, "https://cards.pill.link", "the hub writes absolute URLs on the cards origin");
+
+  for (const path of ["/", `/pair/${HUB}`, `/secret/${HUB}`, `/v1/hub/${HUB}/status`, `/v1/tunnel/${HUB}`, "/.well-known/assetlinks.json"]) {
+    assert.equal((await worker.fetch(new Request(`https://cards.pill.link${path}`), env, ctx)).status, 404, path);
+  }
+  assert.equal((await worker.fetch(new Request("https://cards.pill.link/healthz"), env, ctx)).status, 200);
+  // The relay's own host is untouched.
+  assert.equal((await worker.fetch(new Request("https://pill.link/"), env, ctx)).status, 200);
+});
+
+test("answers that are not cards still carry X-Frame-Options DENY", async () => {
+  const answer = await worker.fetch(new Request("https://pill.link/healthz"), base(), ctx);
+  assert.equal(answer.headers.get("x-frame-options"), "DENY");
+});

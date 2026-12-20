@@ -20,15 +20,39 @@
 //   POST /v1/push/send             a hub's signed, end-to-end encrypted push to
 //                                  APNs or FCM (src/push.ts); stateless, nothing
 //                                  stored or logged (429 past PUSH_LIMITER)
+//   GET|HEAD|POST /c/{hub_id}/{token}[/og.png|/unlock|/action|/assets/…]
+//                                  a card (src/card.ts, docs/protocol.md "Cards"): the
+//                                  hub answers over its connection (CardOpen/CardHead),
+//                                  streamed back; 429 past CARD_LIMITER (per address,
+//                                  before the id is read); 308 to PILL_LINK_CARDS_ORIGIN
+//                                  when set and not already there; 503 when the hub is
+//                                  offline; 429 + Retry-After for unlocks the brute-force
+//                                  guard holds back. Every card answer carries the card
+//                                  CSP (sandboxed, framed only by the Pill app).
 //   GET /.well-known/apple-app-site-association
 //   GET /.well-known/assetlinks.json
 //                                  the mobile apps' claim on /pair/* (src/well_known.ts):
 //                                  JSON, public, max-age=3600, never a redirect
-// Every other route answers GET and HEAD only.
+// Every other route answers GET and HEAD only. On PILL_LINK_CARDS_ORIGIN's host
+// only /c/… and /healthz answer (404 otherwise).
 // The legacy /v1/hub/connect (no id) is refused with 400: a relay that
 // routes by id before reading a byte needs the id up front.
 
 import { canonicalOrigin, isHubId } from "./auth.ts";
+import {
+  CARD_PREFIX,
+  MAX_CARD_HEAD_JSON,
+  MAX_CARD_QUERY,
+  MAX_CARD_REQUEST_BODY,
+  allowedMethods,
+  cardError,
+  cardRequestHeaders,
+  cardsOrigin,
+  encodeCardEnvelope,
+  encodeRequestHead,
+  isCardPath,
+  parseCardPath,
+} from "./card.ts";
 import {
   addressKey,
   escapeHtml,
@@ -143,6 +167,83 @@ function isUpgrade(request: Request): boolean {
   return request.headers.get("Upgrade")?.toLowerCase() === "websocket";
 }
 
+/** The request's body, or null once it passes `max` bytes (whatever Content-Length claims). */
+async function readCapped(request: Request, max: number): Promise<Uint8Array | null> {
+  const declared = Number(request.headers.get("Content-Length") ?? "0");
+  if (Number.isFinite(declared) && declared > max) return null;
+  if (!request.body) return new Uint8Array();
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > max) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, at);
+    at += chunk.byteLength;
+  }
+  return out;
+}
+
+/**
+ * `/c/{hub_id}/{token}[subpath]`: limited per address before anything is
+ * read, moved to the cards origin when one is set, checked against the
+ * protocol's paths, methods and sizes (all without waking the hub), then
+ * handed to the hub's object as a fresh request: the head the hub gets, the
+ * body, and the caller's address (for the unlock guard), nothing else of the
+ * caller's.
+ */
+async function card(request: Request, env: WorkerEnv, url: URL): Promise<Response> {
+  if (!(await allowed(env.CARD_LIMITER, request))) return cardError(env, 429, "too many requests");
+  const cards = cardsOrigin(env);
+  if (cards && url.host !== new URL(cards).host) {
+    return cardError(env, 308, "moved to the cards origin", { Location: `${cards}${url.pathname}${url.search}` });
+  }
+  const target = parseCardPath(url.pathname);
+  if (!target) return cardError(env, 404, "not found");
+  const methods = allowedMethods(target.subpath);
+  if (!methods.includes(request.method)) {
+    return cardError(env, 405, "method not allowed", { Allow: methods.join(", ") });
+  }
+  const query = url.search.startsWith("?") ? url.search.slice(1) : url.search;
+  if (new TextEncoder().encode(query).length > MAX_CARD_QUERY) return cardError(env, 414, "query too long");
+  let body: Uint8Array = new Uint8Array();
+  if (request.method === "POST") {
+    const read = await readCapped(request, MAX_CARD_REQUEST_BODY);
+    if (!read) return cardError(env, 413, "request body too large");
+    body = read;
+  }
+  const head = encodeRequestHead({
+    method: request.method,
+    token: target.token,
+    path: target.subpath,
+    query,
+    origin: cards ?? relayOrigin(env, request),
+    headers: cardRequestHeaders(request.headers),
+  });
+  if (new TextEncoder().encode(head).length > MAX_CARD_HEAD_JSON) {
+    return cardError(env, 431, "request headers too large");
+  }
+  const headers = new Headers({ "Content-Type": "application/octet-stream" });
+  const address = request.headers.get("CF-Connecting-IP");
+  if (address) headers.set("CF-Connecting-IP", address);
+  const forward = new Request(`https://do${CARD_PREFIX}${target.hubId}`, {
+    method: "POST",
+    headers,
+    body: encodeCardEnvelope(head, body),
+  });
+  return stub(env, target.hubId).fetch(forward);
+}
+
 function stub(env: Env, hubId: string): DurableObjectStub<HubRelay> {
   return env.HUB_RELAY.get(env.HUB_RELAY.idFromName(hubId));
 }
@@ -151,6 +252,13 @@ async function route(request: Request, env: WorkerEnv, ctx: ExecutionContext): P
   const url = new URL(request.url);
   const path = url.pathname;
   const parts = path.split("/");
+  // The cards origin answers cards and health only: never pairing, secrets, hubs or tunnels.
+  const cards = cardsOrigin(env);
+  if (cards && url.host === new URL(cards).host && !isCardPath(path) && path !== "/healthz") {
+    return text("not found\n", 404);
+  }
+  // Cards take POST on some subpaths, and answer 405 themselves.
+  if (isCardPath(path)) return await card(request, env, url);
   // The one route that takes a body: it answers 405 to anything but POST itself.
   if (path === PUSH_PATH) return await handlePush(request, env, ctx);
   if (request.method !== "GET" && request.method !== "HEAD") return text("method not allowed\n", 405);

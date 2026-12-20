@@ -68,3 +68,53 @@ test("reserved close codes are not sendable", () => {
   }
   for (const code of [1000, 1001, 1009, 4000, 4004, 4012, 4013, 4029]) assert.equal(isSendable(code), true, String(code));
 });
+
+const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString("hex");
+const utf8 = (text: string) => new TextEncoder().encode(text);
+
+test("CardHead layout: kind 8, stream, status, head JSON (the Rust vector)", () => {
+  const head = utf8('{"headers":[]}');
+  const bytes = encode({ kind: "card-head", stream: 7, status: 200, head });
+  assert.equal(hex(bytes), `0800000007` + `00c8` + hex(head));
+  assert.deepEqual(decode(bytes), { kind: "card-head", stream: 7, status: 200, head });
+});
+
+test("CardOpen layout: kind 7, stream, window, head_len, head, body (the Rust vector)", () => {
+  const head = utf8(
+    '{"method":"GET","token":"Q2FyZHNBcmVQdWJsaWNMaW5r","path":"/","query":"","origin":"https://pill.link","headers":[]}',
+  );
+  const bytes = encode({ kind: "card-open", stream: 1, window: 65536, head, body: new Uint8Array() });
+  const len = head.length.toString(16).padStart(8, "0");
+  assert.equal(hex(bytes), `0700000001` + `00010000` + len + hex(head));
+  assert.deepEqual(decode(bytes), { kind: "card-open", stream: 1, window: 65536, head, body: new Uint8Array() });
+  const withBody = encode({ kind: "card-open", stream: 2, window: 1, head, body: utf8("password=x") });
+  const back = decode(withBody);
+  assert.ok(back.kind === "card-open");
+  assert.equal(new TextDecoder().decode(back.body), "password=x");
+  assert.deepEqual(back.head, head);
+});
+
+test("card frames past their limits, short, or on stream 0 are refused", () => {
+  const wrong = (bytes: Uint8Array | number[], message = "frame has the wrong length") =>
+    assert.throws(
+      () => decode(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)),
+      (err: unknown) => err instanceof FrameError && err.message === message,
+    );
+  wrong([7, 0, 0, 0, 1, 0, 0, 0, 1]);
+  wrong([8, 0, 0, 0, 1, 0]);
+  // head_len beyond what follows.
+  wrong([7, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 5, 0x7b]);
+  // A head over 16 KiB, a body over 64 KiB.
+  const bigHead = new Uint8Array(5 + 2 + 16_385);
+  bigHead.set([8, 0, 0, 0, 1, 0, 200]);
+  wrong(bigHead);
+  const bigBody = new Uint8Array(5 + 8 + 65_537);
+  bigBody.set([7, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0]);
+  wrong(bigBody);
+  wrong([8, 0, 0, 0, 0, 0, 200], "frame names the wrong stream");
+  assert.throws(() => encode({ kind: "card-head", stream: 1, status: 200, head: new Uint8Array(16_385) }), FrameError);
+  assert.throws(
+    () => encode({ kind: "card-open", stream: 1, window: 1, head: new Uint8Array(1), body: new Uint8Array(65_537) }),
+    FrameError,
+  );
+});
