@@ -2109,7 +2109,9 @@ export class HubRelay extends DurableObject<Env> {
         const last = pending.inflight <= 0;
         if (last) this.pendingGuards.delete(guard.key);
         // No verdict writes nothing, not even a card-wide cooldown its charge started (guardSettle): what is stored is
-        // what verdicts that stood left, their burst history included, so the next real failure starts it again.
+        // what verdicts that stood left, their burst history included, so the next real failure starts it again. The
+        // one exception: the last unlock in flight after another wrote mid-flight (`last && pending.dirty`) writes the
+        // record as it stands, to take back refunded charges, and with it any cooldown this charge started.
         if (verdict === null && !(last && pending.dirty)) return;
         await this.saveGuard(guard.key, pending.record, pending.stored, pending.mem);
         pending.stored = !pending.mem && !guardEmpty(pending.record);

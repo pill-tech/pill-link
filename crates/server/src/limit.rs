@@ -270,8 +270,11 @@ const CARD_FULL_WAIT_MS: u64 = CARD_LOCKS_MS[0];
 /// Records the guard looks at again on every unlock, to forget those with
 /// nothing left that no unlock touches.
 const CARD_SWEEP_PER_ATTEMPT: usize = 4;
-/// Hubs one relay-wide eviction looks at: the few holding the most units,
-/// picked in one pass with no sort and no allocation per hub.
+/// Hubs the first pass of a relay-wide eviction looks at (the top hubs):
+/// the few holding the most units, picked in one pass with no sort and no
+/// allocation per hub. The rotating ring pass after it
+/// ([`Guarded::evict_rotating`]) is not bound by it: it walks every hub's
+/// records.
 const CARD_EVICT_HUBS: usize = 16;
 /// Cards one relay-wide eviction may inspect in all. Past it the unlock
 /// fails closed ([`CARD_FULL_WAIT_MS`]): with the guard full of locked cards,
@@ -521,9 +524,12 @@ struct Guarded {
     hubs: HashMap<String, HubCards>,
     tiers: usize,
     records: usize,
-    /// Every record, oldest first, to be looked at again ([`Self::sweep`]):
-    /// (hub, card, generation). A stale entry (its record gone or made
-    /// again) is dropped when it comes up.
+    /// Every record, to be looked at again: (hub, card, generation). A ring,
+    /// not strictly oldest first: [`Self::sweep`] and
+    /// [`Self::evict_rotating`] both pop from the front and queue each record
+    /// they keep at the back, so the front is the record looked at longest
+    /// ago by either. A stale entry (its record gone or made again) is
+    /// dropped when it comes up.
     queue: std::collections::VecDeque<(String, String, u64)>,
     next_generation: u64,
 }
@@ -1458,11 +1464,13 @@ mod tests {
         assert!(g.hubs["named"].cards.contains_key("card"));
 
         // The ring never takes the card the request is for, nor goes round
-        // more than once.
+        // more than once: two records, two taken off the budget.
         let mut g = Guarded::default();
         put_card(&mut g, "big", "locked", 0, locked);
         put_card(&mut g, "hub", "card", 0, 0);
-        assert!(!g.evict_rotating("hub", "card", now, &mut 100));
+        let mut budget = 100;
+        assert!(!g.evict_rotating("hub", "card", now, &mut budget));
+        assert_eq!(budget, 98, "one turn of the ring, no more");
         assert_eq!(g.units(), 2);
         assert_eq!(g.queue.len(), 2);
     }
@@ -1504,14 +1512,21 @@ mod tests {
         }
         let ring = CARD_EVICT_BUDGET - CARD_EVICT_BUDGET / 2;
         let calls = 6_000usize.div_ceil(ring) + 1;
-        let mut made = 0;
+        let mut made = Vec::with_capacity(calls);
         for _ in 0..calls {
             let (ok, inspected) = g.evict_global_within("other", "new", now, CARD_EVICT_HUBS, CARD_EVICT_BUDGET);
             assert!(inspected <= CARD_EVICT_BUDGET);
-            made += usize::from(ok);
+            made.push(ok);
         }
-        assert!(made >= 1, "the ring reached the filler within {calls} calls");
-        assert_eq!(g.units(), 6_050 - made);
+        // Calls 1-2 spend their ring share on locked cards and fail closed;
+        // call 3 carries on past the last locked card to the first filler,
+        // call 4 takes the next, now first in the ring.
+        assert_eq!(
+            made,
+            [false, false, true, true],
+            "the ring carried over across {calls} calls"
+        );
+        assert_eq!(g.units(), 6_048);
         let locked_left: usize = (0..20).map(|h| g.hubs[&format!("hub{h}")].cards.len()).sum();
         assert_eq!(locked_left, 6_000, "never a locked card");
     }
