@@ -14,8 +14,13 @@ encrypted envelope to Apple (APNs) or Google (FCM). The relay is
   storage (Durable Objects, KV, D1) or to a log. Workers Logs and invocation
   logs stay off (`cf/wrangler.toml`). The only trace is the optional
   zero-knowledge `push_wake` metrics point. It holds the event name, a
-  peppered 64-bit cohort hash of the hub id and the edge's country. It never
-  holds the token, the provider or the envelope's size (`cf/src/metrics.ts`).
+  peppered 64-bit cohort hash of the hub id, the edge's country and the hub's
+  release channel (`stable`, `redpill` or empty, from its `User-Agent`). It
+  never holds the token, the provider, the envelope's size, or the
+  `User-Agent` and version themselves (`cf/src/metrics.ts`). Pill's own
+  development, CI and sandbox hubs (`pill-hub/0.1.0`, `pill-ci`,
+  `pill-sandbox` and the like) are never recorded: their pushes are delivered
+  and write no point.
 - **Signed.** Every request carries the hub's Ed25519 signature over
   everything that decides where the push goes and what it says.
 

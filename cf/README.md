@@ -230,6 +230,7 @@ setting a new one, changes every hub's hash, and retention history starts again 
 | `blob2` | `hub_cohort_hash` | the first 64 bits, 16 lowercase hex characters, of HMAC-SHA256(pepper, hub_id): stable across days, not reversible without the pepper |
 | `blob3` | `intensity_bucket` | `idle` (no frames, no bytes), `light` (under 64 KiB and under 50 frames), `moderate` (64 KiB to under 4 MiB, or 50+ frames), `heavy` (4 MiB+); `""` on `pair_redirect`, `push_wake`, `hub_online` and `tunnel_open` |
 | `blob4` | `country` | `request.cf.country` on `pair_redirect`, `push_wake` (the hub's send request), `hub_online` (its connect request) and `tunnel_open`; `""` on the others |
+| `blob5` | `channel` | the hub's release channel, read off its `User-Agent`: `redpill` for `pill-hub/<version>` with `-redpill.` in the version, `stable` for any other release version; `""` when unknown (no `User-Agent`, a plain `pill-hub` or no valid version, hubs that connected before this column existed) and always on `pair_redirect`, which no hub sends |
 | `double1` | `duration_ms` | the session (`hub_offline`), the tunnel (`tunnel_close`) or the window since the last heartbeat (`hub_heartbeat`); 0 otherwise |
 | `double2` | `active_clients` | open tunnels on the hub when written (after a close, without it); 0 on `pair_redirect` and `push_wake` |
 | `double3` | `frames_bucket` | data frames forwarded, floored to 0, 1, 10, 100, 1000, 10000 |
@@ -254,7 +255,18 @@ retried a minute later with its whole window, never marked reported. A code
 deploy drops sockets without a close, so a hub may have no `hub_offline`; retention reads
 `hub_online` and `hub_heartbeat`.
 
-**Never written:** hub ids, client addresses (points carry only the edge's country: the Worker
+**Pill's own hubs are never counted.** A hub's `User-Agent` is classified as releases.pill.dev
+classifies it (`classifyHubUserAgent` in `src/metrics.ts`): a development build (`pill-hub/0.1.0`, any
+`+build` part, as `cargo build` and QA sandbox hubs report) and Pill's CI, sandbox, test, benchmark and
+node clients (`pill-ci`, `pill-sandbox`, `pill-test`, `pill-bench`, `pill-node`, any version or none)
+are excluded before anything is written: no `hub_online`, `hub_heartbeat`, `hub_offline`,
+`tunnel_open`, `tunnel_close` or `push_wake` point at all. They are relayed and pushed as any other hub.
+The class is kept on the hub socket's attachment, so it survives hibernation, and each point carries
+the class of the hub it is about: a hub taken over keeps its own channel on its `hub_offline` and on
+the `tunnel_close` of each tunnel it takes along.
+
+**Never written:** hub ids, raw `User-Agent` strings, version numbers or commit hashes (only the
+coarse release channel is kept), client addresses (points carry only the edge's country: the Worker
 writes `pair_redirect` and `push_wake` straight from `request.cf.country`, and passes the Durable
 Object the country in an `X-Pill-Country` header it sets itself after dropping any a client sent; the
 object still gets `CF-Connecting-IP` for its per-address limits, as before, and that never reaches a
