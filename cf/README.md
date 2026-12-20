@@ -110,9 +110,10 @@ So the bill is requests and messages actually relayed, not connected time.
   a hibernation starts it full again. A frame past it closes only its own stream, 4029 "hub
   transfer rate limit"; the hub and its other tunnels carry on. Normal transfers never reach it.
 - **Memory ceiling.** Bytes written to a socket and not yet sent count toward the object's
-  128 MiB isolate (`workerd#8477`), so the three budgets stay within 48 MiB together: hub data not
-  yet drained to devices 28 MiB, device data waiting for the hub 12 MiB, the hub socket's unsent
-  bytes 8 MiB (48 MiB).
+  128 MiB isolate (`workerd#8477`), so the three tunnel budgets stay within 48 MiB together: hub
+  data not yet drained to devices 28 MiB, device data waiting for the hub 12 MiB, the hub socket's
+  unsent bytes 8 MiB (48 MiB). Card bodies waiting for their callers have a budget of their own,
+  8 MiB, never the tunnels' (56 MiB in all).
 - **Concurrency.** Hub → device: 8 streams downloading at once in full flight (two of them grown to
   8 MiB, the rest at their 2 MiB Open window), or 14 that have not grown, before the next frame is
   refused (4029 "relay buffer full"). Device → hub: what the hub has credited goes on into its
@@ -160,6 +161,23 @@ with `Retry-After` at the edge, never passed to the hub. The hub says how a pass
 `x-pill-card-auth: ok|fail`; an attempt counts as a failure while it is in flight, so parallel
 guesses cannot slip past a lock.
 
+Card bodies wait in the object only for their callers, within a budget of their own (8 MiB per
+hub, never the tunnels': a caller that stops reading can never shed a tunnel), each within its
+256 KiB CardOpen window. A card is cut off (4008) when its caller leaves a waiting body unread for
+30 s, also after the hub finished it, and when it has been open 300 s in all, however steadily the
+hub trickles; it counts against the 64 cards per hub until its caller has read the last byte. A
+HEAD, 204, 205 or 304 ends its stream as soon as the head is passed on. The hub's `set-cookie` is
+rewritten for the card alone (no `Domain`, a `Path` at or below `/c/<hub_id>/<token>`, at most 4
+cookies of 4 KiB), as docs/protocol.md "Cookies" says. Guard records are swept a page (128) at a
+time, at most 16 pages an alarm.
+
+**Production needs a cards origin.** Without `PILL_LINK_CARDS_ORIGIN`, any hub's pages and forms
+appear at `https://<relay>/c/…`, the domain every pairing link uses. A subdomain of the relay
+(`cards.pill.link`) is still same-site with it and the app; prefer an origin on a separate
+registrable domain. Unset, the code serves cards on the relay's own origin (still sandboxed), so
+pill.link is not to be deployed with cards until the owner sets a cards origin at deploy. A cards
+origin that is the relay's own or the app's counts as unset.
+
 Cards are not end to end encrypted: the relay reads them, as any HTTPS proxy would.
 
 ## Differences from the Rust relay
@@ -190,7 +208,7 @@ not:
 | `/metrics` | Prometheus, with a token | none (404); use Cloudflare analytics, and the optional lifecycle points of [Metrics](#metrics) |
 | Text `ping` from a device | 1003 | `pong` (edge auto-response) |
 | Text `ping` from a hub after `welcome` | 4000 (unexpected text) | `pong` (the same auto-response covers every socket of the object) |
-| Card bodies (`/c/…`) | streamed as the hub sends them, within the CardOpen window | wait in the object until the caller reads them, at most CardOpen's 1 MiB window per card and within the 28 MiB hub → device budget (else cut off, 4029 "relay buffer full"); at most 64 cards at once per hub, sharing the hub's stream cap with tunnels (503 busy past it) |
+| Card bodies (`/c/…`) | streamed as the hub sends them, within the CardOpen window; 2 MiB per hub and 32 MiB relay-wide of their own | wait in the object until the caller reads them, at most CardOpen's 256 KiB window per card and within an 8 MiB card budget of their own, never the tunnels' (else cut off, 4029 "card buffer full"); cut off after 30 s unread or 300 s in all; at most 64 cards at once per hub, counted until the caller has read the last byte, sharing the hub's stream cap with tunnels (503 busy past it) |
 | Card unlock guard | in memory, gone on restart | one record per card in the hub's object storage, under a SHA-256 of `<hub_id>/<token>` (never the token), deleted by a one-shot alarm once nothing in it matters (24 h after the last failure or lock end) |
 | Logs and storage | short id prefixes in its own log; nothing on disk | no logs of its own, Workers Logs off; per hub id, a takeover bucket in DO storage until full again (~30 s), the time of the last dead-socket reset (`shed`, until a later alarm finds it over 2 minutes old; never given an alarm of its own), pending one-shot alarms, and card unlock guard records (above). Cloudflare sees every request. The zone's Network Error Logging (NEL) must be off: with it on, browsers report failed requests to `a.nel.cloudflare.com` with their full URLs, hub ids included |
 

@@ -31,6 +31,7 @@ import {
   newGuardRecord,
   parseCardPath,
   retryAfterSeconds,
+  rewriteSetCookie,
 } from "../src/card.ts";
 
 const HUB = "a".repeat(32);
@@ -156,7 +157,7 @@ test("answer headers: framing, relay-set, CORS and x-pill-* are dropped; the aut
     ["X-Pill-Anything", "secret"],
     ["Bad Name", "x"],
     ["X-Evil", "a\r\nInjected: 1"],
-  ]);
+  ], "/c/x/y");
   assert.deepEqual(filtered.headers, [
     ["content-type", "text/html; charset=utf-8"],
     ["content-length", "1234"],
@@ -168,10 +169,10 @@ test("answer headers: framing, relay-set, CORS and x-pill-* are dropped; the aut
   ]);
   assert.equal(filtered.auth, "fail");
   assert.equal(filtered.marked, true);
-  assert.deepEqual(filterAnswerHeaders([["content-length", "12, 13"]]).headers, []);
-  assert.equal(filterAnswerHeaders([["x-pill-card-auth", "ok"]]).auth, "ok");
-  assert.equal(filterAnswerHeaders([["x-pill-card-auth", "ok"], ["x-pill-card-auth", "fail"]]).auth, "fail");
-  assert.equal(filterAnswerHeaders([["x-pill-card-auth", "maybe"]]).auth, null);
+  assert.deepEqual(filterAnswerHeaders([["content-length", "12, 13"]], "/c/x/y").headers, []);
+  assert.equal(filterAnswerHeaders([["x-pill-card-auth", "ok"]], "/c/x/y").auth, "ok");
+  assert.equal(filterAnswerHeaders([["x-pill-card-auth", "ok"], ["x-pill-card-auth", "fail"]], "/c/x/y").auth, "fail");
+  assert.equal(filterAnswerHeaders([["x-pill-card-auth", "maybe"]], "/c/x/y").auth, null);
   assert.deepEqual(decodeAnswerHead(new TextEncoder().encode('{"headers":[["a","b"]]}')), [["a", "b"]]);
   for (const bad of ['{"headers":{}}', '{"headers":[["a"]]}', '{"headers":[["a",1]]}', "nope", "[]"]) {
     assert.equal(decodeAnswerHead(new TextEncoder().encode(bad)), null, bad);
@@ -201,13 +202,13 @@ test("no-store: POSTs, unlocks, cookies, marked answers and errors; else the hub
   assert.equal(cardNoStore(get, 404, false), true);
   assert.equal(cardNoStore(get, 410, false), true);
   const env = { PILL_LINK_APP_URL: "https://app.pill.link" };
-  const cached = cardAnswerHeaders(env, get, 200, filterAnswerHeaders([["cache-control", "public, max-age=60"]]));
+  const cached = cardAnswerHeaders(env, get, 200, filterAnswerHeaders([["cache-control", "public, max-age=60"]], "/c/x/y"));
   assert.equal(cached.get("cache-control"), "public, max-age=60");
   assert.equal(cached.get("x-robots-tag"), "noindex, nofollow");
   assert.equal(cached.get("referrer-policy"), "no-referrer");
   assert.equal(cached.get("x-content-type-options"), "nosniff");
   assert.equal(cached.get("x-frame-options"), null);
-  const revoked = cardAnswerHeaders(env, get, 200, filterAnswerHeaders([["cache-control", "public"], ["x-pill-card-private", "1"]]));
+  const revoked = cardAnswerHeaders(env, get, 200, filterAnswerHeaders([["cache-control", "public"], ["x-pill-card-private", "1"]], "/c/x/y"));
   assert.equal(revoked.get("cache-control"), "no-store");
   assert.equal(revoked.get("x-pill-card-private"), null);
 });
@@ -372,4 +373,90 @@ test("no verdict lifts only the lock its own attempt set; a lock set meanwhile b
   record.t["203.0.113.9"]!.l = 20 + 15 * M;
   guardSettle(record, tiers, 20, null, mine);
   assert.equal(record.t["203.0.113.9"]?.l, 20 + 15 * M);
+});
+
+test("asset segments never carry an encoded separator or NUL (%2f, %5c, %00, any case)", () => {
+  for (const bad of ["a%2Fb", "a%2fb", "%5C..%5Cx", "a%5cb", "a%00", "x%2F..%2F..%2Fsecret"]) {
+    assert.equal(parseCardPath(`/c/${HUB}/${TOKEN}/assets/${bad}`), null, bad);
+  }
+  for (const good of ["hero%20shot.png", "a%2Ab", "caf%C3%A9.txt"]) {
+    assert.ok(parseCardPath(`/c/${HUB}/${TOKEN}/assets/${good}`), good);
+  }
+});
+
+test("set-cookie: host-only, for this card's path alone (the protocol's examples, byte for byte as the Rust relay)", () => {
+  const base = `/c/${HUB}/${TOKEN}`;
+  assert.equal(rewriteSetCookie("sid=1; Domain=pill.link; HttpOnly; SameSite=Lax", base), `sid=1; HttpOnly; SameSite=Lax; Path=${base}`);
+  assert.equal(rewriteSetCookie(`sid=1;Path=${base}/assets ; Secure`, base), `sid=1; Path=${base}/assets; Secure`);
+  assert.equal(rewriteSetCookie("sid=1; Path=/", base), null);
+  // Rust parity vectors.
+  assert.equal(rewriteSetCookie("a=1; path=/c/H/T; Max-Age=60", "/c/H/T"), "a=1; path=/c/H/T; Max-Age=60");
+  assert.equal(rewriteSetCookie(" b = 2 ;; Secure", "/c/H/T"), "b = 2; Secure; Path=/c/H/T");
+  // Dropped: __Host- in any case, two paths, a path that walks out, a prefix that is not below, no name, no `=`, too long.
+  for (const bad of [
+    "__Host-sid=1",
+    "__host-sid=1; Path=/c/H/T",
+    "a=1; Path=/c/H/T; Path=/c/H/T/x",
+    "a=1; Path=/c/H/T/../x",
+    "a=1; Path=/c/H/T/./x",
+    "a=1; Path=/c/H/Tx",
+    "a=1; Path=/c/other/T",
+    "a=1; PATH=/",
+    "=1",
+    " =1; Secure",
+    "noequals; Secure",
+    "",
+    ";;",
+    `a=${"x".repeat(4096)}`,
+  ]) {
+    assert.equal(rewriteSetCookie(bad, "/c/H/T"), null, bad);
+  }
+  // Domain in any case goes; the rest stays as written.
+  assert.equal(rewriteSetCookie("a=1; domain=.pill.link; DOMAIN=x; Secure", "/c/H/T"), "a=1; Secure; Path=/c/H/T");
+  // Exactly 4,096 bytes still passes.
+  const fits = `a=${"x".repeat(4096 - "a=; Path=/c/H/T".length)}`;
+  assert.equal(new TextEncoder().encode(rewriteSetCookie(fits, "/c/H/T")!).length, 4096);
+});
+
+test("set-cookie in an answer: rewritten, the dropped ones gone, at most four", () => {
+  const base = `/c/${HUB}/${TOKEN}`;
+  const filtered = filterAnswerHeaders(
+    [
+      ["Set-Cookie", "a=1; Domain=pill.link"],
+      ["Set-Cookie", "b=2; Path=/"],
+      ["Set-Cookie", "c=3"],
+      ["Set-Cookie", "d=4"],
+      ["Set-Cookie", "e=5"],
+      ["Set-Cookie", "f=6"],
+    ],
+    base,
+  );
+  assert.deepEqual(filtered.headers, [
+    ["set-cookie", `a=1; Path=${base}`],
+    ["set-cookie", `c=3; Path=${base}`],
+    ["set-cookie", `d=4; Path=${base}`],
+    ["set-cookie", `e=5; Path=${base}`],
+  ]);
+});
+
+test("a refund with no verdict forgets a tier left with no failures and no lock, so the record empties", () => {
+  const tiers = addressTiers("203.0.113.9");
+  const record = newGuardRecord();
+  const locks = guardCharge(record, tiers, 1000);
+  guardSettle(record, tiers, 1000, null, locks, 1500);
+  assert.ok(guardEmpty(record), "nothing left: the caller deletes it");
+  // A tier with failures before it keeps them.
+  guardCharge(record, tiers, 2000);
+  guardSettle(record, tiers, 2000, "fail");
+  const again = guardCharge(record, tiers, 3000);
+  guardSettle(record, tiers, 3000, null, again, 3500);
+  assert.equal(Object.values(record.t)[0]?.f, 1);
+});
+
+test("a cards origin that is the relay's own or the app's counts as unset", () => {
+  const request = new Request("https://relay.example.com/c/x");
+  assert.equal(cardsOrigin({ PILL_LINK_CARDS_ORIGIN: "https://cards.example.net" }, request), "https://cards.example.net");
+  assert.equal(cardsOrigin({ PILL_LINK_CARDS_ORIGIN: "https://relay.example.com" }, request), null);
+  assert.equal(cardsOrigin({ PILL_LINK_CARDS_ORIGIN: "https://pill.link/", PILL_LINK_PUBLIC_URL: "https://PILL.link" }, request), null);
+  assert.equal(cardsOrigin({ PILL_LINK_CARDS_ORIGIN: "https://app.pill.link", PILL_LINK_APP_URL: "https://app.pill.link/x" }), null);
 });

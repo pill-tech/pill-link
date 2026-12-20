@@ -11,8 +11,8 @@
 // so the Durable Object can keep it in storage as it is.
 
 import type { AddressTier } from "./address.ts";
-import { isHubId } from "./auth.ts";
-import { redirectBase } from "./http.ts";
+import { canonicalOrigin, isHubId } from "./auth.ts";
+import { redirectBase, relayOrigin } from "./http.ts";
 
 /** Every card path starts with this. */
 export const CARD_PREFIX = "/c/";
@@ -32,6 +32,8 @@ export const CARD_IDLE_TIMEOUT_MS = 30_000;
 export const MAX_CARD_RESPONSE = 64 * 1024 * 1024;
 /** Card streams open to one hub at once (within its stream cap, shared with tunnels). */
 export const MAX_CARDS_PER_HUB = 64;
+/** What a CARD_LIMITER 429 asks callers to wait, in seconds (a minute's allowance), as the Rust relay. */
+export const CARD_LIMITER_RETRY_AFTER_S = 60;
 /** What the offline and busy pages ask callers to wait, in seconds. */
 export const OFFLINE_RETRY_AFTER_S = 30;
 
@@ -89,9 +91,13 @@ export function isCardPath(path: string): boolean {
   return path === "/c" || path.startsWith(CARD_PREFIX);
 }
 
-/** An `/assets/` segment: allowed characters, at most 128, never `.` or `..` (also percent-encoded). */
+/**
+ * An `/assets/` segment: allowed characters, at most 128, never `.` or `..` (also percent-encoded), and never an
+ * encoded separator or NUL (`%2f`, `%5c`, `%00`, any case): a hub that decodes the subpath must never see one appear.
+ */
 function isAssetSegment(segment: string): boolean {
   if (segment.length === 0 || segment.length > MAX_SEGMENT || !SEGMENT.test(segment)) return false;
+  if (/%(?:2f|5c|00)/i.test(segment)) return false;
   const dots = segment.replace(/%2e/gi, ".");
   return dots !== "." && dots !== "..";
 }
@@ -200,16 +206,27 @@ export function decodeCardEnvelope(bytes: Uint8Array): { head: Uint8Array; body:
 
 /**
  * The origin cards are served at (`PILL_LINK_CARDS_ORIGIN`), or null when
- * unset or unusable (then the relay's own origin serves them).
+ * unset or unusable (then the relay's own origin serves them). One that is
+ * the relay's own origin (as `request` reached it, or its public URL) or the
+ * Pill app's counts as unset: as the Rust relay refuses it at start, it must
+ * never turn the relay's own routes into the cards host's 404s.
  */
-export function cardsOrigin(env: { PILL_LINK_CARDS_ORIGIN?: string }): string | null {
+export function cardsOrigin(
+  env: { PILL_LINK_CARDS_ORIGIN?: string; PILL_LINK_PUBLIC_URL?: string; PILL_LINK_APP_URL?: string },
+  request?: Request,
+): string | null {
   const base = redirectBase(env.PILL_LINK_CARDS_ORIGIN);
   if (!base) return null;
+  let origin: string;
   try {
-    return new URL(base).origin;
+    origin = new URL(base).origin;
   } catch {
     return null;
   }
+  if (origin === appOrigin(env.PILL_LINK_APP_URL)) return null;
+  if (env.PILL_LINK_PUBLIC_URL && origin === canonicalOrigin(env.PILL_LINK_PUBLIC_URL, false)) return null;
+  if (!env.PILL_LINK_PUBLIC_URL && request && origin === relayOrigin(env, request)) return null;
+  return origin;
 }
 
 // ------------------------------------------------------------ answers
@@ -275,17 +292,61 @@ export interface FilteredAnswer {
   marked: boolean;
 }
 
+/** The most `set-cookie` headers a card answer passes on, and the longest one (bytes). */
+export const MAX_CARD_COOKIES = 4;
+export const MAX_CARD_COOKIE_BYTES = 4096;
+
+/**
+ * A hub's `set-cookie`, made safe for an origin every hub's cards share (docs/protocol.md, "Cookies"), or null when it
+ * is dropped. `base` is `/c/<hub_id>/<token>`. The parts are split on `;`, trimmed, empty ones dropped; the first is
+ * `name=value` (no `=` or an empty name: dropped; a `__Host-` name, any case: dropped). Every `Domain` goes (host-only
+ * cookies). `Path`: none → `Path=<base>` last; exactly one at `base` or below it (no `.` or `..` segment) → kept as
+ * written; anything else → dropped. Joined again with `; `, at most 4,096 bytes.
+ */
+export function rewriteSetCookie(value: string, base: string): string | null {
+  const parts = value
+    .split(";")
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  const [pair, ...attributes] = parts;
+  if (pair === undefined) return null;
+  const eq = pair.indexOf("=");
+  if (eq < 0 || pair.slice(0, eq).trim().length === 0) return null;
+  if (pair.slice(0, eq).trim().toLowerCase().startsWith("__host-")) return null;
+  const kept: string[] = [pair];
+  let paths = 0;
+  for (const attribute of attributes) {
+    const at = attribute.indexOf("=");
+    const name = (at < 0 ? attribute : attribute.slice(0, at)).trim().toLowerCase();
+    if (name === "domain") continue;
+    if (name === "path") {
+      paths += 1;
+      const path = at < 0 ? "" : attribute.slice(at + 1).trim();
+      const within = path === base || (path.startsWith(`${base}/`) && !path.split("/").some((seg) => seg === "." || seg === ".."));
+      if (!within) return null;
+    }
+    kept.push(attribute);
+  }
+  if (paths > 1) return null;
+  if (paths === 0) kept.push(`Path=${base}`);
+  const out = kept.join("; ");
+  return new TextEncoder().encode(out).length > MAX_CARD_COOKIE_BYTES ? null : out;
+}
+
 /**
  * Filters the hub's answer headers: drops framing and hop-by-hop headers,
  * those the relay sets itself, `access-control-*`, `alt-svc` and every
  * `x-pill-*` (reading `x-pill-card-auth` and `x-pill-card-private` first),
  * a `content-length` that is not a plain number, and anything that is not a
  * valid header (a name with odd characters, a value with a line break).
+ * `set-cookie` passes only as {@link rewriteSetCookie} makes it, at most
+ * {@link MAX_CARD_COOKIES} of them, for the card at `cookieBase`.
  */
-export function filterAnswerHeaders(pairs: readonly (readonly [string, string])[]): FilteredAnswer {
+export function filterAnswerHeaders(pairs: readonly (readonly [string, string])[], cookieBase: string): FilteredAnswer {
   const headers: [string, string][] = [];
   let auth: CardAuth | null = null;
   let marked = false;
+  let cookies = 0;
   for (const [rawName, value] of pairs) {
     if (typeof rawName !== "string" || typeof value !== "string") continue;
     const name = rawName.toLowerCase();
@@ -304,6 +365,15 @@ export function filterAnswerHeaders(pairs: readonly (readonly [string, string])[
     }
     if (DROPPED_ANSWER_HEADERS.has(name) || name.startsWith("access-control-")) continue;
     if (name === "content-length" && !/^\d+$/.test(value.trim())) continue;
+    if (name === "set-cookie") {
+      // Only for this card, host-only, and a few: never another hub's card, the relay or the app.
+      const cookie = cookies < MAX_CARD_COOKIES ? rewriteSetCookie(value, cookieBase) : null;
+      if (cookie !== null) {
+        cookies += 1;
+        headers.push([name, cookie]);
+      }
+      continue;
+    }
     headers.push([name, value]);
   }
   return { headers, auth, marked };
@@ -551,7 +621,9 @@ export function guardCharge(record: GuardRecord, tiers: readonly AddressTier[], 
  * burst history); no verdict (not a password answer) gives the failure back,
  * and lifts the tier locks this attempt alone set (`locks`, from
  * {@link guardCharge}: those still as it left them). A card-wide cooldown it
- * started stays.
+ * started stays. A refund that leaves a tier with no failures and no live lock
+ * (at `now`) forgets the tier at once, so answers without a verdict (a random
+ * token's 404) leave nothing behind; the caller deletes a record left empty.
  */
 export function guardSettle(
   record: GuardRecord,
@@ -559,6 +631,7 @@ export function guardSettle(
   chargedAt: number,
   verdict: CardAuth | null,
   locks: readonly GuardLockChange[] = [],
+  now = chargedAt,
 ): void {
   if (verdict === "fail") return;
   const at = record.g.indexOf(chargedAt);
@@ -573,6 +646,10 @@ export function guardSettle(
     for (const { key, before, after } of locks) {
       const tier = record.t[key];
       if (tier && tier.l === after) tier.l = before;
+    }
+    for (const { key } of tiers) {
+      const tier = record.t[key];
+      if (tier && tier.f === 0 && tier.l <= now) delete record.t[key];
     }
   }
 }

@@ -280,6 +280,12 @@ export const MAX_STREAMS_PER_ADDRESS = 32;
 export const MAX_HUB_BUFFERED = 8 * 1024 * 1024;
 /** What the three held budgets may hold together: well under the 128 MiB isolate. */
 export const MAX_HELD_TOTAL = 48 * 1024 * 1024;
+/**
+ * Card bodies waiting for their callers (`heldToCards`): a budget of their own, never the tunnels', so anonymous card
+ * callers that stop reading can never shed a tunnel (4029). 32 cards' full windows; past it, the card whose frame would
+ * not fit is cut off (4029, "card buffer full"). With the three budgets above: 56 MiB, under the 128 MiB isolate.
+ */
+export const MAX_HELD_TO_CARDS = 8 * 1024 * 1024;
 /** Hub-bound credit is handed back once a quarter of the stream's window has drained to its device (coalesced). */
 function grantAt(window: number): number {
   return window / 4;
@@ -476,12 +482,21 @@ type Flow = {
 };
 
 /**
- * The hub's credit toward the relay on a card stream (CardOpen's window): two of the largest frames. A card body waits
- * in this object only until its caller reads it, charged to MAX_HELD_TO_DEVICES like a tunnel's.
+ * The hub's credit toward the relay on a card stream (CardOpen's window). A card body waits in this object only until
+ * its caller reads it, charged to MAX_HELD_TO_CARDS (never the tunnels' budget). A hub sends frames of at most
+ * window − 128 bytes on it, so 256 KiB still moves a card at a good pace while 32 cards fit the card budget in full.
  */
-export const CARD_WINDOW = 1024 * 1024;
+export const CARD_WINDOW = 256 * 1024;
+/** How long a card body may wait unread by its caller (some of it queued here) before the card is cut off (4008). */
+export const CARD_DRAIN_TIMEOUT_MS = 30_000;
+/** The longest a card may be open in all, however steadily its hub trickles (4008): it keeps the object awake. */
+export const CARD_LIFETIME_MS = 300_000;
 /** Where the earliest time a card's guard record may be forgotten is kept, for the alarm (never a recurring timer). */
 export const GUARD_SWEEP_KEY = "cg-sweep";
+/** Guard records read per page of a sweep, pages per alarm, and how soon the next alarm comes when more are left. */
+export const GUARD_SWEEP_PAGE = 128;
+export const GUARD_SWEEP_PAGES = 16;
+export const GUARD_SWEEP_AGAIN_MS = 5_000;
 
 /** A card request in flight: in memory only (the caller's request keeps the object awake while it lasts). */
 type CardStream = {
@@ -491,10 +506,16 @@ type CardStream = {
   answer: ((response: Response) => void) | null;
   headTimer: ReturnType<typeof setTimeout> | undefined;
   idleTimer: ReturnType<typeof setTimeout> | undefined;
+  /** The caller has left queued body bytes unread since this timer started (cut off at CARD_DRAIN_TIMEOUT_MS). */
+  drainTimer: ReturnType<typeof setTimeout> | undefined;
+  /** The card's whole life (CARD_LIFETIME_MS). */
+  lifeTimer: ReturnType<typeof setTimeout> | undefined;
+  /** `/c/<hub_id>/<token>`: the only path the hub's cookies may be set for. */
+  cookieBase: string;
   /** HEAD, 204, 205, 304: whatever body the hub sends is dropped. */
   bodyless: boolean;
   controller: ReadableStreamDefaultController<Uint8Array> | null;
-  /** Body frames from the hub, waiting for the caller to read them, and their cost (charged to heldToDevices). */
+  /** Body frames from the hub, waiting for the caller to read them, and their cost (charged to heldToCards). */
   queue: Uint8Array[];
   queuedCost: number;
   /** A read waiting for the next frame. */
@@ -582,6 +603,8 @@ export class HubRelay extends DurableObject<Env> {
   private heldFromDevices = 0;
   /** Bytes (flow-control cost) written to this hub's devices, not yet drained (every flow's `inflightCost`). */
   private heldToDevices = 0;
+  /** Bytes (flow-control cost) of card bodies waiting for their callers (every card's `queuedCost`). */
+  private heldToCards = 0;
   private pumpTimer: ReturnType<typeof setTimeout> | undefined;
   /** When the pending pump beat is due. */
   private pumpDueAt = 0;
@@ -795,7 +818,7 @@ export class HubRelay extends DurableObject<Env> {
     const ownFull = fullTier(open, tiers, MAX_STREAMS_PER_ADDRESS, this.cfg.maxStreams) !== undefined;
     let evict: (typeof open)[number] | undefined;
     // Card streams hold slots of the hub's cap too: a hub refuses a relay that opens more than it announced.
-    if (open.length + this.cards.size >= this.cfg.maxStreams) {
+    if (open.length + this.liveCards.size >= this.cfg.maxStreams) {
       evict = ownFull ? undefined : streamToEvict(open, tiers);
       if (!evict) return refuse(CODE.LIMIT, "too many streams to this hub");
     } else if (ownFull) {
@@ -1040,6 +1063,7 @@ export class HubRelay extends DurableObject<Env> {
     this.flows.clear();
     this.heldFromDevices = 0;
     this.heldToDevices = 0;
+    this.heldToCards = 0;
   }
 
   private abortIfSupported(reason: string): boolean {
@@ -1877,6 +1901,9 @@ export class HubRelay extends DurableObject<Env> {
       answer: null,
       headTimer: undefined,
       idleTimer: undefined,
+      drainTimer: undefined,
+      lifeTimer: undefined,
+      cookieBase: `/c/${hub.att.id}/${head.token}`,
       bodyless: false,
       controller: null,
       queue: [],
@@ -1895,15 +1922,22 @@ export class HubRelay extends DurableObject<Env> {
     this.cards.set(stream, card);
     this.liveCards.add(card);
     card.headTimer = setTimeout(() => this.cardAbort(card, 504, CODE.IDLE_TIMEOUT, "no answer from the hub"), CARD_HEAD_TIMEOUT_MS);
+    // However steadily the hub trickles, a card never keeps the object awake (or a dead socket's reset waiting) longer.
+    card.lifeTimer = setTimeout(() => this.cardAbort(card, 504, CODE.IDLE_TIMEOUT, "card lifetime"), CARD_LIFETIME_MS);
     safeSend(hub.ws, encode({ kind: "card-open", stream, window: CARD_WINDOW, head: envelope.head, body: envelope.body }));
     // A hub that went quiet may be gone without a close: ask it (its streams, this one too, end if it is).
     await this.probeIfQuiet(hub.ws, hub.att);
     return answer;
   }
 
-  /** Whether the hub has no room for another card: 64 at once, and never past its stream cap with its tunnels. */
+  /**
+   * Whether the hub has no room for another card: 64 at once, and never past its stream cap with its tunnels. A card
+   * counts until its caller has read the last of it (`liveCards`), not only until the hub's Close.
+   */
   private cardsFull(): boolean {
-    return this.cards.size >= MAX_CARDS_PER_HUB || this.openDevices().length + this.cards.size >= this.cfg.maxStreams;
+    return (
+      this.liveCards.size >= MAX_CARDS_PER_HUB || this.openDevices().length + this.liveCards.size >= this.cfg.maxStreams
+    );
   }
 
   /** Runs the guard's storage work after whatever is already running: one record is never read twice at once. */
@@ -1934,8 +1968,9 @@ export class HubRelay extends DurableObject<Env> {
     this.untilDone(
       this.guarded(async () => {
         const record = asGuardRecord(await this.ctx.storage.get<unknown>(guard.key));
-        guardSettle(record, guard.tiers, guard.at, verdict, guard.locks);
-        guardPrune(record, Date.now());
+        const now = Date.now();
+        guardSettle(record, guard.tiers, guard.at, verdict, guard.locks, now);
+        guardPrune(record, now);
         await this.saveGuard(guard.key, record);
       }),
     );
@@ -1950,18 +1985,32 @@ export class HubRelay extends DurableObject<Env> {
     if (typeof due !== "number" || due - now > ALARM_SLACK_MS) return;
     await this.guarded(async () => {
       let next: number | null = null;
-      const records = await this.ctx.storage.list<unknown>({ prefix: "cg:" });
-      for (const [key, value] of records) {
-        const record = asGuardRecord(value);
-        guardPrune(record, now);
-        if (guardEmpty(record)) {
-          await this.ctx.storage.delete(key);
-          continue;
+      // A page at a time, so no sweep ever holds every record in memory; at most GUARD_SWEEP_PAGES pages per alarm,
+      // and the next alarm comes soon when more are left.
+      let startAfter: string | undefined;
+      let more = false;
+      for (let page = 0; page < GUARD_SWEEP_PAGES; page += 1) {
+        const records = await this.ctx.storage.list<unknown>({
+          prefix: "cg:",
+          limit: GUARD_SWEEP_PAGE,
+          ...(startAfter === undefined ? {} : { startAfter }),
+        });
+        for (const [key, value] of records) {
+          startAfter = key;
+          const record = asGuardRecord(value);
+          guardPrune(record, now);
+          if (guardEmpty(record)) {
+            await this.ctx.storage.delete(key);
+            continue;
+          }
+          await this.ctx.storage.put(key, record);
+          const expiry = guardExpiry(record);
+          next = next === null ? expiry : Math.min(next, expiry);
         }
-        await this.ctx.storage.put(key, record);
-        const expiry = guardExpiry(record);
-        next = next === null ? expiry : Math.min(next, expiry);
+        more = records.size === GUARD_SWEEP_PAGE;
+        if (!more) break;
       }
+      if (more) next = Math.min(next ?? Number.POSITIVE_INFINITY, now + GUARD_SWEEP_AGAIN_MS);
       if (next === null) await this.ctx.storage.delete(GUARD_SWEEP_KEY);
       else await this.ctx.storage.put(GUARD_SWEEP_KEY, Math.max(next, now + ALARM_SLACK_MS + 1));
     });
@@ -1994,7 +2043,7 @@ export class HubRelay extends DurableObject<Env> {
     if (card.answer === null) return this.cardAbort(card, 502, CODE.PROTOCOL, "a second card head");
     const pairs = decodeAnswerHead(headBytes);
     if (pairs === null || !isCardStatus(status)) return this.cardAbort(card, 502, CODE.PROTOCOL, "bad card head");
-    const filtered = filterAnswerHeaders(pairs);
+    const filtered = filterAnswerHeaders(pairs, card.cookieBase);
     if (card.guard) {
       this.settleGuard(card.guard, filtered.auth);
       card.guard = null;
@@ -2005,8 +2054,11 @@ export class HubRelay extends DurableObject<Env> {
     const answer = card.answer;
     card.answer = null;
     if (isBodyless(card.facts.method, status)) {
+      // Nothing more to pass on: the stream ends here (1000), as on the Rust relay, so a hub that never closes it holds
+      // no card slot.
       card.bodyless = true;
       answer(new Response(null, { status, headers }));
+      this.cardEnd(card, CODE.NORMAL, "");
       return;
     }
     const body = new ReadableStream<Uint8Array>(
@@ -2036,15 +2088,18 @@ export class HubRelay extends DurableObject<Env> {
       return;
     }
     const now = Date.now();
-    if (this.heldToDevices + cost > MAX_HELD_TO_DEVICES) return this.cardAbort(card, 502, CODE.LIMIT, "relay buffer full");
+    // Its own budget, never the tunnels': a caller that stops reading cuts off its own card, nothing else.
+    if (this.heldToCards + cost > MAX_HELD_TO_CARDS) return this.cardAbort(card, 502, CODE.LIMIT, "card buffer full");
     if (!this.fairUse(payload.length, now)) return this.cardAbort(card, 502, CODE.LIMIT, HUB_RATE_LIMIT);
     card.total += payload.length;
     if (card.total > MAX_CARD_RESPONSE) return this.cardAbort(card, 502, CODE.LIMIT, "card body too large");
     // A view into the hub's message: copied, since it waits for the caller.
     card.queue.push(payload.slice());
     card.queuedCost += cost;
-    this.heldToDevices += cost;
+    this.heldToCards += cost;
     this.cardIdle(card);
+    // The caller has this long to read it (the clock runs while anything of it waits here).
+    card.drainTimer ??= setTimeout(() => this.cardAbort(card, 502, CODE.IDLE_TIMEOUT, "the caller is not reading"), CARD_DRAIN_TIMEOUT_MS);
     if (card.waiting) this.cardDeliver(card);
   }
 
@@ -2066,8 +2121,14 @@ export class HubRelay extends DurableObject<Env> {
     if (chunk) {
       const cost = dataCost(chunk.length);
       card.queuedCost -= cost;
-      this.heldToDevices -= cost;
+      this.heldToCards -= cost;
       card.drained += cost;
+      // Read: the caller's clock starts again for what is left, or stops.
+      if (card.drainTimer !== undefined) clearTimeout(card.drainTimer);
+      card.drainTimer =
+        card.queue.length > 0
+          ? setTimeout(() => this.cardAbort(card, 502, CODE.IDLE_TIMEOUT, "the caller is not reading"), CARD_DRAIN_TIMEOUT_MS)
+          : undefined;
       try {
         card.controller?.enqueue(chunk);
       } catch {
@@ -2089,7 +2150,10 @@ export class HubRelay extends DurableObject<Env> {
     card.drained = 0;
   }
 
-  /** The hub said the body is complete (1000): its stream is over; the caller reads what is left. */
+  /**
+   * The hub said the body is complete (1000): its stream is over; the caller reads what is left, still within the
+   * drain and lifetime clocks, and the card still counts against MAX_CARDS_PER_HUB until it has.
+   */
   private cardComplete(card: CardStream): void {
     card.complete = true;
     this.cards.delete(card.stream);
@@ -2147,8 +2211,10 @@ export class HubRelay extends DurableObject<Env> {
     this.liveCards.delete(card);
     if (card.headTimer !== undefined) clearTimeout(card.headTimer);
     if (card.idleTimer !== undefined) clearTimeout(card.idleTimer);
-    card.headTimer = card.idleTimer = undefined;
-    this.heldToDevices -= card.queuedCost;
+    if (card.drainTimer !== undefined) clearTimeout(card.drainTimer);
+    if (card.lifeTimer !== undefined) clearTimeout(card.lifeTimer);
+    card.headTimer = card.idleTimer = card.drainTimer = card.lifeTimer = undefined;
+    this.heldToCards -= card.queuedCost;
     card.queuedCost = 0;
     card.queue = [];
     if (card.guard) {

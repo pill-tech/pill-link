@@ -150,9 +150,14 @@ PILL_LINK_APP_URL = "https://app.pill.link"
 #   1. deploy secrets.pill.link and check it serves /{hub_id}?relay=…
 #   2. uncomment the line below, then `npm run deploy:production`
 #   PILL_LINK_SECRETS_URL = "https://secrets.pill.link"
-# Where card links are served. Left unset until cards.pill.link routes to this
-# Worker: setting it early would 308 every card link to a host that does not
-# answer. Deploy checklist, in this order:
+# Where card links are served. Production needs one before cards are on:
+# without it any hub's pages and forms appear on pill.link itself, the domain
+# every pairing link uses. A subdomain is still same-site with pill.link and
+# the app: prefer an origin on a separate registrable domain. Unset, this
+# Worker serves cards on pill.link itself, so do not deploy cards to
+# production until the owner sets one (a decision at deploy), and never set it
+# before its route answers: that would 308 every card link to a host that does
+# not. Deploy checklist, in this order:
 #   1. add { pattern = "cards.pill.link", custom_domain = true } to routes above
 #      and `npm run deploy:production`; check https://cards.pill.link/healthz
 #   2. uncomment the line below, then `npm run deploy:production`

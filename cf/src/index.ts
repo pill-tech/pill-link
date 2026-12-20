@@ -47,6 +47,7 @@ import {
   allowedMethods,
   cardError,
   cardRequestHeaders,
+  CARD_LIMITER_RETRY_AFTER_S,
   cardsOrigin,
   encodeCardEnvelope,
   encodeRequestHead,
@@ -203,13 +204,16 @@ async function readCapped(request: Request, max: number): Promise<Uint8Array | n
  * caller's.
  */
 async function card(request: Request, env: WorkerEnv, url: URL): Promise<Response> {
-  if (!(await allowed(env.CARD_LIMITER, request))) return cardError(env, 429, "too many requests");
-  const cards = cardsOrigin(env);
+  if (!(await allowed(env.CARD_LIMITER, request))) {
+    return cardError(env, 429, "too many requests", { "Retry-After": String(CARD_LIMITER_RETRY_AFTER_S) });
+  }
+  // The path first: only a card path the protocol allows is ever sent on to the cards origin.
+  const target = parseCardPath(url.pathname);
+  if (!target) return cardError(env, 404, "not found");
+  const cards = cardsOrigin(env, request);
   if (cards && url.host !== new URL(cards).host) {
     return cardError(env, 308, "moved to the cards origin", { Location: `${cards}${url.pathname}${url.search}` });
   }
-  const target = parseCardPath(url.pathname);
-  if (!target) return cardError(env, 404, "not found");
   const methods = allowedMethods(target.subpath);
   if (!methods.includes(request.method)) {
     return cardError(env, 405, "method not allowed", { Allow: methods.join(", ") });
@@ -253,7 +257,7 @@ async function route(request: Request, env: WorkerEnv, ctx: ExecutionContext): P
   const path = url.pathname;
   const parts = path.split("/");
   // The cards origin answers cards and health only: never pairing, secrets, hubs or tunnels.
-  const cards = cardsOrigin(env);
+  const cards = cardsOrigin(env, request);
   if (cards && url.host === new URL(cards).host && !isCardPath(path) && path !== "/healthz") {
     return text("not found\n", 404);
   }
