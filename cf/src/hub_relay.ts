@@ -534,6 +534,15 @@ export const GUARD_SWEEP_PAGE = 128;
 export const GUARD_SWEEP_PAGES = 16;
 export const GUARD_SWEEP_AGAIN_MS = 5_000;
 
+/**
+ * A card's guard record while unlocks of it are in flight (`inflight`): their charges are counted here, in memory, so
+ * parallel guesses are held back at once, and reach storage only with a verdict that stands (`fail`, or `ok` clearing
+ * its caller). An answer with no verdict (a random token's 404) writes nothing. In memory is enough: each unlock in
+ * flight is a request that keeps the object awake until it is settled. `stored`/`mem` as `loadGuard`; `dirty`: what was
+ * last written still holds charges of unlocks in flight, so the last of them writes again to take back any refunded.
+ */
+type PendingGuard = { record: GuardRecord; stored: boolean; mem: boolean; inflight: number; dirty: boolean };
+
 /** A card request in flight: in memory only (the caller's request keeps the object awake while it lasts). */
 type CardStream = {
   stream: number;
@@ -693,6 +702,8 @@ export class HubRelay extends DurableObject<Env> {
   private guardChain: Promise<unknown> = Promise.resolve();
   /** Guard records past GUARD_MAX_RECORDS, in memory only (lost to a hibernation; never refused an unlock for it). */
   private readonly memGuards = new Map<string, GuardRecord>();
+  /** Guard records with unlocks in flight, their charges not yet written (see PendingGuard). */
+  private readonly pendingGuards = new Map<string, PendingGuard>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -1921,13 +1932,16 @@ export class HubRelay extends DurableObject<Env> {
       const key = await guardKey(first.att.id, head.token);
       const charged = await this.guarded(async () => {
         const now = Date.now();
-        const { record, stored, mem } = await this.loadGuard(key);
-        guardPrune(record, now);
-        const wait = guardWait(record, tiers, now);
-        if (wait > 0) return { wait, at: now, locks: [], mem };
-        const locks = guardCharge(record, tiers, now);
-        await this.saveGuard(key, record, stored, mem);
-        return { wait: 0, at: now, locks, mem };
+        // Charges of unlocks still in flight count too: the record as they left it, in memory.
+        const pending = this.pendingGuards.get(key) ?? { ...(await this.loadGuard(key)), inflight: 0, dirty: false };
+        guardPrune(pending.record, now);
+        const wait = guardWait(pending.record, tiers, now);
+        if (wait > 0) return { wait, at: now, locks: [], mem: pending.mem };
+        const locks = guardCharge(pending.record, tiers, now);
+        // Not written yet: the hub's verdict decides whether it stands (settleGuard).
+        pending.inflight += 1;
+        this.pendingGuards.set(key, pending);
+        return { wait: 0, at: now, locks, mem: pending.mem };
       });
       // Held back at the edge: the hub never sees it.
       if (charged.wait > 0) return tooManyAttempts(env, charged.wait);
@@ -2059,26 +2073,27 @@ export class HubRelay extends DurableObject<Env> {
     }
   }
 
-  /** The hub's verdict on a charged unlock (or none), applied after any guard work already queued. */
+  /**
+   * The hub's verdict on a charged unlock (or none), applied after any guard work already queued, to the record in
+   * memory its charge went to (PendingGuard). A verdict that stands (`fail`, `ok`) is written at once; no verdict gives
+   * the charge back in memory and writes nothing, unless what was written last still holds charges since given back
+   * and this is the last unlock in flight.
+   */
   private settleGuard(guard: NonNullable<CardStream["guard"]>, verdict: CardAuth | null): void {
-    if (verdict === "fail") return;
     this.untilDone(
       this.guarded(async () => {
+        const pending = this.pendingGuards.get(guard.key);
+        if (!pending) return;
         const now = Date.now();
-        if (guard.mem) {
-          const record = this.memGuards.get(guard.key);
-          if (!record) return;
-          guardSettle(record, guard.tiers, guard.at, verdict, guard.locks, now);
-          guardPrune(record, now);
-          await this.saveGuard(guard.key, record, false, true);
-          return;
-        }
-        const value = await this.ctx.storage.get<unknown>(guard.key);
-        if (value === undefined) return;
-        const record = asGuardRecord(value);
-        guardSettle(record, guard.tiers, guard.at, verdict, guard.locks, now);
-        guardPrune(record, now);
-        await this.saveGuard(guard.key, record, true, false);
+        guardSettle(pending.record, guard.tiers, guard.at, verdict, guard.locks, now);
+        guardPrune(pending.record, now);
+        pending.inflight -= 1;
+        const last = pending.inflight <= 0;
+        if (last) this.pendingGuards.delete(guard.key);
+        if (verdict === null && !(last && pending.dirty)) return;
+        await this.saveGuard(guard.key, pending.record, pending.stored, pending.mem);
+        pending.stored = !pending.mem && !guardEmpty(pending.record);
+        pending.dirty = !last;
       }),
     );
   }
@@ -2113,6 +2128,9 @@ export class HubRelay extends DurableObject<Env> {
           guardPrune(record, now);
           if (guardEmpty(record)) {
             await this.ctx.storage.delete(key);
+            // Unlocks of it in flight write it again (and count it) if a verdict stands.
+            const pending = this.pendingGuards.get(key);
+            if (pending) pending.stored = false;
             continue;
           }
           alive += 1;
