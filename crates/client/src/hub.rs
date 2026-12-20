@@ -1092,6 +1092,8 @@ mod tests {
     async fn connect_with_sends_the_user_agent_on_the_wire() {
         use tokio_tungstenite::tungstenite::handshake::server::{Request as ServerRequest, Response};
 
+        // The handshake callback's error type is tungstenite's own.
+        #[allow(clippy::result_large_err)]
         async fn seen(user_agent: Option<&str>) -> Option<String> {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let relay = format!("ws://{}", listener.local_addr().unwrap());
