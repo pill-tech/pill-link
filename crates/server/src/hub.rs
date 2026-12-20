@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, Path, State};
+use axum::extract::{ConnectInfo, Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
@@ -41,10 +41,16 @@ pub(crate) fn tune(ws: WebSocketUpgrade, max_frame: usize) -> WebSocketUpgrade {
 pub(crate) async fn connect(
     State(relay): State<Arc<Relay>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    RawQuery(query): RawQuery,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    upgrade(relay, peer, &headers, ws, None)
+    upgrade(relay, peer, &headers, ws, None, takes_cards(query.as_deref()))
+}
+
+/// Whether a hub's connect query opts in to cards (`cards=1`).
+fn takes_cards(query: Option<&str>) -> bool {
+    query.is_some_and(|q| q.split('&').any(|pair| pair == pill_link_protocol::card::CARDS_QUERY))
 }
 
 /// `/v1/hub/connect/{hub_id}`: the hub names its id up front (so a relay
@@ -54,13 +60,14 @@ pub(crate) async fn connect_as(
     State(relay): State<Arc<Relay>>,
     Path(raw): Path<String>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    RawQuery(query): RawQuery,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
     let Ok(hub_id) = HubId::parse(&raw) else {
         return (StatusCode::BAD_REQUEST, "bad hub id").into_response();
     };
-    upgrade(relay, peer, &headers, ws, Some(hub_id))
+    upgrade(relay, peer, &headers, ws, Some(hub_id), takes_cards(query.as_deref()))
 }
 
 fn upgrade(
@@ -69,6 +76,7 @@ fn upgrade(
     headers: &HeaderMap,
     ws: WebSocketUpgrade,
     expected: Option<HubId>,
+    cards: bool,
 ) -> Response {
     let ip = client_ip(&relay.config, headers, peer);
     if !relay.rate_hub_connect.check(&ip) {
@@ -90,7 +98,7 @@ fn upgrade(
     tune(ws, relay.config.max_frame as usize)
         .max_message_size(max)
         .max_frame_size(max)
-        .on_upgrade(move |socket| run(relay, socket, ip, pending, expected))
+        .on_upgrade(move |socket| run(relay, socket, ip, pending, expected, cards))
 }
 
 async fn bye(socket: &mut WebSocket, limit: Duration, code: u16, reason: &str) {
@@ -141,7 +149,14 @@ async fn authenticate(
     Ok(key)
 }
 
-async fn run(relay: Arc<Relay>, mut socket: WebSocket, ip: IpAddr, pending: PendingAuthGuard, expected: Option<HubId>) {
+async fn run(
+    relay: Arc<Relay>,
+    mut socket: WebSocket,
+    ip: IpAddr,
+    pending: PendingAuthGuard,
+    expected: Option<HubId>,
+    cards: bool,
+) {
     let _connection = relay.connection_guard();
     let limit = relay.config.write_timeout;
     // The whole exchange, writes included, is bounded by the auth timeout.
@@ -197,6 +212,7 @@ async fn run(relay: Arc<Relay>, mut socket: WebSocket, ip: IpAddr, pending: Pend
         relay.config.rate_stream_open,
         relay.config.max_buffer_per_hub,
     );
+    handle.cards.store(cards, Ordering::SeqCst);
     let replaced = match relay.register(handle.clone()) {
         Ok(replaced) => replaced,
         Err(RegisterError::Full) => {
@@ -453,7 +469,29 @@ fn on_frame(relay: &Arc<Relay>, handle: &Arc<HubHandle>, frame: Frame) -> Result
             Ok(())
         }
         Frame::Pong { .. } => Ok(()),
-        Frame::Open { .. } => Err("a hub does not open streams"),
+        Frame::Open { .. } | Frame::CardOpen { .. } => Err("a hub does not open streams"),
+        Frame::CardHead { stream, status, head } => {
+            let streams = handle.streams.lock().expect("streams lock");
+            let Some(slot) = streams.get(&stream) else {
+                return Ok(());
+            };
+            if !slot.card {
+                drop(streams);
+                stream_violation(relay, handle, stream, close::PROTOCOL, "a card head on a tunnel");
+                return Ok(());
+            }
+            slot.activity.store(relay.now_ms(), Ordering::Relaxed);
+            // A copy, so the queue never pins the hub's receive buffer. The
+            // queue keeps room for it on top of a window (`open_with`); a
+            // second head is the card's to refuse.
+            let head = Bytes::copy_from_slice(&head);
+            if let Err(mpsc::error::TrySendError::Full(_)) = slot.to_device.try_send(DeviceOut::CardHead(status, head))
+            {
+                drop(streams);
+                stream_violation(relay, handle, stream, close::PROTOCOL, "card head beyond the window");
+            }
+            Ok(())
+        }
     }
 }
 
@@ -497,6 +535,15 @@ fn data_to_device(relay: &Relay, handle: &HubHandle, stream: u32, payload: Bytes
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hubs_opt_in_to_cards_by_query() {
+        assert!(takes_cards(Some("cards=1")));
+        assert!(takes_cards(Some("x=2&cards=1")));
+        assert!(!takes_cards(Some("cards=0")));
+        assert!(!takes_cards(Some("cards=10")));
+        assert!(!takes_cards(None));
+    }
     use crate::config::{Config, Rate};
     use pill_link_protocol::HubId;
 
@@ -541,6 +588,7 @@ mod tests {
                         data.push((bytes, charge));
                     }
                     DeviceOut::Close(code, _) => closed = Some(code),
+                    DeviceOut::CardHead(..) => panic!("a tunnel gets no card head"),
                 }
             }
             if n < 2 {
@@ -578,6 +626,7 @@ mod tests {
             match item {
                 DeviceOut::Data(..) => frames += 1,
                 DeviceOut::Close(code, _) => closed = Some(code),
+                DeviceOut::CardHead(..) => panic!("a tunnel gets no card head"),
             }
         }
         assert_eq!(frames, fits);

@@ -13,6 +13,8 @@
 //! - [`frame`]: the binary frames that multiplex device streams over the
 //!   hub's one connection.
 //! - [`close`]: close codes shared by the relay, hubs and devices.
+//! - [`card`]: a card's plain HTTP request and answer, which a hub that
+//!   opted in answers through its connection (`/c/{hub_id}/{token}`).
 //! - [`origin`]: a relay's canonical origin, which a hub's proof is bound to.
 //! - [`push`]: a hub's signed request to wake a device through APNs or FCM
 //!   (`POST /v1/push/send`), carrying only an end-to-end encrypted envelope.
@@ -23,6 +25,7 @@
 //! for pushes).
 
 pub mod auth;
+pub mod card;
 pub mod close;
 pub mod control;
 pub mod frame;

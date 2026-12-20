@@ -44,6 +44,9 @@ counters! {
     connections_refused_total: "TCP connections dropped at accept by the per-address cap.",
     pushes_total: "Pushes a provider took.",
     pushes_refused_total: "Pushes refused: bad requests, limits, or a provider's no.",
+    cards_total: "Card requests passed to a hub.",
+    cards_refused_total: "Card requests answered by the relay itself (hub offline or busy, bad request, timeouts).",
+    card_unlocks_held_total: "Card unlocks held back by brute-force protection (429).",
 }
 
 impl Metrics {

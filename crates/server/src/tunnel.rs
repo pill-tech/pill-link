@@ -462,6 +462,11 @@ async fn write_loop(
                     let _ = send(&mut sink, limit, close_message(code, &reason)).await;
                     break WriteEnd::Closed;
                 }
+                // Never queued for a tunnel (the hub's reader refuses it).
+                Some(DeviceOut::CardHead(..)) => {
+                    let _ = send(&mut sink, limit, close_message(close::PROTOCOL, "unexpected card head")).await;
+                    break WriteEnd::Closed;
+                }
                 None => break WriteEnd::Closed,
             },
             _ = ping.tick() => {

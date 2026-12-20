@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,6 +14,7 @@ use pill_link_crypto::{
     DEFAULT_MAX_MESSAGE, HubIdentity, MAX_FRAGMENT_V2, MAX_SEALED, MIN_FRAGMENT, respond_limited, sealed_len,
 };
 use pill_link_protocol::auth::decode_challenge;
+use pill_link_protocol::card::{CARDS_QUERY, CardRequestHead};
 use pill_link_protocol::frame::data_cost;
 use pill_link_protocol::{Frame, HubId, HubMessage, Limits, PROTOCOL_VERSION, RelayMessage, close, unix_ms};
 use rand_core::{OsRng, RngCore};
@@ -21,6 +23,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
+use crate::card::{CardReply, CardRequest};
 use crate::stream::SecureStream;
 use crate::transport::{FrameRx, FrameTx, HubStream, Incoming};
 use crate::url::relay_origin;
@@ -69,6 +72,13 @@ pub struct HubOptions {
     pub replaced_reset_after: Duration,
     /// How long [`serve`] waits after being taken over before trying again.
     pub replaced_backoff: Duration,
+    /// Whether the hub takes card requests (`/c/{hub_id}/{token}`): it
+    /// dials with `?cards=1`, and must answer each one
+    /// ([`HubConnection::accept_card`], or [`serve_with_cards`]). Off by
+    /// default.
+    pub cards: bool,
+    /// Card requests passed on but not yet accepted; more are turned away.
+    pub card_backlog: usize,
 }
 
 impl Default for HubOptions {
@@ -83,6 +93,8 @@ impl Default for HubOptions {
             stop_after_replaced: 3,
             replaced_reset_after: Duration::from_secs(300),
             replaced_backoff: Duration::from_secs(15),
+            cards: false,
+            card_backlog: 64,
         }
     }
 }
@@ -221,6 +233,7 @@ impl Shared {
 pub struct HubConnection {
     welcome: Welcome,
     incoming: mpsc::Receiver<PendingStream>,
+    cards: Option<mpsc::Receiver<CardRequest>>,
     ended: watch::Receiver<Option<Disconnect>>,
     stop: Option<oneshot::Sender<()>>,
 }
@@ -239,7 +252,10 @@ impl HubConnection {
         options: HubOptions,
     ) -> Result<Self, ClientError> {
         tls_init();
-        let url = hub_connect_url(relay, &identity.hub_id())?;
+        let mut url = hub_connect_url(relay, &identity.hub_id())?;
+        if options.cards {
+            url = format!("{url}?{CARDS_QUERY}");
+        }
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_WS_MESSAGE))
             .max_frame_size(Some(MAX_WS_MESSAGE));
@@ -333,6 +349,12 @@ impl HubConnection {
             ended: ended_tx.clone(),
         });
         let (incoming_tx, incoming) = mpsc::channel(options.accept_backlog.max(1));
+        let (cards_tx, cards) = if options.cards {
+            let (tx, rx) = mpsc::channel(options.card_backlog.max(1));
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         let (stop, stop_rx) = oneshot::channel();
         let base = Instant::now();
         let last_seen = Arc::new(AtomicU64::new(0));
@@ -355,6 +377,7 @@ impl HubConnection {
         let reader = Reader {
             shared,
             incoming: incoming_tx,
+            cards: cards_tx,
             identity,
             options,
             recv_window: u64::from(welcome.limits.window),
@@ -368,6 +391,7 @@ impl HubConnection {
         Ok(Self {
             welcome,
             incoming,
+            cards,
             ended,
             stop: Some(stop),
         })
@@ -382,6 +406,25 @@ impl HubConnection {
     /// ended ([`disconnect`](Self::disconnect) says why).
     pub async fn accept(&mut self) -> Option<PendingStream> {
         self.incoming.recv().await
+    }
+
+    /// The next card request, or `None` once the connection ended (or at
+    /// once, when the hub did not opt in with [`HubOptions::cards`]).
+    pub async fn accept_card(&mut self) -> Option<CardRequest> {
+        self.cards.as_mut()?.recv().await
+    }
+
+    /// The next stream or card request, whichever comes first (cards only
+    /// while `cards`). `None` once the connection ended.
+    async fn next_any(&mut self, cards: bool) -> Option<Accepted> {
+        let incoming = &mut self.incoming;
+        match (self.cards.as_mut(), cards) {
+            (Some(queue), true) => tokio::select! {
+                pending = incoming.recv() => pending.map(Accepted::Stream),
+                request = queue.recv() => Some(request.map_or(Accepted::CardsDone, Accepted::Card)),
+            },
+            _ => incoming.recv().await.map(Accepted::Stream),
+        }
     }
 
     /// Why the connection ended, once it has.
@@ -556,6 +599,8 @@ async fn write_loop<S>(
 struct Reader {
     shared: Arc<Shared>,
     incoming: mpsc::Sender<PendingStream>,
+    /// Where card requests go; `None` when the hub takes none.
+    cards: Option<mpsc::Sender<CardRequest>>,
     identity: Arc<HubIdentity>,
     options: HubOptions,
     recv_window: u64,
@@ -667,10 +712,23 @@ impl Reader {
                 Ok(())
             }
             Frame::Pong { .. } => Ok(()),
+            Frame::CardOpen {
+                stream,
+                window,
+                head,
+                body,
+            } => self.card_open(stream, window, &head, body),
+            Frame::CardHead { .. } => Err("a relay does not answer cards"),
         }
     }
 
-    fn open(&self, stream: u32, window: u32) -> Result<(), &'static str> {
+    /// Registers a stream the relay opened, with `window` of credit toward
+    /// it. Errors when the relay breaks its own stream rules.
+    fn register(
+        &self,
+        stream: u32,
+        window: u32,
+    ) -> Result<(Arc<HubStream>, mpsc::UnboundedReceiver<Incoming>), &'static str> {
         let (tx, rx) = mpsc::unbounded_channel();
         let credit = Arc::new(Semaphore::new(window as usize));
         let pending = Arc::new(AtomicU64::new(0));
@@ -702,6 +760,49 @@ impl Reader {
             closed,
             credit_timeout: self.options.credit_timeout,
         });
+        Ok((handle, rx))
+    }
+
+    /// A card request: handed to the hub's card queue, or turned away.
+    fn card_open(&self, stream: u32, window: u32, head: &[u8], body: Bytes) -> Result<(), &'static str> {
+        let Some(cards) = &self.cards else {
+            // The relay should never have sent it: the stream goes, the
+            // connection stays.
+            self.shared.send(Frame::Close {
+                stream,
+                code: close::PROTOCOL,
+                reason: "this hub takes no cards".into(),
+            });
+            return Ok(());
+        };
+        let (handle, _rx) = self.register(stream, window)?;
+        let reply = CardReply::new(handle.clone(), self.max_frame, window);
+        let Ok(head) = serde_json::from_slice::<CardRequestHead>(head) else {
+            reply.abort("bad card request head");
+            return Ok(());
+        };
+        let request = CardRequest {
+            head,
+            body: Bytes::copy_from_slice(&body),
+            reply,
+        };
+        match cards.try_send(request) {
+            Ok(()) => {}
+            // Dropping the request aborts its reply (4029 here, said first).
+            Err(TrySendError::Full(request)) => {
+                handle.close_now(close::LIMIT, "the hub is busy");
+                drop(request);
+            }
+            Err(TrySendError::Closed(request)) => {
+                handle.close_now(close::HUB_GONE, "the hub is not accepting cards");
+                drop(request);
+            }
+        }
+        Ok(())
+    }
+
+    fn open(&self, stream: u32, window: u32) -> Result<(), &'static str> {
+        let (handle, rx) = self.register(stream, window)?;
         let pending = PendingStream {
             id: stream,
             tx: FrameTx::Hub(handle.clone()),
@@ -846,8 +947,56 @@ pub async fn serve<F, Fut>(
     relay: &str,
     identity: Arc<HubIdentity>,
     options: HubOptions,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
     handler: F,
+) -> ServeEnd
+where
+    F: Fn(SecureStream) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    serve_inner(relay, identity, options, shutdown, Arc::new(handler), None).await
+}
+
+/// What [`HubConnection::next_any`] took.
+enum Accepted {
+    Stream(PendingStream),
+    Card(CardRequest),
+    /// The card queue ended (the connection is ending).
+    CardsDone,
+}
+
+/// What [`serve_with_cards`] runs for each card request.
+type CardHandler = Arc<dyn Fn(CardRequest) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+/// [`serve`], also taking card requests (`/c/{hub_id}/{token}`, with
+/// [`HubOptions::cards`] turned on): `cards` runs on each, and must answer
+/// it through [`CardRequest::reply`].
+pub async fn serve_with_cards<F, Fut, C, CFut>(
+    relay: &str,
+    identity: Arc<HubIdentity>,
+    mut options: HubOptions,
+    shutdown: watch::Receiver<bool>,
+    handler: F,
+    cards: C,
+) -> ServeEnd
+where
+    F: Fn(SecureStream) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+    C: Fn(CardRequest) -> CFut + Send + Sync + 'static,
+    CFut: Future<Output = ()> + Send + 'static,
+{
+    options.cards = true;
+    let cards: CardHandler = Arc::new(move |request| Box::pin(cards(request)));
+    serve_inner(relay, identity, options, shutdown, Arc::new(handler), Some(cards)).await
+}
+
+async fn serve_inner<F, Fut>(
+    relay: &str,
+    identity: Arc<HubIdentity>,
+    options: HubOptions,
+    mut shutdown: watch::Receiver<bool>,
+    handler: Arc<F>,
+    cards: Option<CardHandler>,
 ) -> ServeEnd
 where
     F: Fn(SecureStream) -> Fut + Send + Sync + 'static,
@@ -855,7 +1004,6 @@ where
 {
     const MIN: Duration = Duration::from_millis(250);
     const MAX: Duration = Duration::from_secs(30);
-    let handler = Arc::new(handler);
     let stop_after_replaced = options.stop_after_replaced.max(1);
     let mut replaced = 0u32;
     let mut backoff = MIN;
@@ -871,10 +1019,12 @@ where
             Ok(mut connection) => {
                 let since = Instant::now();
                 tracing::info!(hub = connection.welcome().hub_id.short(), "hub connected to the relay");
+                // Cards are waited for only while their queue may still yield.
+                let mut taking_cards = cards.is_some() && options.cards;
                 loop {
                     tokio::select! {
-                        pending = connection.accept() => match pending {
-                            Some(pending) => {
+                        next = connection.next_any(taking_cards) => match next {
+                            Some(Accepted::Stream(pending)) => {
                                 let handler = handler.clone();
                                 tokio::spawn(async move {
                                     match pending.handshake().await {
@@ -883,6 +1033,12 @@ where
                                     }
                                 });
                             }
+                            Some(Accepted::Card(request)) => {
+                                if let Some(cards) = &cards {
+                                    tokio::spawn(cards(request));
+                                }
+                            }
+                            Some(Accepted::CardsDone) => taking_cards = false,
                             None => break,
                         },
                         _ = shutdown.changed() => {

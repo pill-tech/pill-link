@@ -227,6 +227,7 @@ All settings come from environment variables; `pill-link --help` lists them, and
 | `PILL_LINK_PUBLIC_URL` | required beyond loopback | this relay's origin: signed by hubs, and used for links it hands out |
 | `PILL_LINK_APP_URL` | unset (shows a short page) | where `/pair/{hub_id}` sends browsers, and `/secret/{hub_id}` to its `/secret` (no `#` fragment) |
 | `PILL_LINK_SECRETS_URL` | unset (`PILL_LINK_APP_URL/secret`) | where `/secret/{hub_id}` sends browsers first, as `<url>/{hub_id}?relay=…` (no `#` fragment) |
+| `PILL_LINK_CARDS_ORIGIN` | unset (cards on the relay's own origin) | the origin cards (`/c/{hub_id}/{token}`) are served on, such as `https://cards.pill.link`: other hosts 308 there, and it answers nothing but cards and `/healthz` |
 | `PILL_LINK_CLIENT_IP_HEADER` | unset (peer address) | client address header from a trusted proxy, such as `fly-client-ip` |
 | `PILL_LINK_METRICS_TOKEN` | unset (`/metrics` off) | bearer token for Prometheus `/metrics` (16+ characters) |
 | `PILL_LINK_MAX_FRAME` | `17408` | largest frame payload, in bytes (17408 to 1048576) |
@@ -248,6 +249,7 @@ All settings come from environment variables; `pill-link --help` lists them, and
 | `PILL_LINK_RATE_HUB_TAKEOVER` | `12/6` | reconnects per minute per hub |
 | `PILL_LINK_RATE_STATUS` | `60/20` | status lookups per minute per address |
 | `PILL_LINK_RATE_SECRET` | `60/20` | secret links opened per minute per address |
+| `PILL_LINK_RATE_CARD` | `60/60` | card requests (`/c/…`) per minute per address, counted before the hub id is read |
 | `PILL_LINK_RATE_STREAM_OPEN` | `600/120` | new streams per minute per address per hub; a hub takes ten times that from all addresses |
 | `PILL_LINK_HSTS_INCLUDE_SUBDOMAINS` | `0` | `1` adds `includeSubDomains` to `Strict-Transport-Security` |
 | `PILL_LINK_SHUTDOWN_GRACE_SECS` | `10` | time connections get to close on SIGTERM |
@@ -261,6 +263,7 @@ All settings come from environment variables; `pill-link --help` lists them, and
 | `GET /v1/hub/{hub_id}/status` | `{"online":bool}`, rate-limited |
 | `GET /pair/{hub_id}` | where pairing links land (the `#k=…&t=…` fragment never reaches the relay) |
 | `GET /secret/{hub_id}` | where secret-intake links land: 303 to the secret form, no-store, strict CSP, rate-limited (the fragment never reaches the relay; never claimed by the mobile apps) |
+| `GET`/`HEAD`/`POST /c/{hub_id}/{token}[/…]` | cards: plain HTTP a hub that opted in answers through its connection (not end-to-end encrypted: cards are public links), sandboxed CSP, brute-force protection on `/unlock`, a static 503 when the hub is offline ([`docs/protocol.md`](docs/protocol.md#cards-chub_idtoken)) |
 | `GET /metrics` | Prometheus text, with the bearer token only |
 | `WS /v1/hub/connect/{hub_id}` | hubs (the legacy `/v1/hub/connect` still works here, for older hubs) |
 | `WS /v1/tunnel/{hub_id}` | screens and nodes |

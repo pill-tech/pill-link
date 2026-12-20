@@ -1,4 +1,5 @@
 //! Plain HTTP: health, hub status, pairing and secret-intake links, metrics.
+//! Cards are in `card.rs`.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -273,11 +274,16 @@ fn hsts(config: &Config) -> HeaderValue {
 /// Headers on every answer.
 pub(crate) async fn security_headers(State(relay): State<Arc<Relay>>, request: Request, next: Next) -> Response {
     let https = over_https(&relay.config, request.headers());
+    // A card's own `frame-ancestors` lets the Pill app frame it: no
+    // `X-Frame-Options`, which would forbid that in older browsers.
+    let card = request.uri().path().starts_with("/c/");
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
-    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    if !card {
+        headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    }
     if https {
         headers.insert(header::STRICT_TRANSPORT_SECURITY, hsts(&relay.config));
     }
