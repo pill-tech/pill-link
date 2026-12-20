@@ -47,7 +47,6 @@ import {
   type GuardLockChange,
   type GuardRecord,
   MAX_CARD_RESPONSE,
-  MAX_CARDS_PER_HUB,
   asGuardRecord,
   busyPage,
   cardAnswerHeaders,
@@ -65,6 +64,8 @@ import {
   guardWait,
   isBodyless,
   isCardStatus,
+  maxCardsPerHub,
+  newGuardRecord,
   offlinePage,
   tooManyAttempts,
 } from "./card.ts";
@@ -107,10 +108,16 @@ export interface Env {
   CARD_LIMITER?: RateLimit;
   /**
    * Where cards are served (`https://cards.pill.link`): `/c/…` elsewhere is a
-   * 308 there, and that host answers only cards and `/healthz`. Unset: the
-   * relay's own origin serves them (still sandboxed).
+   * 308 there, and that host answers only cards and `/healthz`. Unset: no
+   * cards at all (404), unless PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN opts in.
    */
   PILL_LINK_CARDS_ORIGIN?: string;
+  /**
+   * `1` or `true`: serve cards on the relay's own origin when no cards origin
+   * is set (a self-hosted relay; still sandboxed). Unset: `/c/…` is a 404 that
+   * wakes no hub.
+   */
+  PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN?: string;
   /**
    * Optional zero-knowledge metrics (src/metrics.ts): a Workers Analytics
    * Engine dataset and the secret pepper of hub cohort hashes. Both or
@@ -493,6 +500,21 @@ export const CARD_DRAIN_TIMEOUT_MS = 30_000;
 export const CARD_LIFETIME_MS = 300_000;
 /** Where the earliest time a card's guard record may be forgotten is kept, for the alarm (never a recurring timer). */
 export const GUARD_SWEEP_KEY = "cg-sweep";
+/**
+ * A sweep pass still under way: where it stopped (the last key it read) and the earliest expiry it has seen so far,
+ * so the next alarm resumes there instead of starting over, and the pass ends armed for its earliest expiry.
+ */
+export const GUARD_PASS_KEY = "cg-pass";
+/** How many guard records this hub's object holds (kept on every create and delete, recounted by each full sweep). */
+export const GUARD_COUNT_KEY = "cg-count";
+/**
+ * The most guard records one hub's object stores, as the Rust relay's 1,000 cards per hub. Past it a new card's
+ * unlocks are still guarded, in memory only (see `memGuards`), never refused: only fails on this hub's own real
+ * protected cards ever create records that last, so only this hub can fill its own.
+ */
+export const GUARD_MAX_RECORDS = 1000;
+/** The most cards guarded in memory only, past GUARD_MAX_RECORDS (oldest forgotten first). */
+export const GUARD_MAX_MEMORY = 1000;
 /** Guard records read per page of a sweep, pages per alarm, and how soon the next alarm comes when more are left. */
 export const GUARD_SWEEP_PAGE = 128;
 export const GUARD_SWEEP_PAGES = 16;
@@ -529,7 +551,7 @@ type CardStream = {
   complete: boolean;
   ended: boolean;
   /** An unlock charged to the brute-force guard, settled by the hub's head. */
-  guard: { key: string; tiers: AddressTier[]; at: number; locks: GuardLockChange[] } | null;
+  guard: { key: string; tiers: AddressTier[]; at: number; locks: GuardLockChange[]; mem: boolean } | null;
 };
 
 /** The reason a stream past its hub's fair-use bucket is closed with (4029). */
@@ -653,6 +675,8 @@ export class HubRelay extends DurableObject<Env> {
   private readonly liveCards = new Set<CardStream>();
   /** The guard's storage reads and writes, one after another: parallel unlocks never read a stale record. */
   private guardChain: Promise<unknown> = Promise.resolve();
+  /** Guard records past GUARD_MAX_RECORDS, in memory only (lost to a hibernation; never refused an unlock for it). */
+  private readonly memGuards = new Map<string, GuardRecord>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -1875,17 +1899,17 @@ export class HubRelay extends DurableObject<Env> {
       const key = await guardKey(first.att.id, head.token);
       const charged = await this.guarded(async () => {
         const now = Date.now();
-        const record = asGuardRecord(await this.ctx.storage.get<unknown>(key));
+        const { record, stored, mem } = await this.loadGuard(key);
         guardPrune(record, now);
         const wait = guardWait(record, tiers, now);
-        if (wait > 0) return { wait, at: now, locks: [] };
+        if (wait > 0) return { wait, at: now, locks: [], mem };
         const locks = guardCharge(record, tiers, now);
-        await this.saveGuard(key, record);
-        return { wait: 0, at: now, locks };
+        await this.saveGuard(key, record, stored, mem);
+        return { wait: 0, at: now, locks, mem };
       });
       // Held back at the edge: the hub never sees it.
       if (charged.wait > 0) return tooManyAttempts(env, charged.wait);
-      guard = { key, tiers, at: charged.at, locks: charged.locks };
+      guard = { key, tiers, at: charged.at, locks: charged.locks, mem: charged.mem };
     }
 
     // The hub may have gone, or filled up, while the guard was read.
@@ -1931,12 +1955,13 @@ export class HubRelay extends DurableObject<Env> {
   }
 
   /**
-   * Whether the hub has no room for another card: 64 at once, and never past its stream cap with its tunnels. A card
+   * Whether the hub has no room for another card: 64 at once and never more than a quarter of its stream cap (`maxCardsPerHub`), and never past its stream cap with its tunnels. A card
    * counts until its caller has read the last of it (`liveCards`), not only until the hub's Close.
    */
   private cardsFull(): boolean {
     return (
-      this.liveCards.size >= MAX_CARDS_PER_HUB || this.openDevices().length + this.liveCards.size >= this.cfg.maxStreams
+      this.liveCards.size >= maxCardsPerHub(this.cfg.maxStreams) ||
+      this.openDevices().length + this.liveCards.size >= this.cfg.maxStreams
     );
   }
 
@@ -1947,14 +1972,64 @@ export class HubRelay extends DurableObject<Env> {
     return run;
   }
 
-  /** Writes a card's guard record (or deletes it, empty), and makes sure the alarm will sweep it once it expires. */
-  private async saveGuard(key: string, record: GuardRecord): Promise<void> {
+  /**
+   * A card's guard record: from storage (`stored`), or, past GUARD_MAX_RECORDS, from memory (`mem`), or a fresh one,
+   * kept in memory when this object already stores as many records as it may.
+   */
+  private async loadGuard(key: string): Promise<{ record: GuardRecord; stored: boolean; mem: boolean }> {
+    const inMemory = this.memGuards.get(key);
+    if (inMemory) return { record: inMemory, stored: false, mem: true };
+    const value = await this.ctx.storage.get<unknown>(key);
+    if (value !== undefined) return { record: asGuardRecord(value), stored: true, mem: false };
+    const count = await this.guardCount();
+    return { record: newGuardRecord(), stored: false, mem: count >= GUARD_MAX_RECORDS };
+  }
+
+  private async guardCount(): Promise<number> {
+    const count = await this.ctx.storage.get<unknown>(GUARD_COUNT_KEY);
+    return typeof count === "number" && Number.isInteger(count) && count >= 0 ? count : 0;
+  }
+
+  /** Keeps the record count; none left leaves no key behind. */
+  private async setGuardCount(count: number): Promise<void> {
+    if (count > 0) await this.ctx.storage.put(GUARD_COUNT_KEY, count);
+    else await this.ctx.storage.delete(GUARD_COUNT_KEY);
+  }
+
+  private async addGuardCount(delta: number): Promise<void> {
+    await this.setGuardCount(Math.max(0, (await this.guardCount()) + delta));
+  }
+
+  /**
+   * Writes a card's guard record (or deletes it, empty), and makes sure the alarm will sweep it once it expires.
+   * `stored`: it was read from storage; `mem`: it lives in memory only (the object is at GUARD_MAX_RECORDS).
+   */
+  private async saveGuard(key: string, record: GuardRecord, stored: boolean, mem: boolean): Promise<void> {
+    if (mem) {
+      this.memGuards.delete(key);
+      if (guardEmpty(record)) return;
+      if (this.memGuards.size >= GUARD_MAX_MEMORY) {
+        const oldest = this.memGuards.keys().next().value;
+        if (oldest !== undefined) this.memGuards.delete(oldest);
+      }
+      this.memGuards.set(key, record);
+      return;
+    }
     if (guardEmpty(record)) {
-      await this.ctx.storage.delete(key);
+      if (stored) {
+        await this.ctx.storage.delete(key);
+        await this.addGuardCount(-1);
+      }
       return;
     }
     await this.ctx.storage.put(key, record);
+    if (!stored) await this.addGuardCount(1);
     const expiry = guardExpiry(record);
+    // A pass under way that has already gone past this key must still see its expiry when it ends.
+    const pass = asSweepPass(await this.ctx.storage.get<unknown>(GUARD_PASS_KEY));
+    if (pass && (pass.earliest === null || expiry < pass.earliest)) {
+      await this.ctx.storage.put(GUARD_PASS_KEY, { ...pass, earliest: expiry });
+    }
     const sweep = await this.ctx.storage.get<unknown>(GUARD_SWEEP_KEY);
     if (typeof sweep !== "number" || expiry < sweep) {
       await this.ctx.storage.put(GUARD_SWEEP_KEY, expiry);
@@ -1967,52 +2042,79 @@ export class HubRelay extends DurableObject<Env> {
     if (verdict === "fail") return;
     this.untilDone(
       this.guarded(async () => {
-        const record = asGuardRecord(await this.ctx.storage.get<unknown>(guard.key));
         const now = Date.now();
+        if (guard.mem) {
+          const record = this.memGuards.get(guard.key);
+          if (!record) return;
+          guardSettle(record, guard.tiers, guard.at, verdict, guard.locks, now);
+          guardPrune(record, now);
+          await this.saveGuard(guard.key, record, false, true);
+          return;
+        }
+        const value = await this.ctx.storage.get<unknown>(guard.key);
+        if (value === undefined) return;
+        const record = asGuardRecord(value);
         guardSettle(record, guard.tiers, guard.at, verdict, guard.locks, now);
         guardPrune(record, now);
-        await this.saveGuard(guard.key, record);
+        await this.saveGuard(guard.key, record, true, false);
       }),
     );
   }
 
   /**
    * Deletes guard records nothing in them still matters for, once the earliest is due; keeps the time of the next.
-   * One-shot, on the alarm: an idle hub with no unlocks costs nothing.
+   * One-shot, on the alarm: an idle hub with no unlocks costs nothing. A page at a time (no sweep ever holds every
+   * record in memory), at most GUARD_SWEEP_PAGES pages per alarm. A pass that has more to read keeps where it stopped
+   * and the earliest expiry so far (GUARD_PASS_KEY), and the next alarm comes soon and resumes there; a finished pass
+   * forgets its cursor, recounts the records, and arms for the earliest expiry it saw. Only records the sweep changed
+   * are written back.
    */
   private async sweepGuards(now: number): Promise<void> {
     const due = await this.ctx.storage.get<unknown>(GUARD_SWEEP_KEY);
     if (typeof due !== "number" || due - now > ALARM_SLACK_MS) return;
     await this.guarded(async () => {
-      let next: number | null = null;
-      // A page at a time, so no sweep ever holds every record in memory; at most GUARD_SWEEP_PAGES pages per alarm,
-      // and the next alarm comes soon when more are left.
-      let startAfter: string | undefined;
+      const resumed = asSweepPass(await this.ctx.storage.get<unknown>(GUARD_PASS_KEY));
+      let cursor = resumed?.cursor;
+      let earliest = resumed?.earliest ?? null;
+      let alive = resumed?.alive ?? 0;
       let more = false;
       for (let page = 0; page < GUARD_SWEEP_PAGES; page += 1) {
         const records = await this.ctx.storage.list<unknown>({
           prefix: "cg:",
           limit: GUARD_SWEEP_PAGE,
-          ...(startAfter === undefined ? {} : { startAfter }),
+          ...(cursor === undefined ? {} : { startAfter: cursor }),
         });
         for (const [key, value] of records) {
-          startAfter = key;
+          cursor = key;
           const record = asGuardRecord(value);
+          const before = JSON.stringify(record);
           guardPrune(record, now);
           if (guardEmpty(record)) {
             await this.ctx.storage.delete(key);
             continue;
           }
-          await this.ctx.storage.put(key, record);
+          alive += 1;
+          if (JSON.stringify(record) !== before) await this.ctx.storage.put(key, record);
           const expiry = guardExpiry(record);
-          next = next === null ? expiry : Math.min(next, expiry);
+          earliest = earliest === null ? expiry : Math.min(earliest, expiry);
         }
         more = records.size === GUARD_SWEEP_PAGE;
         if (!more) break;
       }
-      if (more) next = Math.min(next ?? Number.POSITIVE_INFINITY, now + GUARD_SWEEP_AGAIN_MS);
-      if (next === null) await this.ctx.storage.delete(GUARD_SWEEP_KEY);
-      else await this.ctx.storage.put(GUARD_SWEEP_KEY, Math.max(next, now + ALARM_SLACK_MS + 1));
+      // What lives in memory only is swept along.
+      for (const [key, record] of this.memGuards) {
+        guardPrune(record, now);
+        if (guardEmpty(record)) this.memGuards.delete(key);
+      }
+      if (more && cursor !== undefined) {
+        await this.ctx.storage.put(GUARD_PASS_KEY, { cursor, earliest, alive });
+        await this.ctx.storage.put(GUARD_SWEEP_KEY, now + GUARD_SWEEP_AGAIN_MS);
+        return;
+      }
+      await this.ctx.storage.delete(GUARD_PASS_KEY);
+      await this.setGuardCount(alive);
+      if (earliest === null) await this.ctx.storage.delete(GUARD_SWEEP_KEY);
+      else await this.ctx.storage.put(GUARD_SWEEP_KEY, Math.max(earliest, now + ALARM_SLACK_MS + 1));
     });
   }
 
@@ -2152,7 +2254,7 @@ export class HubRelay extends DurableObject<Env> {
 
   /**
    * The hub said the body is complete (1000): its stream is over; the caller reads what is left, still within the
-   * drain and lifetime clocks, and the card still counts against MAX_CARDS_PER_HUB until it has.
+   * drain and lifetime clocks, and the card still counts against the hub's card cap (`maxCardsPerHub`) until it has.
    */
   private cardComplete(card: CardStream): void {
     card.complete = true;
@@ -2397,4 +2499,14 @@ export class HubRelay extends DurableObject<Env> {
 function countData(att: DeviceAttachment, bytes: number): void {
   att.mf = (att.mf ?? 0) + 1;
   att.mb = (att.mb ?? 0) + bytes;
+}
+
+/** A sweep pass under way, as stored (GUARD_PASS_KEY), or null. */
+function asSweepPass(value: unknown): { cursor: string; earliest: number | null; alive: number } | null {
+  if (typeof value !== "object" || value === null) return null;
+  const pass = value as { cursor?: unknown; earliest?: unknown; alive?: unknown };
+  if (typeof pass.cursor !== "string") return null;
+  const earliest = typeof pass.earliest === "number" && Number.isFinite(pass.earliest) ? pass.earliest : null;
+  const alive = typeof pass.alive === "number" && Number.isInteger(pass.alive) && pass.alive >= 0 ? pass.alive : 0;
+  return { cursor: pass.cursor, earliest, alive };
 }

@@ -23,7 +23,9 @@
 //   GET|HEAD|POST /c/{hub_id}/{token}[/og.png|/unlock|/action|/assets/…]
 //                                  a card (src/card.ts, docs/protocol.md "Cards"): the
 //                                  hub answers over its connection (CardOpen/CardHead),
-//                                  streamed back; 429 past CARD_LIMITER (per address,
+//                                  streamed back. Only with PILL_LINK_CARDS_ORIGIN set or
+//                                  PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN=1 (else 404, no hub
+//                                  woken, no limiter spent); 429 past CARD_LIMITER (per address,
 //                                  before the id is read); 308 to PILL_LINK_CARDS_ORIGIN
 //                                  when set and not already there; 503 when the hub is
 //                                  offline; 429 + Retry-After for unlocks the brute-force
@@ -48,6 +50,7 @@ import {
   cardError,
   cardRequestHeaders,
   CARD_LIMITER_RETRY_AFTER_S,
+  cardsEnabled,
   cardsOrigin,
   encodeCardEnvelope,
   encodeRequestHead,
@@ -204,13 +207,16 @@ async function readCapped(request: Request, max: number): Promise<Uint8Array | n
  * caller's.
  */
 async function card(request: Request, env: WorkerEnv, url: URL): Promise<Response> {
+  // Cards are off unless this relay has a cards origin or opted in to serving them on its own: nothing is read,
+  // limited or woken for them then.
+  if (!cardsEnabled(env)) return cardError(env, 404, "not found");
   if (!(await allowed(env.CARD_LIMITER, request))) {
     return cardError(env, 429, "too many requests", { "Retry-After": String(CARD_LIMITER_RETRY_AFTER_S) });
   }
   // The path first: only a card path the protocol allows is ever sent on to the cards origin.
   const target = parseCardPath(url.pathname);
   if (!target) return cardError(env, 404, "not found");
-  const cards = cardsOrigin(env, request);
+  const cards = cardsOrigin(env);
   if (cards && url.host !== new URL(cards).host) {
     return cardError(env, 308, "moved to the cards origin", { Location: `${cards}${url.pathname}${url.search}` });
   }
@@ -257,7 +263,7 @@ async function route(request: Request, env: WorkerEnv, ctx: ExecutionContext): P
   const path = url.pathname;
   const parts = path.split("/");
   // The cards origin answers cards and health only: never pairing, secrets, hubs or tunnels.
-  const cards = cardsOrigin(env, request);
+  const cards = cardsOrigin(env);
   if (cards && url.host === new URL(cards).host && !isCardPath(path) && path !== "/healthz") {
     return text("not found\n", 404);
   }

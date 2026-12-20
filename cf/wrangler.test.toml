@@ -14,6 +14,8 @@ PILL_LINK_PING_INTERVAL_MS = "3000"
 PILL_LINK_IDLE_TIMEOUT_MS = "4000"
 PILL_LINK_WRITE_TIMEOUT_MS = "4000"
 PILL_LINK_MAX_STREAMS = "8"
+# Cards on the relay's own origin, for the live card tests (off by default).
+PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN = "1"
 
 [[durable_objects.bindings]]
 name = "HUB_RELAY"
