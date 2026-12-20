@@ -195,8 +195,10 @@ test("a hub that dials ?cards=1 is recorded as answering cards; one that does no
     const relay = new HubRelay(ctx, {});
     lastServer = null;
     await relay.fetch(new Request(`https://pill.link/v1/hub/connect/${HUB}${query}`, { headers: { Upgrade: "websocket" } }));
-    assert.ok(lastServer);
-    assert.equal((lastServer.deserializeAttachment() as { cd?: boolean }).cd, expected, query || "no query");
+    // Set by the fetch above (TypeScript cannot see it through the call).
+    const server = lastServer as FakeSocket | null;
+    assert.ok(server);
+    assert.equal((server.deserializeAttachment() as { cd?: boolean }).cd, expected, query || "no query");
   }
 });
 

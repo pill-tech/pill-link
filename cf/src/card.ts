@@ -336,7 +336,7 @@ export function cardAnswerHeaders(
 export function decodeAnswerHead(bytes: Uint8Array): [string, string][] | null {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes));
   } catch {
     return null;
   }

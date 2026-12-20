@@ -50,7 +50,7 @@ function limiter(success: boolean) {
   return { keys, limit: async ({ key }: { key: string }) => (keys.push(key), { success }) };
 }
 
-const base = (extra: Record<string, unknown> = {}) => ({
+const base = (extra: Record<string, unknown> = {}): Record<string, unknown> => ({
   PILL_LINK_PUBLIC_URL: "https://pill.link",
   PILL_LINK_APP_URL: APP,
   HUB_RELAY: relay(),
