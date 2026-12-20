@@ -13,7 +13,8 @@
 // tunnel opens or its status is asked, and the expiry of its takeover
 // bucket. The one timer (the pump) runs only while bytes are in flight:
 // written to a socket and not yet drained (`bufferedAmount`), or waiting for
-// the hub's credit. An authenticated hub with idle tunnels costs nothing.
+// the hub's credit. Another runs only while a socket this relay closed has
+// not answered its close. An authenticated hub with idle tunnels costs nothing.
 //
 // Backpressure, as the Rust relay. Hub → device: the hub's credit comes back
 // only as its bytes leave the device socket's buffer, so the hub never has
@@ -62,6 +63,8 @@ export interface Env {
   PILL_LINK_IDLE_TIMEOUT_MS?: string;
   PILL_LINK_WRITE_TIMEOUT_MS?: string;
   PILL_LINK_MAX_STREAMS?: string;
+  /** How long a socket this relay closed has to finish its close handshake before it is taken for dead. */
+  PILL_LINK_CLOSE_CONFIRM_MS?: string;
   /** Optional fair-use bound on the bytes one hub moves (both ways): its burst, and its sustained rate per second. */
   PILL_LINK_HUB_BYTES_BURST?: string;
   PILL_LINK_HUB_BYTES_PER_SEC?: string;
@@ -137,6 +140,8 @@ export interface Config {
   idleTimeoutMs: number;
   writeTimeoutMs: number;
   maxStreams: number;
+  /** How long a socket this relay closed has to answer its close before it is taken for dead (black-holed). */
+  closeConfirmMs: number;
   /** Fair use: the bytes one hub may move at once, and per second after (both ways, data payloads). */
   hubBytesBurst: number;
   hubBytesPerSec: number;
@@ -160,6 +165,7 @@ export function config(env: Env): Config {
     idleTimeoutMs: setting(env.PILL_LINK_IDLE_TIMEOUT_MS, 300_000, 1_000, 3_600_000),
     writeTimeoutMs: setting(env.PILL_LINK_WRITE_TIMEOUT_MS, 20_000, 1_000, 600_000),
     maxStreams: setting(env.PILL_LINK_MAX_STREAMS, 256, 1, 4096),
+    closeConfirmMs: setting(env.PILL_LINK_CLOSE_CONFIRM_MS, CLOSE_CONFIRM_MS, 100, 60_000),
     hubBytesBurst: setting(env.PILL_LINK_HUB_BYTES_BURST, HUB_BYTES_BURST, 1024 * 1024, 2 ** 40),
     hubBytesPerSec: setting(env.PILL_LINK_HUB_BYTES_PER_SEC, HUB_BYTES_PER_SEC, 64 * 1024, 2 ** 40),
   };
@@ -175,6 +181,15 @@ export function limits(cfg: Config) {
     idle_timeout_ms: cfg.idleTimeoutMs,
   };
 }
+
+/** How long a socket this relay closed has to finish its close handshake by default. */
+export const CLOSE_CONFIRM_MS = 10_000;
+/**
+ * The least time between two resets for a dead socket (`shedDeadSocket`), persisted, so a socket that keeps dying
+ * can never reset the object in a loop, nor spend its hub's takeover bucket on reconnects.
+ */
+export const SHED_COOLDOWN_MS = 60_000;
+const SHED_KEY = "shed";
 
 /** How long a hub has to answer its challenge. */
 export const AUTH_TIMEOUT_MS = 10_000;
@@ -416,11 +431,25 @@ function attachment(ws: WebSocket): Attachment | null {
   return (ws.deserializeAttachment() as Attachment | null) ?? null;
 }
 
-function safeClose(ws: WebSocket, code: number, reason: string): void {
+/** Closes `ws`: whether a close was started (false when it was already closed). */
+function safeClose(ws: WebSocket, code: number, reason: string): boolean {
   try {
     ws.close(sendable(code), sanitizeReason(reason));
+    return true;
   } catch {
     // Already closed.
+    return false;
+  }
+}
+
+/** WebSocket.CLOSED: both close frames went, the handshake is over. */
+const CLOSED = 3;
+
+function isClosed(ws: WebSocket): boolean {
+  try {
+    return ws.readyState === CLOSED;
+  } catch {
+    return false;
   }
 }
 
@@ -489,6 +518,20 @@ export class HubRelay extends DurableObject<Env> {
   private readonly atts = new WeakMap<WebSocket, Attachment>();
   private readonly dirty = new Set<WebSocket>();
   private flushTimer: ReturnType<typeof setTimeout> | undefined;
+  /**
+   * Sockets this relay closed whose peer has not yet answered the close, and the one timer that gives them
+   * `closeConfirmMs` to. Armed only while a close is unanswered, cleared by the last answer: a healthy close leaves
+   * nothing behind.
+   */
+  private readonly closingSockets = new Set<WebSocket>();
+  private closeWatchTimer: ReturnType<typeof setTimeout> | undefined;
+  /**
+   * A socket is known dead (a close it never answered, or a device that stopped reading) and its stuck write may be
+   * keeping this object awake: the object resets (`shedDeadSocket`) as soon as no device tunnel is open.
+   */
+  private deadSocket = false;
+  /** A reset for a dead socket is under way: a second one waits for it. */
+  private shedding = false;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -792,6 +835,7 @@ export class HubRelay extends DurableObject<Env> {
     const now = Date.now();
     const due = (at: number) => at - now <= ALARM_SLACK_MS;
     let dead: string | undefined;
+    let deadHub: WebSocket | undefined;
     for (const ws of this.ctx.getWebSockets(TAG_HUB)) {
       const att = this.att(ws);
       if (att?.r !== "hub") continue;
@@ -803,6 +847,7 @@ export class HubRelay extends DurableObject<Env> {
       } else if (att.s === "authed" && att.pr !== 0 && due(att.pr + PROBE_TIMEOUT_MS)) {
         this.bye(ws, att, CODE.HEARTBEAT_TIMEOUT, "no heartbeat", { dead: true });
         dead = "dead hub";
+        deadHub = ws;
       }
     }
     await this.forgetTakeoverIfFull(now);
@@ -813,6 +858,9 @@ export class HubRelay extends DurableObject<Env> {
     if (dead && !this.hasPeers()) {
       await this.syncStorage();
       this.resetIfNoPeers(dead);
+    } else if (deadHub) {
+      // A peer keeps the object for now: the dead hub's close is watched, and the object resets once it goes unanswered.
+      this.watchClose(deadHub);
     }
   }
 
@@ -825,11 +873,18 @@ export class HubRelay extends DurableObject<Env> {
     }
   }
 
-  /** Deletes the takeover bucket once it is full again: nothing left worth keeping about this hub. */
+  /**
+   * Deletes the takeover bucket once it is full again: nothing left worth keeping about this hub. A dead-socket
+   * reset's cooldown past its time goes too, here and only here: no alarm is ever set for it alone.
+   */
   private async forgetTakeoverIfFull(now: number): Promise<void> {
     const takeover = await this.ctx.storage.get<{ tokens: number; at: number }>(TAKEOVER_KEY);
     if (takeover && new Bucket(TAKEOVER.burst, TAKEOVER.everyMs, takeover.at, takeover.tokens).fullAt() - now <= ALARM_SLACK_MS) {
       await this.ctx.storage.delete(TAKEOVER_KEY);
+    }
+    const shed = await this.ctx.storage.get<number>(SHED_KEY);
+    if (shed !== undefined && (typeof shed !== "number" || now - shed >= SHED_COOLDOWN_MS)) {
+      await this.ctx.storage.delete(SHED_KEY);
     }
   }
 
@@ -850,15 +905,24 @@ export class HubRelay extends DurableObject<Env> {
    */
   private resetIfNoPeers(reason: string): boolean {
     if (this.hasPeers()) return false;
+    this.clearMemory();
+    return this.abortIfSupported(reason);
+  }
+
+  /** Drops every timer and what is held in memory only, before a reset. */
+  private clearMemory(): void {
     if (this.pumpTimer !== undefined) clearTimeout(this.pumpTimer);
     this.pumpTimer = undefined;
     if (this.flushTimer !== undefined) clearTimeout(this.flushTimer);
     this.flushTimer = undefined;
+    if (this.closeWatchTimer !== undefined) clearTimeout(this.closeWatchTimer);
+    this.closeWatchTimer = undefined;
+    this.closingSockets.clear();
+    this.deadSocket = false;
     this.dirty.clear();
     this.flows.clear();
     this.heldFromDevices = 0;
     this.heldToDevices = 0;
-    return this.abortIfSupported(reason);
   }
 
   private abortIfSupported(reason: string): boolean {
@@ -886,6 +950,85 @@ export class HubRelay extends DurableObject<Env> {
     const settled = work.catch(() => {});
     const state = this.ctx as { waitUntil?: (promise: Promise<unknown>) => void };
     if (typeof state.waitUntil === "function") state.waitUntil(settled);
+  }
+
+  // ------------------------------------------------------------ unanswered closes
+
+  /** Closes `ws` and watches its close (`watchClose`). */
+  private closeAndWatch(ws: WebSocket, code: number, reason: string): void {
+    if (safeClose(ws, code, reason)) this.watchClose(ws);
+  }
+
+  /**
+   * Gives a socket this relay closed `closeConfirmMs` to answer its close. One timer covers every unanswered close,
+   * armed only while there is one: a peer that answers clears it, so a healthy close costs nothing after it.
+   */
+  private watchClose(ws: WebSocket): void {
+    if (isClosed(ws)) return;
+    this.closingSockets.add(ws);
+    this.closeWatchTimer ??= setTimeout(() => this.closeWatchExpired(), this.cfg.closeConfirmMs);
+  }
+
+  /** `ws` finished its close (or broke): no longer watched, and the timer goes with the last one. */
+  private closeAnswered(ws: WebSocket): void {
+    if (!this.closingSockets.delete(ws)) return;
+    if (this.closingSockets.size === 0 && this.closeWatchTimer !== undefined) {
+      clearTimeout(this.closeWatchTimer);
+      this.closeWatchTimer = undefined;
+    }
+  }
+
+  /**
+   * A close still unanswered after `closeConfirmMs`: its peer is black-holed, and the close frame queued on it keeps
+   * this object awake until TCP gives up (8 to 15 minutes). The object resets once no device tunnel is open.
+   */
+  private closeWatchExpired(): void {
+    this.closeWatchTimer = undefined;
+    for (const ws of this.closingSockets) if (isClosed(ws)) this.closingSockets.delete(ws);
+    if (this.closingSockets.size === 0) return;
+    this.closingSockets.clear();
+    this.deadSocket = true;
+    this.shedIfDrained("dead socket close timeout");
+  }
+
+  /** With a dead socket known and no device tunnel left open: the reset, out of the current event. */
+  private shedIfDrained(reason = "deferred dead socket shed"): void {
+    if (this.deadSocket && !this.shedding && this.openDevices().length === 0) this.untilDone(this.shedDeadSocket(reason));
+  }
+
+  /**
+   * Resets the object (`ctx.abort`) for a dead socket's stuck write, so it stops keeping the object awake. Never while
+   * a device tunnel is open (it would lose its transfer): it waits for the last one to close. An authenticated hub is
+   * dropped with it and reconnects, so this is done at most once per SHED_COOLDOWN_MS (persisted). The alarm is set to
+   * what is still due and made durable first; nothing runs after the abort.
+   */
+  private async shedDeadSocket(reason: string): Promise<void> {
+    if (this.shedding || this.openDevices().length > 0) return;
+    this.shedding = true;
+    try {
+      const now = Date.now();
+      const last = await this.ctx.storage.get<number>(SHED_KEY);
+      if (typeof last === "number" && now - last < SHED_COOLDOWN_MS) {
+        // Reset not long ago: this socket is left to the runtime rather than reset again, and further closes do not
+        // retry it until another dead socket is found.
+        this.deadSocket = false;
+        return;
+      }
+      if (this.openDevices().length > 0) return;
+      const hub = this.hub();
+      // Its offline point first, so the metrics balance; written while storage is awaited below.
+      if (hub && this.metrics) this.quietly(() => this.hubOffline(hub.ws));
+      await this.ctx.storage.put(SHED_KEY, now);
+      await this.forgetTakeoverIfFull(now);
+      await this.rearm();
+      await this.syncStorage();
+      // A tunnel opened while storage was awaited keeps the object: the reset waits for it to close.
+      if (this.openDevices().length > 0) return;
+      this.clearMemory();
+      this.abortIfSupported(reason);
+    } finally {
+      this.shedding = false;
+    }
   }
 
   /** Sets the alarm to the next deadline still ahead, or clears it. */
@@ -953,6 +1096,8 @@ export class HubRelay extends DurableObject<Env> {
     const replaced = old !== null && old.ws !== ws;
     if (old && replaced) {
       this.bye(old.ws, old.att, CODE.REPLACED, "replaced by a newer connection of this hub");
+      // Often the very socket that died: if its close goes unanswered, the object resets once no tunnel is open.
+      this.watchClose(old.ws);
     }
     current.s = "authed";
     current.hd = Date.now();
@@ -1013,7 +1158,7 @@ export class HubRelay extends DurableObject<Env> {
         const device = this.device(frame.stream);
         if (device) {
           this.endDevice(device.ws, device.att);
-          safeClose(device.ws, sendable(frame.code), sanitizeReason(frame.reason));
+          this.closeAndWatch(device.ws, sendable(frame.code), sanitizeReason(frame.reason));
         }
         return;
       }
@@ -1254,6 +1399,8 @@ export class HubRelay extends DurableObject<Env> {
           this.hubBuffered = 0;
           this.hubProgressAt = now;
           this.flushIfIdle();
+          // A successor still authenticating keeps the object for now: the reset waits for the close to go unanswered.
+          if (this.hasPeers()) this.watchClose(hub.ws);
           this.untilDone(this.afterDeadSocket(reason));
           return;
         }
@@ -1302,16 +1449,19 @@ export class HubRelay extends DurableObject<Env> {
 
   /**
    * A device that has drained nothing for the write timeout (4008): its stream ends, the hub is told (Close), and
-   * nothing more is sent to the device. With a hub on, the device gets its close code. With none, its socket is left to
-   * the runtime (a close queued behind what it never read would keep this object awake until TCP gives up), and the
-   * object resets once no peer is left.
+   * nothing more is sent to the device. Its socket is dead, and what was written to it keeps this object awake until
+   * TCP gives up. With a hub on and no other tunnel open, the object resets at once (`shedDeadSocket`): no close is
+   * queued behind what it never read. With other tunnels open, the device gets its close code and the reset waits
+   * for the last of them to close. With no hub, the object resets once no peer is left.
    */
   private stalledDevice(stream: number, ws: WebSocket, att: DeviceAttachment, reason: string): void {
     this.endDevice(ws, att);
+    this.deadSocket = true;
     const hub = this.hub();
     if (hub) {
-      safeClose(ws, CODE.IDLE_TIMEOUT, reason);
       safeSend(hub.ws, encode({ kind: "close", stream, code: CODE.IDLE_TIMEOUT, reason }));
+      if (this.openDevices().length === 0) this.untilDone(this.shedDeadSocket(reason));
+      else safeClose(ws, CODE.IDLE_TIMEOUT, reason);
     } else {
       this.untilDone(this.afterDeadSocket(reason));
     }
@@ -1384,6 +1534,8 @@ export class HubRelay extends DurableObject<Env> {
     this.save(ws, att);
     this.dropFlow(att.id);
     if (this.metrics) this.quietly(() => this.tunnelClosed(att, hubGone));
+    // The last tunnel closed while a dead socket waits for the reset.
+    this.shedIfDrained();
   }
 
   /** Ends a stream on both sides: the hub gets Close, the device the close code. */
@@ -1391,7 +1543,7 @@ export class HubRelay extends DurableObject<Env> {
     const device = this.device(stream);
     if (!device) return;
     this.endDevice(device.ws, device.att);
-    safeClose(device.ws, code, reason);
+    this.closeAndWatch(device.ws, code, reason);
     const hub = this.hub();
     if (hub) safeSend(hub.ws, encode({ kind: "close", stream, code, reason }));
   }
@@ -1403,7 +1555,7 @@ export class HubRelay extends DurableObject<Env> {
     for (const { ws, att } of open) {
       active -= 1;
       this.endDevice(ws, att, { activeAfter: active });
-      safeClose(ws, code, reason);
+      this.closeAndWatch(ws, code, reason);
     }
   }
 
@@ -1438,13 +1590,17 @@ export class HubRelay extends DurableObject<Env> {
     // The close must be answered explicitly (it is a no-op once the
     // runtime has answered it itself).
     safeClose(ws, isSendable(code) ? code : CODE.NORMAL, reason);
+    this.closeAnswered(ws);
     this.gone(ws, code === 1006 ? null : code);
+    this.shedIfDrained();
     this.flushIfIdle();
   }
 
   override async webSocketError(ws: WebSocket, _error: unknown): Promise<void> {
     safeClose(ws, CODE.GOING_AWAY, "");
+    this.closeAnswered(ws);
     this.gone(ws, null);
+    this.shedIfDrained();
     this.flushIfIdle();
   }
 

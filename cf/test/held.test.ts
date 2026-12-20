@@ -257,11 +257,11 @@ test("neither budget drifts: every stream closing gives back exactly what it hel
   assert.deepEqual(held(), { from: 0, to: 0 });
 });
 
-test("8 slow downloaders in full flight (two grown to 8 MiB) and 5 uploaders at once: nobody is refused", async (t) => {
+test("8 slow downloaders in full flight (two grown to 8 MiB) and 3 uploaders with 6 MiB each unanswered: nobody is refused", async (t) => {
   const MiB = 1024 * 1024;
   const GROWN = 8 * MiB;
   const downloaders = 8;
-  const uploaders = 5;
+  const uploaders = 3;
   const { hub, devices, held, fromDevice, fromHub } = setup(t, downloaders + uploaders + 1);
   // Two streams already grew their window to 8 MiB (growth is the hub's to hand out, 12 MiB in all); six are at 2 MiB.
   for (const d of devices.slice(0, 2)) {
@@ -281,8 +281,9 @@ test("8 slow downloaders in full flight (two grown to 8 MiB) and 5 uploaders at 
   }
   assert.equal(held().to, 2 * GROWN + 6 * OPEN_WINDOW);
   assert.equal(held().to, MAX_HELD_TO_DEVICES, "eight streams in full flight: exactly the budget");
-  // Five uploaders, 3.5 MiB of 512 KiB pieces each, toward a hub whose socket fills at 8 MiB and is never read.
-  for (let k = 0; k < 7; k++) {
+  // Three uploaders, 6 MiB of 512 KiB pieces each (18 MiB), toward a hub whose socket fills at 8 MiB and is never
+  // read: the rest waits here, within the 12 MiB device budget (20 MiB in all).
+  for (let k = 0; k < 12; k++) {
     for (const d of devices.slice(downloaders, downloaders + uploaders)) await fromDevice(d, 512 * 1024);
   }
   for (const d of devices.slice(0, downloaders + uploaders)) assert.equal(d.closed, null);

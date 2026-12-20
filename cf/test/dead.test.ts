@@ -4,11 +4,17 @@
 // probe, or not reading its socket) is told nothing, and once no peer is
 // left the object resets at once: `ctx.abort(reason, { retryAlarm: false })`,
 // after its alarm is set to what is still due. A healthy peer keeps it.
+//
+// The same holds for a socket the relay closed while peers stay on: a close
+// unanswered for `closeConfirmMs`, or a device that stopped reading, resets
+// the object as soon as no device tunnel is open (never while one is), at
+// most once a minute.
 
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { type TestContext, test } from "node:test";
 
+import { authMessage, base64urlEncode, hubIdFromKeyBytes } from "../src/auth.ts";
 import { type Frame, decode, encode } from "../src/frame.ts";
 
 registerHooks({
@@ -30,14 +36,18 @@ type Relay = {
   alarm(): Promise<void>;
   webSocketMessage(ws: FakeSocket, message: string | ArrayBuffer): Promise<void>;
   webSocketClose(ws: FakeSocket, code: number, reason: string, wasClean: boolean): Promise<void>;
+  webSocketError(ws: FakeSocket, error: unknown): Promise<void>;
 };
 const relayModule = (await import(new URL("../src/hub_relay.ts", import.meta.url).href)) as {
-  HubRelay: new (ctx: unknown, env: Record<string, string>) => Relay;
+  HubRelay: new (ctx: unknown, env: Record<string, unknown>) => Relay;
   CODE: Record<string, number>;
   AUTH_TIMEOUT_MS: number;
   PROBE_TIMEOUT_MS: number;
+  CLOSE_CONFIRM_MS: number;
+  SHED_COOLDOWN_MS: number;
 };
-const { HubRelay, CODE, AUTH_TIMEOUT_MS, PROBE_TIMEOUT_MS } = relayModule;
+const { HubRelay, CODE, AUTH_TIMEOUT_MS, PROBE_TIMEOUT_MS, CLOSE_CONFIRM_MS, SHED_COOLDOWN_MS } = relayModule;
+const PEPPER = "test-pepper-0123456789abcdef-0123456789";
 
 const WRITE_TIMEOUT_MS = 1_000;
 
@@ -45,6 +55,8 @@ class FakeSocket {
   readonly tags: string[];
   readonly sent: (string | Uint8Array)[] = [];
   closed: { code: number; reason: string } | null = null;
+  /** WebSocket.OPEN; CLOSING once closed here, CLOSED once the peer answered (`answer` in setup). */
+  readyState = 1;
   unsent = 0;
   private att: unknown;
   constructor(tags: string[], att: unknown) {
@@ -60,6 +72,7 @@ class FakeSocket {
   }
   close(code: number, reason: string): void {
     this.closed ??= { code, reason };
+    if (this.readyState < 2) this.readyState = 2;
   }
   serializeAttachment(att: unknown): void {
     this.att = structuredClone(att);
@@ -78,28 +91,37 @@ class FakeSocket {
 type Event = string;
 
 /**
- * A relay over the given sockets. `abort`: whether the runtime offers `ctx.abort` (the tests' doubles of older suites
- * do not). Every storage write and the abort are logged in order.
+ * A relay over the given sockets. `abort`, `waitUntil`, `sync`: whether the runtime offers `ctx.abort`,
+ * `ctx.waitUntil` and `storage.sync` (the tests' doubles of older suites do not). `metrics`: metrics on, every point's
+ * event kept in `points`. Every storage write and the abort are logged in order.
  */
-function setup(t: TestContext, opts: { abort?: boolean; waitUntil?: boolean } = {}) {
+function setup(t: TestContext, opts: { abort?: boolean; waitUntil?: boolean; sync?: boolean; metrics?: boolean } = {}) {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
   const now = Date.now();
   const sockets: FakeSocket[] = [];
   const log: Event[] = [];
   const aborts: { reason: unknown; options: unknown }[] = [];
+  const stored = new Map<string, unknown>();
+  const storage: Record<string, unknown> = {
+    getAlarm: async () => null,
+    setAlarm: async (at: number) => void log.push(`setAlarm:${at - now}`),
+    deleteAlarm: async () => void log.push("deleteAlarm"),
+    get: async (key: string) => stored.get(key),
+    put: async (key: string, value: unknown) => {
+      stored.set(key, value);
+      log.push(`put:${key}`);
+    },
+    delete: async (key: string) => {
+      stored.delete(key);
+      log.push(`delete:${key}`);
+    },
+  };
+  if (opts.sync !== false) storage.sync = async () => void log.push("sync");
   const ctx: Record<string, unknown> = {
     getWebSockets: (tag: string) => sockets.filter((ws) => ws.tags.includes(tag)),
     setWebSocketAutoResponse: () => {},
     acceptWebSocket: () => {},
-    storage: {
-      getAlarm: async () => null,
-      setAlarm: async (at: number) => void log.push(`setAlarm:${at - now}`),
-      deleteAlarm: async () => void log.push("deleteAlarm"),
-      get: async () => undefined,
-      put: async () => {},
-      delete: async () => void log.push("delete"),
-      sync: async () => void log.push("sync"),
-    },
+    storage,
   };
   const waited: Promise<unknown>[] = [];
   if (opts.waitUntil !== false) ctx.waitUntil = (p: Promise<unknown>) => void waited.push(p);
@@ -109,10 +131,19 @@ function setup(t: TestContext, opts: { abort?: boolean; waitUntil?: boolean } = 
       aborts.push({ reason, options });
     };
   }
-  const relay = new HubRelay(ctx, { PILL_LINK_WRITE_TIMEOUT_MS: String(WRITE_TIMEOUT_MS) });
+  const points: string[] = [];
+  const env: Record<string, unknown> = { PILL_LINK_WRITE_TIMEOUT_MS: String(WRITE_TIMEOUT_MS) };
+  if (opts.metrics) {
+    env.RELAY_ANALYTICS = { writeDataPoint: (point: { blobs: string[] }) => void points.push(point.blobs[0]!) };
+    env.RELAY_METRICS_PEPPER = PEPPER;
+  }
+  const relay = new HubRelay(ctx, env);
   const internals = relay as unknown as {
     pumpTimer: unknown;
     flushTimer: unknown;
+    closeWatchTimer: unknown;
+    closingSockets: Set<unknown>;
+    deadSocket: boolean;
     dirty: Set<unknown>;
     hubBuffered: number;
     mark(ws: FakeSocket, att: unknown): void;
@@ -134,7 +165,17 @@ function setup(t: TestContext, opts: { abort?: boolean; waitUntil?: boolean } = 
   };
   /** Lets the pump's teardown (out of its timer, awaiting storage) finish. */
   const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
-  return { relay, log, aborts, waited, internals, now, addHub, addDevice, settle, tick: (ms: number) => t.mock.timers.tick(ms) };
+  /** The peer of `ws` answers the close the relay started: the handshake is over, and the runtime says so. */
+  const answer = async (ws: FakeSocket) => {
+    assert.ok(ws.closed, "the relay closed it");
+    ws.readyState = 3;
+    await relay.webSocketClose(ws, ws.closed.code, ws.closed.reason, true);
+    await settle();
+  };
+  return {
+    relay, log, aborts, waited, internals, now, stored, points, addHub, addDevice, settle, answer,
+    tick: (ms: number) => t.mock.timers.tick(ms),
+  };
 }
 
 const att = (ws: FakeSocket) => ws.deserializeAttachment() as { s: string };
@@ -251,25 +292,6 @@ test("a runtime without ctx.abort: the same teardown, no bye, nothing thrown", a
   assert.ok(!s.log.includes("abort"));
 });
 
-test("a device that stops reading, with the hub on: 4008 both sides, nothing more sent to it, no reset", async (t) => {
-  const s = setup(t);
-  const hub = s.addHub("authed");
-  const device = s.addDevice(1);
-  device.unsent = Number.MAX_SAFE_INTEGER;
-  const data = encode({ kind: "data", stream: 1, payload: new Uint8Array(16 * 1024) });
-  await s.relay.webSocketMessage(hub, data.slice().buffer as ArrayBuffer);
-  const before = device.sent.length;
-  for (let left = WRITE_TIMEOUT_MS + 400; left > 0; left -= 10) s.tick(10);
-  await s.settle();
-  assert.deepEqual(device.closed, { code: CODE.IDLE_TIMEOUT, reason: "the device is not reading" });
-  assert.equal(device.sent.length, before, "nothing sent to the stalled device");
-  assert.deepEqual(hub.frames().filter((f) => f.kind === "close"), [
-    { kind: "close", stream: 1, code: CODE.IDLE_TIMEOUT, reason: "the device is not reading" },
-  ]);
-  assert.equal(hub.closed, null);
-  assert.deepEqual(s.aborts, []);
-});
-
 test("a hub's own clean timeouts elsewhere still say bye: a refused auth is told why", async (t) => {
   const s = setup(t);
   const pending = s.addHub("pending");
@@ -301,7 +323,7 @@ test("a mark then a save in one event: nothing is left marked, so no 2 s backsto
 });
 
 test("a runtime without waitUntil or storage.sync: the hub write-timeout teardown still resets", async (t) => {
-  const s = setup(t, { waitUntil: false });
+  const s = setup(t, { waitUntil: false, sync: false });
   const hub = s.addHub("authed");
   const device = s.addDevice(1);
   hub.unsent = 16 * 1024 * 1024;
@@ -310,4 +332,231 @@ test("a runtime without waitUntil or storage.sync: the hub write-timeout teardow
   await s.settle();
   assert.deepEqual(hub.texts(), []);
   assert.equal(s.aborts.length, 1);
+  assert.ok(!s.log.includes("sync"), s.log.join());
+  assert.equal(s.waited.length, 0);
 });
+
+// ---------------------------------------------------------------- closes the relay started
+
+const closeFrame = (stream: number) =>
+  encode({ kind: "close", stream, code: 1000, reason: "done" }).slice().buffer as ArrayBuffer;
+
+/** A hub frame of `n` data bytes to `stream`. */
+const hubData = (stream: number, n: number) =>
+  encode({ kind: "data", stream, payload: new Uint8Array(n) }).slice().buffer as ArrayBuffer;
+
+/** Runs the pump past the write timeout, then lets its teardown finish. */
+async function pastWriteTimeout(s: ReturnType<typeof setup>): Promise<void> {
+  for (let left = WRITE_TIMEOUT_MS + 400; left > 0; left -= 10) s.tick(10);
+  await s.settle();
+}
+
+/** The reset happened as it must: cooldown persisted, alarm settled and made durable, then the abort. */
+function assertShed(s: ReturnType<typeof setup>, reason: string): void {
+  assert.deepEqual(s.aborts, [{ reason, options: { retryAlarm: false } }]);
+  const order = ["put:shed", "deleteAlarm", "sync", "abort"].map((e) => s.log.lastIndexOf(e));
+  assert.ok(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1]!)), s.log.join());
+  const shedAt = s.stored.get("shed");
+  assert.ok(typeof shedAt === "number" && shedAt >= s.now && shedAt <= Date.now(), String(shedAt));
+  assert.equal(s.internals.closeWatchTimer, undefined);
+  assert.equal(s.internals.closingSockets.size, 0);
+  assert.equal(s.internals.pumpTimer, undefined);
+  assert.equal(s.internals.flushTimer, undefined);
+}
+
+test("the hub closes a stream and the device answers in time: the watch is cleared, no reset", async (t) => {
+  const s = setup(t);
+  const hub = s.addHub("authed");
+  const device = s.addDevice(1);
+  await s.relay.webSocketMessage(hub, closeFrame(1));
+  assert.deepEqual(device.closed, { code: CODE.NORMAL, reason: "done" });
+  assert.notEqual(s.internals.closeWatchTimer, undefined, "the close is watched");
+  await s.answer(device);
+  assert.equal(s.internals.closeWatchTimer, undefined, "answered: no timer left to keep the object up");
+  assert.equal(s.internals.closingSockets.size, 0);
+  s.tick(CLOSE_CONFIRM_MS * 2);
+  await s.settle();
+  assert.deepEqual(s.aborts, []);
+  assert.equal(s.internals.deadSocket, false);
+  assert.ok(!s.log.includes("put:shed"), s.log.join());
+});
+
+test("the hub closes a stream and the device never answers, no other tunnel: the object resets after closeConfirmMs", async (t) => {
+  const s = setup(t, { metrics: true });
+  const hub = s.addHub("authed", { ma: s.now, mh: s.now, mf: 0, mb: 0 });
+  const device = s.addDevice(1);
+  await s.relay.webSocketMessage(hub, closeFrame(1));
+  s.tick(CLOSE_CONFIRM_MS - 1);
+  await s.settle();
+  assert.deepEqual(s.aborts, [], "within its time");
+  s.tick(1);
+  await s.settle();
+  assertShed(s, "dead socket close timeout");
+  assert.equal(device.readyState, 2, "still unanswered");
+  // The hub went with the object: its offline point is written, so the metrics balance.
+  for (let i = 0; i < 5; i++) await s.settle();
+  assert.ok(s.points.includes("hub_offline"), s.points.join());
+});
+
+test("the hub's 4013 takeover: an old socket that answers its close leaves nothing behind", async (t) => {
+  const s = setup(t);
+  const old = s.addHub("authed");
+  const fresh = await authenticate(s);
+  assert.equal(old.closed?.code, CODE.REPLACED);
+  assert.notEqual(s.internals.closeWatchTimer, undefined);
+  await s.answer(old);
+  assert.equal(s.internals.closeWatchTimer, undefined);
+  s.tick(CLOSE_CONFIRM_MS * 2);
+  await s.settle();
+  assert.deepEqual(s.aborts, []);
+  assert.equal(fresh.closed, null);
+});
+
+test("the hub's 4013 takeover: a black-holed old socket resets the object once no tunnel is open", async (t) => {
+  const s = setup(t);
+  const old = s.addHub("authed");
+  await authenticate(s);
+  assert.equal(old.closed?.code, CODE.REPLACED);
+  s.tick(CLOSE_CONFIRM_MS);
+  await s.settle();
+  assertShed(s, "dead socket close timeout");
+});
+
+test("a device that stops reading, hub on and no other tunnel: the hub is told 4008, no close queued, the object resets at once", async (t) => {
+  const s = setup(t);
+  const hub = s.addHub("authed");
+  const device = s.addDevice(1);
+  device.unsent = Number.MAX_SAFE_INTEGER;
+  await s.relay.webSocketMessage(hub, hubData(1, 16 * 1024));
+  const before = device.sent.length;
+  await pastWriteTimeout(s);
+  assert.deepEqual(hub.frames().filter((f) => f.kind === "close"), [
+    { kind: "close", stream: 1, code: CODE.IDLE_TIMEOUT, reason: "the device is not reading" },
+  ]);
+  assert.equal(device.closed, null, "no close frame queued behind what it never read");
+  assert.equal(device.sent.length, before, "nothing sent to the stalled device");
+  assert.equal(att(device).s, "done");
+  assertShed(s, "the device is not reading");
+});
+
+test("a device that stops reading while another tunnel is open: 4008 both sides, no reset until that tunnel closes", async (t) => {
+  const s = setup(t);
+  const hub = s.addHub("authed");
+  const stalled = s.addDevice(1);
+  const healthy = s.addDevice(2);
+  stalled.unsent = Number.MAX_SAFE_INTEGER;
+  await s.relay.webSocketMessage(hub, hubData(1, 16 * 1024));
+  await pastWriteTimeout(s);
+  assert.deepEqual(stalled.closed, { code: CODE.IDLE_TIMEOUT, reason: "the device is not reading" });
+  assert.deepEqual(hub.frames().filter((f) => f.kind === "close").map((f) => f.kind === "close" && f.stream), [1]);
+  s.tick(SHED_COOLDOWN_MS);
+  await s.settle();
+  assert.deepEqual(s.aborts, [], "the open tunnel is never interrupted");
+  assert.equal(healthy.closed, null);
+  assert.equal(hub.closed, null);
+  // The last tunnel closes: the reset that waited runs at once.
+  healthy.readyState = 3;
+  await s.relay.webSocketClose(healthy, 1000, "bye", true);
+  await s.settle();
+  assertShed(s, "deferred dead socket shed");
+});
+
+test("an unanswered close while another tunnel is open: no reset until that tunnel closes", async (t) => {
+  const s = setup(t);
+  const hub = s.addHub("authed");
+  s.addDevice(1);
+  const healthy = s.addDevice(2);
+  await s.relay.webSocketMessage(hub, closeFrame(1));
+  s.tick(CLOSE_CONFIRM_MS);
+  await s.settle();
+  assert.equal(s.internals.deadSocket, true);
+  assert.deepEqual(s.aborts, []);
+  assert.equal(healthy.closed, null);
+  // The hub ends the healthy tunnel too: the last tunnel closed, the object resets.
+  await s.relay.webSocketMessage(hub, closeFrame(2));
+  await s.settle();
+  assertShed(s, "deferred dead socket shed");
+});
+
+test("a broken socket (webSocketError) counts as an answered close", async (t) => {
+  const s = setup(t);
+  const hub = s.addHub("authed");
+  const device = s.addDevice(1);
+  await s.relay.webSocketMessage(hub, closeFrame(1));
+  await s.relay.webSocketError(device, new Error("reset"));
+  assert.equal(s.internals.closeWatchTimer, undefined);
+  s.tick(CLOSE_CONFIRM_MS);
+  await s.settle();
+  assert.deepEqual(s.aborts, []);
+});
+
+test("the cooldown: no second reset within SHED_COOLDOWN_MS of the last, and one again after it", async (t) => {
+  const s = setup(t);
+  const hub = s.addHub("authed");
+  s.addDevice(1);
+  s.stored.set("shed", s.now - 1_000);
+  await s.relay.webSocketMessage(hub, closeFrame(1));
+  s.tick(CLOSE_CONFIRM_MS);
+  await s.settle();
+  assert.deepEqual(s.aborts, [], "reset a second ago: not again");
+  assert.equal(s.internals.deadSocket, false, "further closes do not retry it");
+  assert.equal(s.stored.get("shed"), s.now - 1_000);
+  assert.equal(hub.closed, null);
+  s.tick(SHED_COOLDOWN_MS);
+  s.addDevice(2);
+  await s.relay.webSocketMessage(hub, closeFrame(2));
+  s.tick(CLOSE_CONFIRM_MS);
+  await s.settle();
+  assertShed(s, "dead socket close timeout");
+});
+
+test("the alarm deletes a cooldown past its time and never sets an alarm for one", async (t) => {
+  const s = setup(t);
+  s.stored.set("shed", s.now - SHED_COOLDOWN_MS + 5_000);
+  await s.relay.alarm();
+  assert.ok(s.stored.has("shed"), "within its time: kept");
+  assert.deepEqual(s.log, ["deleteAlarm"], "and no alarm set for it");
+  s.tick(5_000);
+  s.log.length = 0;
+  await s.relay.alarm();
+  assert.ok(!s.stored.has("shed"));
+  assert.deepEqual(s.log, ["delete:shed", "deleteAlarm"]);
+  assert.deepEqual(s.aborts, []);
+});
+
+test("a reset waits for a tunnel opened while it awaited storage", async (t) => {
+  const s = setup(t);
+  const hub = s.addHub("authed");
+  s.addDevice(1);
+  await s.relay.webSocketMessage(hub, closeFrame(1));
+  s.tick(CLOSE_CONFIRM_MS);
+  // The reset is under way (awaiting storage) when a tunnel opens.
+  const late = s.addDevice(2);
+  await s.settle();
+  assert.deepEqual(s.aborts, []);
+  assert.equal(s.internals.deadSocket, true, "still owed");
+  late.readyState = 3;
+  await s.relay.webSocketClose(late, 1000, "bye", true);
+  await s.settle();
+  assertShed(s, "deferred dead socket shed");
+});
+
+/** A pending hub, signed for by a real key, takes over from the authenticated one: its socket. */
+async function authenticate(s: ReturnType<typeof setup>): Promise<FakeSocket> {
+  const pair = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])) as CryptoKeyPair;
+  const publicKey = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
+  const challenge = crypto.getRandomValues(new Uint8Array(32));
+  const id = await hubIdFromKeyBytes(publicKey);
+  const pending = s.addHub("pending", { id, ch: base64urlEncode(challenge), at: Date.now() });
+  const nonce = crypto.getRandomValues(new Uint8Array(16));
+  const ts = Date.now();
+  const message = authMessage("http://relay.test", challenge, nonce, ts, publicKey);
+  const sig = new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, pair.privateKey, message));
+  const auth = {
+    t: "auth", v: 1, origin: "http://relay.test", hub_key: base64urlEncode(publicKey),
+    challenge: base64urlEncode(challenge), nonce: base64urlEncode(nonce), ts, sig: base64urlEncode(sig),
+  };
+  await s.relay.webSocketMessage(pending, JSON.stringify(auth));
+  assert.equal(JSON.parse(pending.texts().at(-1)!).t, "welcome");
+  return pending;
+}

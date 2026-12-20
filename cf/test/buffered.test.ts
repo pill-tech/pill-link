@@ -176,7 +176,11 @@ test("control: a device that really stops reading ends 4008 \"the device is not 
   device.setBuffered(() => 3 * 16 * 1024);
   await hubSendsData(relay, hub);
   run(WRITE_TIMEOUT_MS + 400);
-  assert.deepEqual(device.closed, { code: CODE.IDLE_TIMEOUT, reason: DEVICE_STALLED });
+  // Alone on its hub, the device is sent no close behind what it never read (the object resets instead): the hub is told why.
+  assert.deepEqual(hub.frames().filter((f) => f.kind === "close"), [
+    { kind: "close", stream: 1, code: CODE.IDLE_TIMEOUT, reason: DEVICE_STALLED },
+  ]);
+  assert.equal(device.closed, null);
   assert.deepEqual(hub.frames().filter((f) => f.kind === "window"), []);
 });
 
@@ -192,9 +196,11 @@ for (const [name, reading] of BAD_READINGS) {
     assert.equal(device.closed, null);
     assert.deepEqual(hub.frames().filter((f) => f.kind === "window"), []);
 
-    // Past it: the stall ends the stream on both sides, still with no credit back.
+    // Past it: the stall ends the stream, still with no credit back. The hub is told why; the device, alone on its
+    // hub, is sent no close behind what it never read (the object resets instead).
     run(600);
-    assert.deepEqual(device.closed, { code: CODE.IDLE_TIMEOUT, reason: DEVICE_UNREADABLE });
+    assert.equal(device.closed, null);
+    assert.equal((device.deserializeAttachment() as { s: string }).s, "done");
     const frames = hub.frames();
     assert.deepEqual(frames.filter((f) => f.kind === "window"), []);
     assert.deepEqual(frames.filter((f) => f.kind === "close"), [

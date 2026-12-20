@@ -6,6 +6,7 @@
 //   PILL_LINK_LIVE_CF=1
 //   PILL_LINK_LIVE_{PING,IDLE,WRITE}_MS, PILL_LINK_LIVE_MAX_STREAMS
 //                           what cf/wrangler.test.toml sets
+//   PILL_LINK_LIVE_CLOSE_CONFIRM_MS (optional; the relay's default, 10 s)
 // PILL_LINK_LIVE_SLOW=1 adds the slower tests (idle hub, hibernation round trip).
 
 import assert from "node:assert/strict";
@@ -34,6 +35,8 @@ const PING_MS = Number(process.env.PILL_LINK_LIVE_PING_MS ?? 20_000);
 const IDLE_MS = Number(process.env.PILL_LINK_LIVE_IDLE_MS ?? 300_000);
 const WRITE_MS = Number(process.env.PILL_LINK_LIVE_WRITE_MS ?? 20_000);
 const MAX_STREAMS = Number(process.env.PILL_LINK_LIVE_MAX_STREAMS ?? 256);
+/** How long a socket the relay closed has to answer its close before the object resets for it. */
+const CLOSE_CONFIRM_MS = Number(process.env.PILL_LINK_LIVE_CLOSE_CONFIRM_MS ?? 10_000);
 /**
  * What one address may hold on a hub (MAX_STREAMS_PER_ADDRESS in
  * src/hub_relay.ts, for an IPv4 address or IPv6 /64): every test here runs
@@ -379,13 +382,12 @@ async function hubWithTunnel(): Promise<{ hub: Peer; keys: Awaited<ReturnType<ty
   return { hub, keys };
 }
 
-test("a device that stops reading: grants stop, the stream closes 4008 on both sides", live, async () => {
-  const { hub, keys } = await hubWithTunnel();
-  const device = await RawWebSocket.connect(`${wsBase(relay)}/v1/tunnel/${keys.hubId}`);
-  device.pause();
-  const open = await hub.nextFrame();
-  assert.ok(open?.kind === "open");
-  const stream = open.stream;
+/**
+ * Sends `stream`'s device data whenever the hub holds credit, as a hub does, until the relay ends the stream (its
+ * Close, or the hub's own socket closing) or `ms` pass. What was sent and granted, when the last grant came, and how
+ * it ended.
+ */
+async function sendUntilClosed(hub: Peer, stream: number, ms = 60_000) {
   const payload = new Uint8Array(17_000).fill(5);
   const cost = dataCost(payload.length);
   let credit = OPEN_WINDOW;
@@ -393,9 +395,10 @@ test("a device that stops reading: grants stop, the stream closes 4008 on both s
   let granted = 0;
   let lastGrantAt = Date.now();
   let closed: { code: number; reason: string } | null = null;
+  let hubGone = false;
+  hub.closed.then(() => (hubGone = true));
   const started = Date.now();
-  // Send whenever there is credit, as a hub does, until the relay ends the stream.
-  while (!closed && Date.now() - started < 60_000) {
+  while (!closed && !hubGone && Date.now() - started < ms) {
     while (credit >= cost) {
       hub.sendFrame({ kind: "data", stream, payload });
       credit -= cost;
@@ -410,6 +413,19 @@ test("a device that stops reading: grants stop, the stream closes 4008 on both s
       closed = { code: frame.code, reason: frame.reason };
     }
   }
+  return { sent, granted, lastGrantAt, closed };
+}
+
+test("a device that stops reading while another tunnel is open: 4008 on both sides, and the other tunnel carries on", live, async () => {
+  const { hub, keys } = await hubWithTunnel();
+  const other = await rawDevice(relay, keys.hubId);
+  const otherOpen = await hub.nextFrame();
+  assert.ok(otherOpen?.kind === "open");
+  const device = await RawWebSocket.connect(`${wsBase(relay)}/v1/tunnel/${keys.hubId}`);
+  device.pause();
+  const open = await hub.nextFrame();
+  assert.ok(open?.kind === "open");
+  const { sent, granted, lastGrantAt, closed } = await sendUntilClosed(hub, open.stream);
   assert.deepEqual(closed, { code: 4008, reason: "the device is not reading" });
   // The hub never had more than its (grown) window out, and it was cut off one write
   // timeout after the device's buffers filled: what it sent is bounded by
@@ -424,7 +440,77 @@ test("a device that stops reading: grants stop, the stream closes 4008 on both s
   assert.ok(close, "close frame");
   assert.equal(new DataView(close.buffer, close.byteOffset).getUint16(0), 4008);
   device.close();
+  // The other tunnel was never interrupted.
+  hub.sendFrame({ kind: "data", stream: otherOpen.stream, payload: Uint8Array.of(42) });
+  assert.deepEqual(await other.next(), Uint8Array.of(42));
+  other.ws.close(1000);
   hub.ws.close(1000);
+});
+
+test("a device that stops reading, alone on its hub: the hub is told 4008, then the object resets and the hub reconnects", live, async () => {
+  const { hub, keys } = await hubWithTunnel();
+  const device = await RawWebSocket.connect(`${wsBase(relay)}/v1/tunnel/${keys.hubId}`);
+  device.pause();
+  const open = await hub.nextFrame();
+  assert.ok(open?.kind === "open");
+  const { closed } = await sendUntilClosed(hub, open.stream);
+  assert.deepEqual(closed, { code: 4008, reason: "the device is not reading" });
+  // No close is queued behind what the device never read: the object resets at once, and the hub's connection with it.
+  const ended = await Promise.race([hub.closed, sleep(10_000).then(() => null)]);
+  assert.ok(ended, "the reset drops the hub's connection");
+  assert.equal(ended.code, 1006);
+  device.close();
+  const again = await rawHub(relay, keys);
+  assert.equal(again.answer?.t, "welcome");
+  again.hub.ws.close(1000);
+});
+
+test("a close the relay starts and the device answers: no reset, the hub stays online past the close watch", live, async () => {
+  const { hub, keys } = await hubWithTunnel();
+  const device = await rawDevice(relay, keys.hubId);
+  const open = await hub.nextFrame();
+  assert.ok(open?.kind === "open");
+  hub.sendFrame({ kind: "close", stream: open.stream, code: 1000, reason: "done" });
+  assert.deepEqual(await device.closed, { code: 1000, reason: "done" });
+  await sleep(CLOSE_CONFIRM_MS + 2_000);
+  const nonce = Uint8Array.of(8, 7, 6, 5, 4, 3, 2, 1);
+  hub.sendFrame({ kind: "ping", nonce });
+  const pong = await hub.nextFrame();
+  assert.ok(pong?.kind === "pong", JSON.stringify(pong));
+  assert.deepEqual(await (await fetch(`${relay}/v1/hub/${keys.hubId}/status`)).json(), { online: true });
+  hub.ws.close(1000);
+});
+
+test("a close queued behind a stalled device's full buffers, no other tunnel: the object resets after the close watch", live, async () => {
+  const { hub, keys } = await hubWithTunnel();
+  const device = await RawWebSocket.connect(`${wsBase(relay)}/v1/tunnel/${keys.hubId}`);
+  device.pause();
+  const open = await hub.nextFrame();
+  assert.ok(open?.kind === "open");
+  // Fill the device's buffers until grants stop coming, then end the stream before the write timeout does.
+  const payload = new Uint8Array(17_000);
+  const cost = dataCost(payload.length);
+  let credit = OPEN_WINDOW;
+  let quietSince = Date.now();
+  while (Date.now() - quietSince < 1_000) {
+    while (credit >= cost) {
+      hub.sendFrame({ kind: "data", stream: open.stream, payload });
+      credit -= cost;
+    }
+    const frame = await hub.nextFrame(100);
+    if (frame?.kind === "window") {
+      credit += frame.credit;
+      quietSince = Date.now();
+    }
+  }
+  hub.sendFrame({ kind: "close", stream: open.stream, code: 1000, reason: "done" });
+  const asked = Date.now();
+  const ended = await Promise.race([hub.closed, sleep(CLOSE_CONFIRM_MS + 15_000).then(() => null)]);
+  assert.ok(ended, "the reset drops the hub's connection");
+  assert.equal(ended.code, 1006);
+  const waited = Date.now() - asked;
+  assert.ok(waited >= CLOSE_CONFIRM_MS - 1_000, `reset ${waited} ms after the close`);
+  device.close();
 });
 
 test("a hub sending past its window to a stalled device loses the stream (4000)", live, async () => {

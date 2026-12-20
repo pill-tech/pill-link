@@ -25,6 +25,7 @@ type Config = {
   idleTimeoutMs: number;
   writeTimeoutMs: number;
   maxStreams: number;
+  closeConfirmMs: number;
   hubBytesBurst: number;
   hubBytesPerSec: number;
 };
@@ -39,11 +40,15 @@ const TUNING = ["PILL_LINK_PING_INTERVAL_MS", "PILL_LINK_IDLE_TIMEOUT_MS", "PILL
 /** The fair-use settings: unset in every wrangler file, so the relay's generous defaults hold. */
 const FAIR_USE = ["PILL_LINK_HUB_BYTES_BURST", "PILL_LINK_HUB_BYTES_PER_SEC"];
 
+/** How long a socket the relay closed has to answer its close: unset in every wrangler file too. */
+const CLOSE_CONFIRM = ["PILL_LINK_CLOSE_CONFIRM_MS"];
+
 const DEFAULTS: Config = {
   pingIntervalMs: 20_000,
   idleTimeoutMs: 300_000,
   writeTimeoutMs: 20_000,
   maxStreams: 256,
+  closeConfirmMs: 10_000,
   hubBytesBurst: 2 * 1024 * 1024 * 1024,
   hubBytesPerSec: 100 * 1024 * 1024,
 };
@@ -97,7 +102,7 @@ test("wrangler.toml sets no tuning, so production runs on the defaults", () => {
   assert.deepEqual(tuningIn(wrangler("wrangler.test.toml")), TUNING);
   // Fair use is never tuned in a wrangler file: production and the live suites run on the defaults.
   for (const file of ["wrangler.toml", "wrangler.test.toml"]) {
-    assert.deepEqual(FAIR_USE.filter((name) => wrangler(file).includes(name)), [], file);
+    assert.deepEqual([...FAIR_USE, ...CLOSE_CONFIRM].filter((name) => wrangler(file).includes(name)), [], file);
   }
 });
 
@@ -124,7 +129,7 @@ test("config() reads exactly the tuning settings, each into its own field", () =
     },
   });
   assert.deepEqual(config(env), DEFAULTS);
-  assert.deepEqual([...new Set(read)].sort(), [...TUNING, ...FAIR_USE].sort());
+  assert.deepEqual([...new Set(read)].sort(), [...TUNING, ...FAIR_USE, ...CLOSE_CONFIRM].sort());
   assert.deepEqual(FIELDS.map(([name]) => name), TUNING);
   for (const [name, field] of FIELDS) {
     assert.deepEqual(config({ [name]: "4000" }), { ...DEFAULTS, [field]: 4000 }, name);
@@ -152,4 +157,14 @@ test("a setting that is not a whole number in range falls back to its default", 
   }
   assert.equal(config({ PILL_LINK_PING_INTERVAL_MS: "1000" }).pingIntervalMs, 1_000);
   assert.equal(config({ PILL_LINK_MAX_STREAMS: "4096" }).maxStreams, 4096);
+});
+
+test("close confirmation: 10 s by default; a whole number from 100 ms to 60 s is taken, anything else falls back", () => {
+  assert.equal(config({}).closeConfirmMs, 10_000);
+  for (const bad of ["", "0", "-1", "abc", "1.5", "99", "60001", "1e9"]) {
+    assert.equal(config({ PILL_LINK_CLOSE_CONFIRM_MS: bad }).closeConfirmMs, 10_000, bad);
+  }
+  for (const good of [100, 2_500, 60_000]) {
+    assert.deepEqual(config({ PILL_LINK_CLOSE_CONFIRM_MS: String(good) }), { ...DEFAULTS, closeConfirmMs: good });
+  }
 });

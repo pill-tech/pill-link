@@ -76,14 +76,22 @@ An authenticated hub with idle tunnels lets its object hibernate, and nothing wa
   Tunnels of a hub that timed out may see an abnormal close (1006) instead of 4012 when the reset
   beats their close frame; they reconnect as for any lost connection and see 4004 until the hub is
   back.
-- **Known residuals (a healthy peer keeps the object, so it is not reset):**
-  - a hub replaced by its own reconnect (4013): its old socket, often the one that died, still
-    gets its `bye` and close;
-  - a device that stops reading while its hub is online (4008): what was already written to it
-    stays queued on its socket.
-
-  Either can keep the object awake until TCP gives up on that socket. How often they happen in
-  production is being measured before a fix is chosen.
+- **A dead socket among healthy peers costs nothing for long either.** Every close the relay starts
+  while peers stay on (a stream the hub or the relay ends, tunnels taken along when their hub goes,
+  the old socket of a hub replaced by its own reconnect (4013), a hub that missed its probe or
+  stopped reading while its successor authenticates) is watched: its peer has 10 s
+  (`PILL_LINK_CLOSE_CONFIRM_MS`) to answer it. One one-shot timer covers them all, armed only while
+  a close is unanswered and cleared by the last answer, so a healthy close leaves nothing behind. A
+  close still unanswered after that, or a device that has stopped reading while its hub is online
+  (4008), marks the socket dead. The hub is told (Close), and once no tunnel is open the object
+  resets as above: its alarm set to what is still due and made durable, the hub's `hub_offline`
+  point written when metrics are on, then `ctx.abort`. A device that stopped reading is sent no
+  close (it would queue behind what it never read), and with no other tunnel open the reset is
+  immediate. An open tunnel is never interrupted for it: the reset waits for the last one to close.
+  A connected hub goes with the object and reconnects, so the reset happens at most once a minute
+  (`shed` in storage, deleted by a later alarm once past, never given an alarm of its own); a dead
+  socket within that minute is left to the runtime. Closes to hubs still authenticating are not
+  watched: anyone can open those, and a flood of them must not reset the real hub's object.
 
 So the bill is requests and messages actually relayed, not connected time.
 
@@ -102,9 +110,9 @@ So the bill is requests and messages actually relayed, not connected time.
 - **Concurrency.** Hub → device: 8 streams downloading at once in full flight (two of them grown to
   8 MiB, the rest at their 2 MiB Open window), or 14 that have not grown, before the next frame is
   refused (4029 "relay buffer full"). Device → hub: what the hub has credited goes on into its
-  socket (8 MiB unsent at most), and 12 MiB more waits here: 5 lines uploading 512 KiB pieces with
-  3.5 MiB each unanswered fit, toward a hub that has stopped reading. Past it, the stream holding
-  the most is closed (4029).
+  socket (8 MiB unsent at most), and 12 MiB more waits here: 3 lines uploading 512 KiB pieces with
+  6 MiB each unanswered (18 MiB) fit in those 20 MiB, toward a hub that has stopped reading. Past
+  it, the stream holding the most is closed (4029).
 
 ### Billing alerts (recommended for a hosted relay)
 
@@ -182,7 +190,8 @@ Tuning (all optional; defaults are the Rust relay's): `PILL_LINK_PING_INTERVAL_M
 `PILL_LINK_IDLE_TIMEOUT_MS` (300000), `PILL_LINK_WRITE_TIMEOUT_MS` (20000), `PILL_LINK_MAX_STREAMS`
 (256). `wrangler.toml` sets none of them, and `test/config.test.ts` checks that it doesn't.
 `wrangler.test.toml` sets short ones for the live tests. Fair use: `PILL_LINK_HUB_BYTES_BURST`
-(2 GiB) and `PILL_LINK_HUB_BYTES_PER_SEC` (100 MiB/s), set in no wrangler file.
+(2 GiB) and `PILL_LINK_HUB_BYTES_PER_SEC` (100 MiB/s), set in no wrangler file. Close
+confirmation: `PILL_LINK_CLOSE_CONFIRM_MS` (10000, from 100 to 60000), set in no wrangler file.
 
 ## Metrics
 
