@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::*;
-use pill_link_client::{CardRequest, CardResponseHead, HubConnection, HubIdentity, HubOptions};
+use pill_link_client::{CardRequest, CardResponseHead, HubIdentity, HubOptions, connect_device, serve_with_cards};
 use pill_link_server::{Config, Rate, RunningRelay};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -98,6 +98,8 @@ fn assert_card_headers(head: &str) {
 struct Seen {
     requests: AtomicUsize,
     unlocks: AtomicUsize,
+    /// Bodies the relay cut off (the hub's send failed).
+    cut: AtomicUsize,
 }
 
 fn answer_head(pairs: &[(&str, &str)]) -> CardResponseHead {
@@ -132,7 +134,83 @@ async fn answer(request: CardRequest, seen: Arc<Seen>) {
                 let _ = reply.respond(401, &head, b"wrong password").await;
             }
         }
+        // A large action (up to the 64 KiB limit) is answered with its size.
+        ("POST", "/action") if body.len() > 1024 => {
+            let said = format!("got {}", body.len());
+            let _ = reply.respond(200, &answer_head(&html), said.as_bytes()).await;
+        }
         ("POST", "/action") => reply.abort("the action failed"),
+        (_, "/assets/cookies") => {
+            let head = answer_head(&[
+                ("content-type", "text/plain"),
+                ("set-cookie", "sid=1; Domain=pill.link; HttpOnly; SameSite=Lax"),
+                ("set-cookie", "wide=1; Path=/"),
+                ("set-cookie", "__Host-x=1; Secure; Path=/"),
+                ("Set-Cookie", "deep=1; Path=/c/HUB/TOKEN/assets"),
+                ("set-cookie", "b=2"),
+                ("set-cookie", "c=3"),
+                ("set-cookie", "d=4"),
+                ("set-cookie", "e=5"),
+            ]);
+            let _ = reply.respond(200, &head, b"cookies").await;
+        }
+        (_, "/assets/echo-cookie") => {
+            let cookies: Vec<&str> = head
+                .headers
+                .iter()
+                .filter(|(n, _)| n == "cookie")
+                .map(|(_, v)| v.as_str())
+                .collect();
+            let _ = reply
+                .respond(200, &answer_head(&html), cookies.join("|").as_bytes())
+                .await;
+        }
+        // Never finishes: a byte every 100 ms.
+        (_, "/assets/trickle") => {
+            let mut reply = reply;
+            if reply
+                .head(200, &answer_head(&[("content-type", "text/plain")]))
+                .await
+                .is_ok()
+            {
+                while reply.body(b".").await.is_ok() {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                seen.cut.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        // Far more than any socket buffer holds, sent as fast as allowed.
+        (_, "/assets/huge.bin") => {
+            let mut reply = reply;
+            if reply
+                .head(200, &answer_head(&[("content-type", "application/octet-stream")]))
+                .await
+                .is_ok()
+            {
+                let chunk = vec![7u8; 64 * 1024];
+                for _ in 0..(64 * 1024 * 1024 / chunk.len()) {
+                    if reply.body(&chunk).await.is_err() {
+                        seen.cut.fetch_add(1, Ordering::SeqCst);
+                        return;
+                    }
+                }
+                reply.finish();
+            }
+        }
+        // Holds its card open, head sent, for a few seconds.
+        (_, "/assets/hang") => {
+            let mut reply = reply;
+            let _ = reply.head(200, &answer_head(&[("content-type", "text/plain")])).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            reply.finish();
+        }
+        // No body, and no Close for a long while: the relay ends it itself.
+        (_, "/assets/nocontent") => {
+            let mut reply = reply;
+            let _ = reply.head(204, &CardResponseHead::default()).await;
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            reply.finish();
+        }
         (_, "/og.png") => {
             let head = answer_head(&[
                 ("content-type", "image/png"),
@@ -185,23 +263,36 @@ async fn answer(request: CardRequest, seen: Arc<Seen>) {
     }
 }
 
-/// A hub that takes cards, answering with [`answer`].
-async fn card_hub(relay: &RunningRelay, identity: &Arc<HubIdentity>) -> (Arc<Seen>, tokio::task::JoinHandle<()>) {
-    let options = HubOptions {
-        cards: true,
-        ..HubOptions::default()
-    };
-    let mut connection = HubConnection::connect_with(&relay.url(), identity.clone(), options)
-        .await
-        .expect("hub connects");
+/// A hub that takes cards, answering with [`answer`], and echoes its
+/// tunnels (`echo:`), on one relay connection. Stops when the sender is
+/// dropped.
+async fn card_hub(relay: &RunningRelay, identity: &Arc<HubIdentity>) -> (Arc<Seen>, tokio::sync::watch::Sender<bool>) {
     let seen = Arc::new(Seen::default());
     let counted = seen.clone();
-    let task = tokio::spawn(async move {
-        while let Some(request) = connection.accept_card().await {
-            tokio::spawn(answer(request, counted.clone()));
-        }
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let url = relay.url();
+    let identity = identity.clone();
+    tokio::spawn(async move {
+        serve_with_cards(
+            &url,
+            identity,
+            HubOptions::default(),
+            stopped,
+            |stream| echo(stream, b"echo:"),
+            move |request| answer(request, counted.clone()),
+        )
+        .await;
     });
-    (seen, task)
+    eventually("card hub online", || relay.relay().hubs_online() == 1).await;
+    (seen, stop)
+}
+
+/// Whether a tunnel through the relay to `identity` still carries an echo.
+async fn tunnel_works(relay: &RunningRelay, identity: &HubIdentity) -> bool {
+    let Ok(mut device) = connect_device(&relay.url(), &identity.hub_key()).await else {
+        return false;
+    };
+    device.send(b"ping").await.is_ok() && matches!(device.recv().await, Ok(Some(m)) if m == b"echo:ping")
 }
 
 fn card_url(identity: &HubIdentity, sub: &str) -> String {
@@ -295,6 +386,9 @@ async fn bad_requests_never_reach_the_hub() {
         ("GET", format!("/c/{hub}/short"), 404),
         ("GET", format!("/c/{hub}/{TOKEN}/elsewhere"), 404),
         ("GET", format!("/c/{hub}/{TOKEN}/assets/../x"), 404),
+        ("GET", format!("/c/{hub}/{TOKEN}/assets/x%2F..%2F..%2Fsecret"), 404),
+        ("GET", format!("/c/{hub}/{TOKEN}/assets/x%5csecret"), 404),
+        ("GET", format!("/c/{hub}/{TOKEN}/assets/x%00"), 404),
         ("GET", format!("/c/NOTAHUB/{TOKEN}"), 404),
         ("PUT", card_url(&identity, ""), 405),
         ("POST", card_url(&identity, "/og.png"), 405),
@@ -484,4 +578,157 @@ async fn card_requests_are_rate_limited_before_the_hub_id_is_read() {
     let (status, head, _) = http(relay.addr(), "GET", "/c/garbage/x", &[], b"").await;
     assert_eq!(status, 429);
     assert_card_headers(&head);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_64_kib_action_never_costs_the_hub_its_connection() {
+    // A CardOpen is far larger than max_frame: the hub's socket must take it.
+    let relay = relay(card_config()).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let (_seen, _hub) = card_hub(&relay, &identity).await;
+    let body = vec![b'a'; 65_536];
+    for _ in 0..3 {
+        let (status, _, answer) = http(relay.addr(), "POST", &card_url(&identity, "/action"), &[], &body).await;
+        assert_eq!((status, answer.as_slice()), (200, &b"got 65536"[..]));
+    }
+    assert_eq!(relay.relay().hubs_online(), 1);
+    assert!(tunnel_works(&relay, &identity).await, "the hub's tunnels carry on");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_card_sets_cookies_only_for_itself() {
+    let relay = relay(card_config()).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let (_seen, _hub) = card_hub(&relay, &identity).await;
+    let (status, head, _) = http(relay.addr(), "GET", &card_url(&identity, "/assets/cookies"), &[], b"").await;
+    assert_eq!(status, 200);
+    let cookies: Vec<&str> = head.lines().filter_map(|l| l.strip_prefix("set-cookie: ")).collect();
+    let base = format!("/c/{}/{TOKEN}", identity.hub_id()).to_ascii_lowercase();
+    assert_eq!(
+        cookies,
+        [
+            format!("sid=1; httponly; samesite=lax; path={base}"),
+            format!("b=2; path={base}"),
+            format!("c=3; path={base}"),
+            format!("d=4; path={base}"),
+        ],
+        "no Domain, no wider or other path, no __Host-, at most four"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_cookie_headers_reach_the_hub_as_one() {
+    let relay = relay(card_config()).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let (_seen, _hub) = card_hub(&relay, &identity).await;
+    let headers = [("Cookie", "a=1"), ("Cookie", "b=2")];
+    let (_, _, body) = http(
+        relay.addr(),
+        "GET",
+        &card_url(&identity, "/assets/echo-cookie"),
+        &headers,
+        b"",
+    )
+    .await;
+    assert_eq!(body, b"a=1; b=2");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_trickling_card_is_cut_off_at_its_lifetime() {
+    let mut config = card_config();
+    config.card_lifetime = Duration::from_millis(800);
+    let relay = relay(config).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let (seen, _hub) = card_hub(&relay, &identity).await;
+    let started = std::time::Instant::now();
+    let mut stream = TcpStream::connect(relay.addr()).await.unwrap();
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        card_url(&identity, "/assets/trickle"),
+        relay.addr()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut raw)).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "cut off at its lifetime, not left open"
+    );
+    assert!(
+        !String::from_utf8_lossy(&raw).ends_with("0\r\n\r\n"),
+        "never reads as whole"
+    );
+    eventually("the hub was told", || seen.cut.load(Ordering::SeqCst) == 1).await;
+    eventually("its slot is free", || relay.relay().cards_open() == 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_caller_that_stops_reading_loses_the_card_not_the_tunnels() {
+    let mut config = card_config();
+    config.card_drain_timeout = Duration::from_millis(300);
+    let relay = relay(config).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let (seen, _hub) = card_hub(&relay, &identity).await;
+    // Ask for 64 MiB and read nothing: every buffer on the way fills, then
+    // the relay gives up on the caller.
+    let mut stream = TcpStream::connect(relay.addr()).await.unwrap();
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\n\r\n",
+        card_url(&identity, "/assets/huge.bin"),
+        relay.addr()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    for _ in 0..1000 {
+        if seen.cut.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(seen.cut.load(Ordering::SeqCst), 1, "the hub was told to stop");
+    eventually("its slot is free", || relay.relay().cards_open() == 0).await;
+    eventually("what it held is given back", || {
+        relay.relay().card_buffered_bytes() == 0
+    })
+    .await;
+    // The tunnels' share was never touched.
+    assert_eq!(relay.relay().buffered_bytes(), 0);
+    assert!(tunnel_works(&relay, &identity).await);
+    drop(stream);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hub_holds_at_most_its_cap_of_cards() {
+    let mut config = card_config();
+    config.max_cards_per_hub = 2;
+    let relay = relay(config).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let (_seen, _hub) = card_hub(&relay, &identity).await;
+    let addr = relay.addr();
+    let hanging: Vec<_> = (0..2)
+        .map(|_| {
+            let path = card_url(&identity, "/assets/hang");
+            tokio::spawn(async move { http(addr, "GET", &path, &[], b"").await.0 })
+        })
+        .collect();
+    eventually("two cards open", || relay.relay().cards_open() == 2).await;
+    let (status, head, body) = http(addr, "GET", &card_url(&identity, ""), &[], b"").await;
+    assert_eq!(status, 503, "{head}");
+    assert!(String::from_utf8_lossy(&body).contains("busy"));
+    // The tunnels are not cards: they still open.
+    assert!(tunnel_works(&relay, &identity).await);
+    for hang in hanging {
+        assert_eq!(hang.await.unwrap(), 200);
+    }
+    eventually("slots given back", || relay.relay().cards_open() == 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bodyless_answer_frees_its_card_without_the_hubs_close() {
+    let relay = relay(card_config()).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let (_seen, _hub) = card_hub(&relay, &identity).await;
+    let (status, _, body) = http(relay.addr(), "GET", &card_url(&identity, "/assets/nocontent"), &[], b"").await;
+    assert_eq!((status, body.len()), (204, 0));
+    // The hub holds its reply for 20 s; the relay does not wait for it.
+    eventually("the card is let go", || relay.relay().cards_open() == 0).await;
 }

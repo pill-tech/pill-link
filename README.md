@@ -230,7 +230,7 @@ All settings come from environment variables; `pill-link --help` lists them, and
 | `PILL_LINK_CARDS_ORIGIN` | unset (cards on the relay's own origin) | the origin cards (`/c/{hub_id}/{token}`) are served on, such as `https://cards.pill.link`: other hosts 308 there, and it answers nothing but cards and `/healthz` |
 | `PILL_LINK_CLIENT_IP_HEADER` | unset (peer address) | client address header from a trusted proxy, such as `fly-client-ip` |
 | `PILL_LINK_METRICS_TOKEN` | unset (`/metrics` off) | bearer token for Prometheus `/metrics` (16+ characters) |
-| `PILL_LINK_MAX_FRAME` | `17408` | largest frame payload, in bytes (17408 to 1048576) |
+| `PILL_LINK_MAX_FRAME` | `17408` | largest frame payload, in bytes (17408 to 1048576). A card's `CardOpen` (up to 81,933 bytes) is the one frame that may exceed it: hubs that take cards accept it |
 | `PILL_LINK_WINDOW` | `65536` | per-stream flow-control credit, in bytes (at least max frame + 128) |
 | `PILL_LINK_BUFFER_BUDGET` | `167772160` | bytes queued for all peers at once |
 | `PILL_LINK_MAX_BUFFER_PER_HUB` | `4194304` | bytes one hub's streams may queue at once (at most the budget, at least two max frames + 256) |

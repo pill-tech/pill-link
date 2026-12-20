@@ -73,7 +73,7 @@ pub(crate) async fn tunnel(
     // (see `is_oversized`). So a device socket never buffers more than one
     // frame however many there are.
     let max = relay.config.max_frame as usize;
-    tune(ws, relay.config.max_frame as usize)
+    tune(ws, relay.config.max_frame as usize, 0)
         .max_message_size(max)
         .max_frame_size(max)
         .on_upgrade(move |socket| run(relay, hub_id, ip, socket, ip_guard, tunnel_guard))

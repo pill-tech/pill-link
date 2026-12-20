@@ -95,6 +95,9 @@ pub(crate) enum HubOut {
         _charge: BudgetCharge,
         _slot: OwnedSemaphorePermit,
     },
+    /// A card request (`CardOpen`, encoded), holding its share of the card
+    /// budget until written: it may be far larger than a data frame.
+    Card { frame: Bytes, _charge: BudgetCharge },
     /// Whatever credit the stream owes the hub by the time it is written.
     Window(u32, Arc<Grant>),
     /// The answer to the hub's latest ping.
@@ -144,6 +147,10 @@ pub(crate) struct HubHandle {
     pub overflowed: AtomicBool,
     /// Whether the hub dialed with `?cards=1`: only then is it sent cards.
     pub cards: AtomicBool,
+    /// This hub's cards' share of the card budget, apart from `budget`.
+    pub card_budget: Arc<Semaphore>,
+    /// Cards open to this hub now.
+    pub cards_open: AtomicUsize,
 }
 
 /// Why a stream could not be opened.
@@ -174,6 +181,7 @@ impl HubHandle {
         max_streams: u32,
         stream_rate: Rate,
         max_buffer: usize,
+        max_card_buffer: usize,
     ) -> (Arc<Self>, mpsc::Receiver<HubOut>) {
         // Room for every data slot, plus an open, a close and a window for
         // each stream and the pong: control frames never have to wait.
@@ -192,6 +200,8 @@ impl HubHandle {
             open_rate: RateLimiter::new(hub_open_ceiling(stream_rate), 1),
             overflowed: AtomicBool::new(false),
             cards: AtomicBool::new(false),
+            card_budget: Arc::new(Semaphore::new(max_card_buffer)),
+            cards_open: AtomicUsize::new(0),
         });
         (handle, rx)
     }
@@ -249,7 +259,8 @@ impl HubHandle {
     }
 
     /// Opens a card's stream to the hub, sending it the request
-    /// (`CardOpen`: its JSON head and body).
+    /// (`CardOpen`: its JSON head and body), which holds `charge` (its
+    /// share of the card budget) until written.
     pub fn open_card(
         &self,
         max_streams: u32,
@@ -257,8 +268,9 @@ impl HubHandle {
         now_ms: u64,
         head: Bytes,
         body: Bytes,
+        charge: BudgetCharge,
     ) -> Result<StreamParts, OpenError> {
-        self.open_with(max_streams, window, now_ms, Some((head, body)))
+        self.open_with(max_streams, window, now_ms, Some((head, body, charge)))
     }
 
     fn open_with(
@@ -266,7 +278,7 @@ impl HubHandle {
         max_streams: u32,
         window: u32,
         now_ms: u64,
-        card: Option<(Bytes, Bytes)>,
+        card: Option<(Bytes, Bytes, BudgetCharge)>,
     ) -> Result<StreamParts, OpenError> {
         let mut streams = self.streams.lock().expect("streams lock");
         if self.kill.borrow().is_some() || self.out.is_closed() {
@@ -307,12 +319,16 @@ impl HubHandle {
         );
         match card {
             None => self.send(Frame::Open { stream: id, window }),
-            Some((head, body)) => self.send(Frame::CardOpen {
-                stream: id,
-                window,
-                head,
-                body,
-            }),
+            Some((head, body, charge)) => {
+                let frame = Frame::CardOpen {
+                    stream: id,
+                    window,
+                    head,
+                    body,
+                }
+                .encode();
+                self.control(HubOut::Card { frame, _charge: charge });
+            }
         }
         Ok(parts)
     }
@@ -377,6 +393,8 @@ pub struct Relay {
     pub(crate) rate_card: RateLimiter<IpAddr>,
     /// Card passwords: lockouts per card and address, and per card.
     pub(crate) card_guard: CardGuard,
+    /// Bytes held for cards over every hub, apart from `budget`.
+    pub(crate) card_budget: Arc<Semaphore>,
     /// New streams to one hub from one address (its [`ip_key`]), so a
     /// flood from one address cannot use up a hub's opens for everyone.
     ///
@@ -472,6 +490,7 @@ impl Relay {
             rate_secret: RateLimiter::new(config.rate_secret, KEYS),
             rate_card: RateLimiter::new(config.rate_card, KEYS),
             card_guard: CardGuard::default(),
+            card_budget: Arc::new(Semaphore::new(config.card_buffer_budget)),
             rate_stream_open: RateLimiter::new(config.rate_stream_open, KEYS),
             rate_push: RateLimiter::new(config.rate_push, KEYS),
             rate_push_hub: RateLimiter::new(config.rate_push, KEYS),
@@ -538,6 +557,20 @@ impl Relay {
         self.hubs.lock().expect("hubs lock").len()
     }
 
+    /// Cards open now, over every hub.
+    pub fn cards_open(&self) -> usize {
+        let hubs = self.hubs.lock().expect("hubs lock");
+        hubs.values().map(|h| h.cards_open.load(Ordering::SeqCst)).sum()
+    }
+
+    /// Bytes held for cards now, as the card budget counts them (apart from
+    /// [`buffered_bytes`](Self::buffered_bytes)).
+    pub fn card_buffered_bytes(&self) -> usize {
+        self.config
+            .card_buffer_budget
+            .saturating_sub(self.card_budget.available_permits())
+    }
+
     /// Device tunnels open now.
     pub fn tunnels_open(&self) -> usize {
         self.tunnels_open.load(Ordering::SeqCst)
@@ -562,6 +595,18 @@ impl Relay {
     pub(crate) fn try_charge(&self, hub: &HubHandle, cost: u32) -> Option<BudgetCharge> {
         let hub_share = hub.budget.clone().try_acquire_many_owned(cost).ok()?;
         let relay = self.budget.clone().try_acquire_many_owned(cost).ok()?;
+        Some(BudgetCharge {
+            _hub: hub_share,
+            _relay: relay,
+        })
+    }
+
+    /// [`try_charge`](Self::try_charge) from the card budget: `hub`'s
+    /// cards' share, then the one for every hub's cards. Never touches what
+    /// tunnels may hold.
+    pub(crate) fn try_charge_card(&self, hub: &HubHandle, cost: u32) -> Option<BudgetCharge> {
+        let hub_share = hub.card_budget.clone().try_acquire_many_owned(cost).ok()?;
+        let relay = self.card_budget.clone().try_acquire_many_owned(cost).ok()?;
         Some(BudgetCharge {
             _hub: hub_share,
             _relay: relay,
@@ -677,7 +722,7 @@ mod tests {
         // A hub that reads nothing: control frames fill the queue, and the
         // first one that does not fit drops the hub instead of growing.
         let id = HubId::parse(&"a".repeat(32)).unwrap();
-        let (hub, _rx) = HubHandle::new(id, 1, 4, Rate::UNLIMITED, 1 << 20);
+        let (hub, _rx) = HubHandle::new(id, 1, 4, Rate::UNLIMITED, 1 << 20, 1 << 20);
         let mut kill = hub.kill.subscribe();
         for n in 0..(HUB_DATA_SLOTS + 3 * 4 + 16) {
             hub.send(Frame::Close {
@@ -699,7 +744,7 @@ mod tests {
     #[test]
     fn pongs_and_grants_are_coalesced() {
         let id = HubId::parse(&"b".repeat(32)).unwrap();
-        let (hub, mut rx) = HubHandle::new(id, 1, 4, Rate::UNLIMITED, 1 << 20);
+        let (hub, mut rx) = HubHandle::new(id, 1, 4, Rate::UNLIMITED, 1 << 20, 1 << 20);
         for nonce in 0..10_000 {
             hub.pong(nonce);
         }
@@ -735,7 +780,7 @@ mod tests {
         };
         let relay = Relay::new(config);
         let id = HubId::parse(&"e".repeat(32)).unwrap();
-        let (hub, _rx) = HubHandle::new(id, 1, 4, Rate::UNLIMITED, 1000);
+        let (hub, _rx) = HubHandle::new(id, 1, 4, Rate::UNLIMITED, 1000, 1 << 20);
         let a = relay.try_charge(&hub, 600).unwrap();
         assert_eq!(relay.buffered_bytes(), 600);
         assert_eq!(hub.budget.available_permits(), 400);

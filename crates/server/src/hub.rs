@@ -13,6 +13,7 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
+use pill_link_protocol::card::MAX_CARD_OPEN_FRAME;
 use pill_link_protocol::frame::{HEADER_LEN, data_cost};
 use pill_link_protocol::{Challenge, Frame, HubId, HubKey, HubMessage, PROTOCOL_VERSION, RelayMessage, close, unix_ms};
 use rand_core::{OsRng, RngCore};
@@ -30,11 +31,20 @@ pub(crate) const PING_BURST: u32 = 10;
 /// And one more this often after that.
 pub(crate) const PING_EVERY: Duration = Duration::from_secs(1);
 
-/// Socket buffers: small reads, and a write buffer that holds one frame.
-pub(crate) fn tune(ws: WebSocketUpgrade, max_frame: usize) -> WebSocketUpgrade {
+/// Socket buffers: small reads, and a write buffer that holds two of the
+/// largest frames, plus `largest_other` (a frame larger than `max_frame`
+/// that may be written too). tungstenite refuses outright any single
+/// message past it (`WriteBufferFull`), which would end the connection.
+pub(crate) fn tune(ws: WebSocketUpgrade, max_frame: usize, largest_other: usize) -> WebSocketUpgrade {
     ws.read_buffer_size(8 * 1024)
         .write_buffer_size(0)
-        .max_write_buffer_size(2 * (max_frame + HEADER_LEN) + 4096)
+        .max_write_buffer_size(write_buffer(max_frame, largest_other))
+}
+
+/// The most a socket's write buffer may hold: see [`tune`]. 14 bytes is the
+/// largest WebSocket frame header.
+pub(crate) fn write_buffer(max_frame: usize, largest_other: usize) -> usize {
+    2 * (max_frame + HEADER_LEN) + 4096 + largest_other + 14
 }
 
 /// `/v1/hub/connect`: the legacy path, for hubs that do not name their id.
@@ -95,7 +105,8 @@ fn upgrade(
             .into_response();
     };
     let max = relay.config.max_frame as usize + HEADER_LEN;
-    tune(ws, relay.config.max_frame as usize)
+    // A hub may be sent a CardOpen, larger than max_frame.
+    tune(ws, relay.config.max_frame as usize, MAX_CARD_OPEN_FRAME)
         .max_message_size(max)
         .max_frame_size(max)
         .on_upgrade(move |socket| run(relay, socket, ip, pending, expected, cards))
@@ -211,6 +222,7 @@ async fn run(
         relay.config.max_streams_per_hub,
         relay.config.rate_stream_open,
         relay.config.max_buffer_per_hub,
+        relay.config.card_buffer_per_hub,
     );
     handle.cards.store(cards, Ordering::SeqCst);
     let replaced = match relay.register(handle.clone()) {
@@ -257,6 +269,7 @@ async fn run(
     // buffer share, stop waiting.
     handle.data_slots.close();
     handle.budget.close();
+    handle.card_budget.close();
     if handle.overflowed.load(Ordering::SeqCst) {
         Metrics::inc(&relay.metrics.queue_overflows_total);
     }
@@ -320,6 +333,16 @@ async fn write_loop(
                     }
                 }
                 Some(HubOut::Frame(frame)) => Message::Binary(frame.encode()),
+                // Its card budget share goes when it is written.
+                Some(HubOut::Card { frame, _charge }) => {
+                    match send(&mut sink, Message::Binary(frame), limit).await {
+                        Ok(()) => continue,
+                        Err(timed_out) => {
+                            stalled(&relay, &handle, timed_out);
+                            break;
+                        }
+                    }
+                }
                 Some(HubOut::Window(stream, grant)) => {
                     grant.queued.store(false, Ordering::SeqCst);
                     let owed = grant.owed.swap(0, Ordering::SeqCst);
@@ -507,12 +530,21 @@ fn data_to_device(relay: &Relay, handle: &HubHandle, stream: u32, payload: Bytes
     }
     // Never waits: the hub's reader must not stall. The hub's own share is
     // tried first, so a hub over it never touches the relay-wide budget.
-    let Some(charge) = relay.try_charge(handle, budget_cost(payload.len())) else {
+    // A card's body is charged to the card budget, never the tunnels': a
+    // caller leaving it unread can never shed a tunnel.
+    let card = slot.card;
+    let charge = if card {
+        relay.try_charge_card(handle, budget_cost(payload.len()))
+    } else {
+        relay.try_charge(handle, budget_cost(payload.len()))
+    };
+    let Some(charge) = charge else {
         // Every stream is within its window, but together they hold all
         // this hub (or the relay) may buffer: shed this one rather than grow.
         drop(streams);
         Metrics::inc(&relay.metrics.buffer_full_total);
-        stream_violation(relay, handle, stream, close::LIMIT, "relay buffer full");
+        let why = if card { "card buffer full" } else { "relay buffer full" };
+        stream_violation(relay, handle, stream, close::LIMIT, why);
         return;
     };
     slot.activity.store(relay.now_ms(), Ordering::Relaxed);
@@ -559,7 +591,14 @@ mod tests {
         };
         let relay = Relay::new(config);
         let window = u64::from(relay.config.window);
-        let (hub, _out) = HubHandle::new(HubId::parse(&"c".repeat(32)).unwrap(), 1, 16, Rate::UNLIMITED, 1 << 20);
+        let (hub, _out) = HubHandle::new(
+            HubId::parse(&"c".repeat(32)).unwrap(),
+            1,
+            16,
+            Rate::UNLIMITED,
+            1 << 20,
+            1 << 20,
+        );
         let mut streams: Vec<_> = (0..4)
             .map(|_| match hub.open_stream(16, relay.config.window, 0) {
                 Ok(parts) => parts,
@@ -612,7 +651,14 @@ mod tests {
         };
         let relay = Relay::new(config);
         let window = u64::from(relay.config.window);
-        let (hub, _out) = HubHandle::new(HubId::parse(&"d".repeat(32)).unwrap(), 1, 16, Rate::UNLIMITED, 1 << 20);
+        let (hub, _out) = HubHandle::new(
+            HubId::parse(&"d".repeat(32)).unwrap(),
+            1,
+            16,
+            Rate::UNLIMITED,
+            1 << 20,
+            1 << 20,
+        );
         let Ok(mut parts) = hub.open_stream(16, relay.config.window, 0) else {
             panic!("stream opens")
         };
@@ -664,8 +710,8 @@ mod tests {
         let relay = Relay::new(config);
         let window = u64::from(relay.config.window);
         let rate = Rate::UNLIMITED;
-        let (attacker, _a) = HubHandle::new(HubId::parse(&"f".repeat(32)).unwrap(), 1, 64, rate, share);
-        let (victim, _v) = HubHandle::new(HubId::parse(&"g".repeat(32)).unwrap(), 2, 64, rate, share);
+        let (attacker, _a) = HubHandle::new(HubId::parse(&"f".repeat(32)).unwrap(), 1, 64, rate, share, 1 << 20);
+        let (victim, _v) = HubHandle::new(HubId::parse(&"g".repeat(32)).unwrap(), 2, 64, rate, share, 1 << 20);
         let open = |hub: &HubHandle| match hub.open_stream(64, relay.config.window, 0) {
             Ok(parts) => parts,
             Err(_) => panic!("stream opens"),
@@ -709,5 +755,50 @@ mod tests {
         assert_eq!(relay.buffered_bytes(), 0);
         assert_eq!(attacker.budget.available_permits(), share);
         assert_eq!(victim.budget.available_permits(), share);
+    }
+
+    #[test]
+    fn card_bodies_spend_the_card_budget_never_the_tunnels() {
+        // Callers that read nothing fill the card budget: past it the card
+        // is cut off (4029, "card buffer full"), and the tunnels' share and
+        // the relay-wide budget stay untouched.
+        let config = Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            ..Config::default()
+        };
+        let relay = Relay::new(config);
+        let window = u64::from(relay.config.window);
+        let card_share = 100_000;
+        let (hub, _out) = HubHandle::new(
+            HubId::parse(&"h".repeat(32)).unwrap(),
+            1,
+            16,
+            Rate::UNLIMITED,
+            1 << 20,
+            card_share,
+        );
+        let mut cards: Vec<_> = (0..4)
+            .map(|_| {
+                let charge = relay.try_charge_card(&hub, 1).expect("room for a tiny request");
+                match hub.open_card(16, relay.config.window, 0, Bytes::new(), Bytes::new(), charge) {
+                    Ok(parts) => parts,
+                    Err(_) => panic!("card opens"),
+                }
+            })
+            .collect();
+        let payload = Bytes::from(vec![1u8; 30_000]);
+        for parts in &cards {
+            data_to_device(&relay, &hub, parts.id, payload.clone(), window);
+            assert!(relay.card_buffered_bytes() <= card_share);
+        }
+        assert_eq!(relay.buffered_bytes(), 0, "the relay-wide tunnel budget");
+        assert_eq!(hub.budget.available_permits(), 1 << 20, "the hub's tunnel share");
+        let held: Vec<_> = cards.iter_mut().map(take).collect();
+        // Three 30,128-byte frames fit 100,000 (with the four tiny requests,
+        // written long ago in a real relay, still counted here); the fourth
+        // card is cut off.
+        let closed: Vec<_> = held.iter().map(|(_, code)| *code).collect();
+        assert_eq!(closed, [None, None, None, Some(close::LIMIT)]);
+        assert_eq!(relay.metrics.buffer_full_total.load(Ordering::Relaxed), 1);
     }
 }
