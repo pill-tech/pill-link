@@ -18,6 +18,7 @@ against it.
 - [Hub connection](#hub-connection-v1hubconnecthub_id)
 - [Device tunnel](#device-tunnel-v1tunnelhub_id)
 - [End-to-end encryption](#end-to-end-encryption)
+- [Cards](#cards-chub_idtoken)
 - [Pairing links](#pairing-links)
 - [HTTP endpoints](#http-endpoints)
 - [Close codes](#close-codes)
@@ -371,6 +372,172 @@ The two ephemeral public keys, the signature, the `hub_id`, the fragment
 size a version 2 stream agreed, and the sizes and timing of frames. Nothing
 else.
 
+## Cards (`/c/{hub_id}/{token}`)
+
+A hub can publish a **card**: a page, preview or file someone opens with a
+plain link, `https://<relay>/c/<hub_id>/<token>`, without Pill and without
+pairing. The relay answers the HTTP request by asking the hub over its one
+outbound connection (two more frame kinds, below) and streaming the answer
+back. Nothing about a card is stored at the relay; the hub needs no inbound
+port.
+
+**Cards are not end to end encrypted.** They are meant to be read by whoever
+holds the link (a browser, a chat app's link preview), so the relay sees the
+request and the answer in the clear, as any HTTPS reverse proxy would. Never
+send through a card what the relay must not read; private data stays on
+tunnels.
+
+### Who gets card requests
+
+A hub opts in by dialing its connection with `?cards=1`
+(`/v1/hub/connect/<hub_id>?cards=1`). A relay sends card frames only to a
+hub that did: older hubs never see a frame kind they do not know. A relay
+that predates cards ignores the query. A hub that opted in must answer
+every `CardOpen`, if only with a `Close`.
+
+### Requests
+
+| | |
+| --- | --- |
+| Path | `/c/<hub_id>/<token>` and a subpath: `` (none) or `/`, `/og.png`, `/unlock`, `/action`, `/assets/<file>` |
+| `token` | 16 to 128 characters of `A-Z a-z 0-9 - _` (Pill makes 128-bit random ones: 22 characters) |
+| `<file>` | 1 to 16 segments joined by `/`, each 1 to 128 characters (a `%XX` counts 3) of `A-Z a-z 0-9 . _ ~ - @ + , =` or `%XX`, never `.` or `..`, plain or percent-encoded (`%2e`) |
+| Methods | `GET` and `HEAD` on every subpath; `POST` only on `/unlock` and `/action`; anything else is 405 with `Allow` |
+| Query | passed on as is (without the `?`), at most 2,048 bytes (else 414) |
+| Body | `POST` only, at most 65,536 bytes (else 413); a `GET`'s or `HEAD`'s is never passed on |
+| Head | the request head JSON (below) at most 16,384 bytes (else 431) |
+| Headers | only `accept`, `accept-language`, `content-type`, `cookie`, `if-modified-since`, `if-none-match`, `if-range`, `range` and `user-agent` are passed on, names lowercased, values at most 4,096 bytes each (longer ones are dropped) |
+
+Anything else under `/c/` is 404, without waking the hub. The caller's
+address is never passed on.
+
+### Frames
+
+Two kinds join the [frame table](#frames):
+
+| kind | name | stream | body | sent by |
+| --- | --- | --- | --- | --- |
+| 7 | `CardOpen` | ≠ 0 | `window` (u32) ‖ `head_len` (u32) ‖ `head` (UTF-8 JSON, `head_len` bytes, at most 16,384) ‖ request body (the rest, at most 65,536 bytes) | relay |
+| 8 | `CardHead` | ≠ 0 | `status` (u16) ‖ `head` (UTF-8 JSON, the rest, at most 16,384 bytes) | hub |
+
+A `CardOpen` or `CardHead` with the wrong length, an oversized head or
+body, or stream 0 is a protocol error (4000), as for any frame. The
+request head:
+
+```json
+{"method":"GET","token":"Q2FyZHNBcmVQdWJsaWNMaW5r","path":"/og.png","query":"v=3","origin":"https://pill.link","headers":[["range","bytes=0-1023"]]}
+```
+
+`path` is the subpath (`/` for the card itself); `origin` is where the
+card is served (the cards origin, below, or the relay's own), so the hub
+can write absolute URLs (`og:image`). The response head:
+
+```json
+{"headers":[["content-type","text/html; charset=utf-8"],["x-pill-card-auth","fail"]]}
+```
+
+A card stream shares the stream id space and the per-hub stream cap with
+tunnels, and its life is short:
+
+1. The relay sends `CardOpen` with the hub's credit toward it (`window`).
+2. The hub answers one `CardHead` (status 200 to 599), then the response
+   body as `Data` frames: plain bytes, each at most `max_frame`, within its
+   credit (`window`, then `Window` grants as the relay writes the body to
+   the caller). Then `Close` 1000: the body is complete.
+3. Any other `Close` from the hub aborts the response: a 502 if no head
+   was sent yet, else the body is cut off. A `Data` frame before the
+   `CardHead`, a second `CardHead`, a head that is not the JSON above, or a
+   status outside 200 to 599 ends that stream (4000, and a 502), not the
+   hub's connection.
+4. The relay sends `Close` when the caller goes away (1001), when the hub
+   sends no head within 30 s (4008, and a 504), when the body carries
+   nothing for 30 s (4008), or when it passes 64 MiB (4029). The body is
+   cut off then.
+
+A hub answers `HEAD` with a head and `Close` 1000; whatever body it sends
+is dropped. A response head with both `x-pill-card-auth: ok` and `fail`
+counts as `fail`.
+
+### Answers
+
+The relay passes on the hub's status and headers, except framing and
+hop-by-hop headers (`connection`, `keep-alive`, `proxy-connection`, `te`,
+`trailer`, `transfer-encoding`, `upgrade`), headers it sets itself
+(`content-security-policy`, `content-security-policy-report-only`,
+`x-frame-options`, `strict-transport-security`, `referrer-policy`,
+`x-robots-tag`, `x-content-type-options`), `access-control-*`, `alt-svc`
+and every `x-pill-*` header. `content-length` passes on when it is a plain
+number; `set-cookie` passes on (an unlocked card's session). Every card
+answer, the relay's own included, carries:
+
+```text
+Content-Security-Policy: sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; frame-ancestors 'self' https://app.pill.link; base-uri 'none'
+Referrer-Policy: no-referrer
+X-Robots-Tag: noindex, nofollow
+X-Content-Type-Options: nosniff
+```
+
+`frame-ancestors` names the origin of the relay's Pill app URL
+(`PILL_LINK_APP_URL`), or only `'self'` when none is set, and no
+`X-Frame-Options` is sent, so the app can frame a card and nothing else
+can. `sandbox` without `allow-same-origin` runs a card's scripts in an
+opaque origin: they can never read the relay's or the app's storage
+(`localStorage['pill.hub']`) or cookies, wherever the card is served.
+
+`Cache-Control: no-store` replaces the hub's when the request is a `POST`,
+is for `/unlock`, or carries a cookie; when the hub's head had
+`x-pill-card-auth` or `x-pill-card-private` (a hub marks a password
+protected, expired or revoked card's answers with the latter); and on any
+status of 400 or more. Otherwise the hub's `Cache-Control`, if any, passes
+on.
+
+**Hub offline.** When no hub with that id is connected, or it did not dial
+with `?cards=1`, the answer is a static 503 page ("This Pill Hub is
+offline — try again shortly") with `Retry-After: 30` and `no-store`. When
+the hub is at its stream cap, the same with 503 "busy".
+
+### Cards origin
+
+With `PILL_LINK_CARDS_ORIGIN` set (`https://cards.pill.link`), cards are
+only served there: a `/c/…` request on any other host gets a 308 to the
+same path and query on the cards origin, without waking the hub, and the
+cards origin answers nothing but `/c/…` and `/healthz` (404). Card pages
+then never share an origin, cookies or storage with the relay or the app.
+Unset, cards are served on the relay's own origin, still sandboxed.
+
+### Brute-force protection
+
+Pill cards may have a password, sent to `POST /c/<hub_id>/<token>/unlock`.
+The hub says how a password went in its answer's head:
+`x-pill-card-auth: fail` or `ok` (the relay strips it). The relay keeps
+count, in memory on the Rust relay and in the hub's Durable Object storage
+on Cloudflare, keyed by the card (on Cloudflare by a SHA-256 of
+`<hub_id>/<token>`, never the token), and answers **429 Too Many Requests**
+with `Retry-After` (whole seconds) and `no-store` to an unlock it holds
+back, without passing it to the hub:
+
+- **Per card and address.** The address counts under each of its tiers
+  as the relay's other caps do: an IPv4 address alone, an IPv6 address
+  by its /64 (×1), /56 (×2) and /48 (×4). With `step` = 5 × the tier's
+  multiple, the n-th failure locks that tier when n is a multiple of
+  `step` or at least 4 × `step`: for 1 × `step` failures 60 s, 2 × 15 min,
+  3 × 1 h, 4 × and beyond 24 h. An unlock from a locked tier is held back.
+  `ok` clears the caller's tiers. A tier is forgotten 24 h after its last
+  failure or the end of its last lock, whichever is later.
+- **Per card, from everywhere.** 30 failures within 15 min, from any
+  addresses, put the whole card in a 15 min cooldown: every unlock is
+  held back until it ends.
+
+An unlock counts as a failure from the moment it is passed to the hub
+until the hub's answer says `ok` (cleared) or says nothing (not counted,
+and a tier lock that attempt alone set is lifted again), so parallel
+guesses cannot slip past a lock while their answers are on the way. A relay tracks at most 10,000 cards and 2,048 tiers per card,
+forgetting the oldest unlocked ones first.
+
+**Per address.** Every request under `/c/` is limited to 60 a minute per
+address (`CARD_LIMITER` on Cloudflare, `PILL_LINK_RATE_CARD` on the Rust
+relay), before its hub id is even read: 429.
+
 ## Pairing links
 
 ```text
@@ -412,10 +579,12 @@ https://<relay>/pair/<hub_id>#k=<hub_key>&t=<token>
 | `GET /v1/hub/{hub_id}/status` | `{"online":true\|false}`, rate-limited per address, `Access-Control-Allow-Origin: *`, `no-store` |
 | `GET /pair/{hub_id}` | redirect or page, as above |
 | `GET /secret/{hub_id}` | redirect or script-free page, as above; `no-store`, `Content-Security-Policy: default-src 'none'; …`, rate-limited per address |
+| `GET`/`HEAD`/`POST /c/{hub_id}/{token}[/…]` | a card, answered by the hub ([above](#cards-chub_idtoken)); rate-limited per address |
 | `GET /metrics` | Prometheus text, only with `Authorization: Bearer $PILL_LINK_METRICS_TOKEN`; 404 when no token is configured |
 
 Every answer carries `X-Content-Type-Options: nosniff`,
-`Referrer-Policy: no-referrer` and `X-Frame-Options: DENY`. Answers over
+`Referrer-Policy: no-referrer` and `X-Frame-Options: DENY` (but cards,
+whose `frame-ancestors` decides who may frame them). Answers over
 HTTPS (an `https://` public URL, or `X-Forwarded-Proto: https` from the
 proxy in front) also carry
 `Strict-Transport-Security: max-age=31536000; includeSubDomains`.
@@ -464,6 +633,9 @@ All configurable (see the README). The defaults:
 | hub connections | 30 a minute per address, bursts of 10 |
 | hub takeovers | 12 a minute per hub, bursts of 6 |
 | status lookups | 60 a minute per address, bursts of 20 |
+| card requests | 60 a minute per address, bursts of 60 |
+| card unlocks | per card and address: locked 60 s at 5 failures, 15 min at 10, 1 h at 15, 24 h from 20; per card: a 15 min cooldown after 30 failures in 15 min |
+| card answers | head within 30 s, body idle at most 30 s, at most 64 MiB |
 | new streams | 600 a minute per address per hub, bursts of 120; ten times that per hub from every address |
 | pings | 10 at once per connection, then one a second |
 

@@ -38,7 +38,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
 use crate::config::{Config, Rate};
-use crate::limit::{ConcurrencyLimiter, RateLimiter};
+use crate::limit::{CardGuard, ConcurrencyLimiter, RateLimiter};
 use crate::metrics::Metrics;
 
 /// Data frames queued to one hub at once; device readers wait beyond this.
@@ -106,6 +106,9 @@ pub(crate) enum DeviceOut {
     /// Data from the hub, holding its share of the buffer budget.
     Data(Bytes, BudgetCharge),
     Close(u16, String),
+    /// A card's answer head from the hub (only ever on a card stream): its
+    /// status and JSON.
+    CardHead(u16, Bytes),
 }
 
 /// A stream between a device and a hub, as the hub's side of the relay
@@ -118,6 +121,8 @@ pub(crate) struct StreamSlot {
     pub unacked: Arc<AtomicU64>,
     /// When the stream last carried data, in ms since the relay started.
     pub activity: Arc<AtomicU64>,
+    /// A card's stream (answered with `CardHead`), not a device tunnel.
+    pub card: bool,
 }
 
 /// A connected hub.
@@ -137,6 +142,8 @@ pub(crate) struct HubHandle {
     pub open_rate: RateLimiter<()>,
     /// Set when the hub let its queue fill up.
     pub overflowed: AtomicBool,
+    /// Whether the hub dialed with `?cards=1`: only then is it sent cards.
+    pub cards: AtomicBool,
 }
 
 /// Why a stream could not be opened.
@@ -184,6 +191,7 @@ impl HubHandle {
             kill: watch::channel(None).0,
             open_rate: RateLimiter::new(hub_open_ceiling(stream_rate), 1),
             overflowed: AtomicBool::new(false),
+            cards: AtomicBool::new(false),
         });
         (handle, rx)
     }
@@ -237,6 +245,29 @@ impl HubHandle {
 
     /// Opens a stream to the hub and tells it so.
     pub fn open_stream(&self, max_streams: u32, window: u32, now_ms: u64) -> Result<StreamParts, OpenError> {
+        self.open_with(max_streams, window, now_ms, None)
+    }
+
+    /// Opens a card's stream to the hub, sending it the request
+    /// (`CardOpen`: its JSON head and body).
+    pub fn open_card(
+        &self,
+        max_streams: u32,
+        window: u32,
+        now_ms: u64,
+        head: Bytes,
+        body: Bytes,
+    ) -> Result<StreamParts, OpenError> {
+        self.open_with(max_streams, window, now_ms, Some((head, body)))
+    }
+
+    fn open_with(
+        &self,
+        max_streams: u32,
+        window: u32,
+        now_ms: u64,
+        card: Option<(Bytes, Bytes)>,
+    ) -> Result<StreamParts, OpenError> {
         let mut streams = self.streams.lock().expect("streams lock");
         if self.kill.borrow().is_some() || self.out.is_closed() {
             return Err(OpenError::Gone);
@@ -252,7 +283,7 @@ impl HubHandle {
         };
         // Every frame the hub may have in flight costs at least
         // data_cost(1), so this many entries hold a whole window, and a
-        // close always fits on top.
+        // close (and a card's head) always fit on top.
         let capacity = (u64::from(window) / data_cost(1)) as usize + 4;
         let (to_device_tx, to_device_rx) = mpsc::channel(capacity);
         let parts = StreamParts {
@@ -271,9 +302,18 @@ impl HubHandle {
                 credit: parts.credit.clone(),
                 unacked: parts.unacked.clone(),
                 activity: parts.activity.clone(),
+                card: card.is_some(),
             },
         );
-        self.send(Frame::Open { stream: id, window });
+        match card {
+            None => self.send(Frame::Open { stream: id, window }),
+            Some((head, body)) => self.send(Frame::CardOpen {
+                stream: id,
+                window,
+                head,
+                body,
+            }),
+        }
         Ok(parts)
     }
 
@@ -333,6 +373,10 @@ pub struct Relay {
     pub(crate) rate_hub_takeover: RateLimiter<HubId>,
     pub(crate) rate_status: RateLimiter<IpAddr>,
     pub(crate) rate_secret: RateLimiter<IpAddr>,
+    /// Card requests from one address, before the hub id is read.
+    pub(crate) rate_card: RateLimiter<IpAddr>,
+    /// Card passwords: lockouts per card and address, and per card.
+    pub(crate) card_guard: CardGuard,
     /// New streams to one hub from one address (its [`ip_key`]), so a
     /// flood from one address cannot use up a hub's opens for everyone.
     ///
@@ -426,6 +470,8 @@ impl Relay {
             rate_hub_takeover: RateLimiter::new(config.rate_hub_takeover, KEYS),
             rate_status: RateLimiter::new(config.rate_status, KEYS),
             rate_secret: RateLimiter::new(config.rate_secret, KEYS),
+            rate_card: RateLimiter::new(config.rate_card, KEYS),
+            card_guard: CardGuard::default(),
             rate_stream_open: RateLimiter::new(config.rate_stream_open, KEYS),
             rate_push: RateLimiter::new(config.rate_push, KEYS),
             rate_push_hub: RateLimiter::new(config.rate_push, KEYS),

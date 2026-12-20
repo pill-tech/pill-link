@@ -8,6 +8,11 @@
 //! end-to-end encrypted between the device and the hub (`pill-link-crypto`);
 //! the relay forwards it unread and keeps nothing on disk.
 //!
+//! A hub that dials with `?cards=1` also answers cards: plain HTTP
+//! requests for `/c/{hub_id}/{token}`, which the relay passes to it over
+//! its connection (not end-to-end encrypted: cards are public links), with
+//! brute-force protection on card passwords (`docs/protocol.md`, "Cards").
+//!
 //! Hubs also post signed pushes to `POST /v1/push/send`; the relay checks
 //! them and hands the opaque envelope to a [`PushDispatcher`] (APNs, FCM),
 //! keeping nothing (`docs/push-protocol.md`).
@@ -23,6 +28,7 @@
 //! # }
 //! ```
 
+mod card;
 mod config;
 mod http;
 mod hub;
@@ -43,7 +49,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::extract::ConnectInfo;
 use axum::http::Request;
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -69,6 +75,11 @@ pub fn router(relay: Arc<Relay>) -> Router {
         .route("/v1/hub/{hub_id}/status", get(http::status))
         .route("/v1/tunnel/{hub_id}", get(tunnel::tunnel))
         .route(pill_link_protocol::push::PUSH_PATH, post(push::send))
+        .route("/c/{*card}", any(card::card))
+        .layer(axum::middleware::from_fn_with_state(
+            relay.clone(),
+            card::cards_host_only,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             relay.clone(),
             http::security_headers,

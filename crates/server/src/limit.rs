@@ -243,6 +243,268 @@ impl PingBudget {
     }
 }
 
+/// How long a card tier is locked at each step of its failures: 1 × the
+/// step, 2 ×, 3 ×, and 4 × or more (`docs/protocol.md`, "Brute-force
+/// protection").
+const CARD_LOCKS_MS: [u64; 4] = [60_000, 15 * 60_000, 60 * 60_000, 24 * 60 * 60_000];
+/// Failures before a tier's first lock, times the tier's multiple.
+const CARD_STEP: u32 = 5;
+/// How long a tier is remembered after its last failure or lock, whichever
+/// ends later.
+const CARD_FORGET_MS: u64 = 24 * 60 * 60_000;
+/// Failures on one card, from anywhere, within [`CARD_BURST_WINDOW_MS`] that
+/// put the whole card in a cooldown.
+const CARD_BURST: usize = 30;
+const CARD_BURST_WINDOW_MS: u64 = 15 * 60_000;
+/// The card-wide cooldown.
+const CARD_COOLDOWN_MS: u64 = 15 * 60_000;
+/// The most cards, and tiers per card, the guard remembers.
+pub(crate) const CARD_MAX_CARDS: usize = 10_000;
+pub(crate) const CARD_MAX_TIERS: usize = 2_048;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct TierRecord {
+    fails: u32,
+    locked_until: u64,
+    last_fail: u64,
+}
+
+impl TierRecord {
+    fn forgettable(&self, now: u64) -> bool {
+        // Counted from the end of its last lock too: a tier locked for a
+        // day must not be forgotten the moment that lock ends.
+        now >= self.locked_until.max(self.last_fail).saturating_add(CARD_FORGET_MS)
+    }
+}
+
+#[derive(Debug, Default)]
+struct CardRecord {
+    /// When each failure within the burst window came, oldest first.
+    recent: std::collections::VecDeque<u64>,
+    cooldown_until: u64,
+    tiers: HashMap<(IpAddr, u8), TierRecord>,
+    touched: u64,
+}
+
+impl CardRecord {
+    fn prune(&mut self, now: u64) {
+        while self
+            .recent
+            .front()
+            .is_some_and(|at| now.saturating_sub(*at) >= CARD_BURST_WINDOW_MS)
+        {
+            self.recent.pop_front();
+        }
+        self.tiers.retain(|_, tier| !tier.forgettable(now));
+    }
+
+    fn forgettable(&self, now: u64) -> bool {
+        self.recent.is_empty() && now >= self.cooldown_until && self.tiers.is_empty()
+    }
+
+    /// What is left of the longest lock that holds `ip` back, in ms.
+    fn held_for(&self, ip: IpAddr, now: u64) -> Option<u64> {
+        let mut until = self.cooldown_until;
+        for (key, _) in tiers(ip) {
+            if let Some(tier) = self.tiers.get(&key) {
+                until = until.max(tier.locked_until);
+            }
+        }
+        (until > now).then(|| until - now)
+    }
+
+    /// Counts one failure from `ip`. Answers, for each tier whose lock it
+    /// moved, the lock before and after, so a refund can lift it again.
+    fn fail(&mut self, ip: IpAddr, now: u64) -> Vec<LockChange> {
+        let mut changes = Vec::new();
+        self.recent.push_back(now);
+        if self.recent.len() >= CARD_BURST {
+            self.cooldown_until = now + CARD_COOLDOWN_MS;
+            self.recent.clear();
+        }
+        for (key, times) in tiers(ip) {
+            if !self.tiers.contains_key(&key) && self.tiers.len() >= CARD_MAX_TIERS {
+                self.evict_tier(now);
+            }
+            let tier = self.tiers.entry(key).or_default();
+            tier.fails = tier.fails.saturating_add(1);
+            tier.last_fail = now;
+            let step = CARD_STEP * u32::try_from(times).unwrap_or(u32::MAX);
+            if tier.fails % step == 0 || tier.fails >= 4 * step {
+                let level = (tier.fails / step).clamp(1, 4) as usize;
+                let before = tier.locked_until;
+                tier.locked_until = before.max(now + CARD_LOCKS_MS[level - 1]);
+                if tier.locked_until != before {
+                    changes.push(LockChange {
+                        key,
+                        before,
+                        after: tier.locked_until,
+                    });
+                }
+            }
+        }
+        changes
+    }
+
+    /// Takes back a failure counted ahead of the hub's answer that turned
+    /// out not to be one, lifting a lock it alone set (one no later
+    /// failure has moved since). A card-wide cooldown it started stays.
+    fn refund(&mut self, attempt: &UnlockAttempt) {
+        if let Some(i) = self.recent.iter().position(|t| *t == attempt.at) {
+            self.recent.remove(i);
+        }
+        for (key, _) in tiers(attempt.ip) {
+            if let Some(tier) = self.tiers.get_mut(&key) {
+                tier.fails = tier.fails.saturating_sub(1);
+            }
+        }
+        for change in &attempt.locks {
+            if let Some(tier) = self.tiers.get_mut(&change.key)
+                && tier.locked_until == change.after
+            {
+                tier.locked_until = change.before;
+            }
+        }
+    }
+
+    /// Forgets the tier that failed longest ago, an unlocked one first.
+    fn evict_tier(&mut self, now: u64) {
+        let pick = |locked: bool| {
+            self.tiers
+                .iter()
+                .filter(|(_, t)| (t.locked_until > now) == locked)
+                .min_by_key(|(_, t)| t.last_fail)
+                .map(|(k, _)| *k)
+        };
+        if let Some(key) = pick(false).or_else(|| pick(true)) {
+            self.tiers.remove(&key);
+        }
+    }
+}
+
+/// A tier's lock as one failure moved it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LockChange {
+    key: (IpAddr, u8),
+    before: u64,
+    after: u64,
+}
+
+/// An unlock passed to the hub, counted as a failure until the hub says
+/// otherwise ([`CardGuard::settle`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnlockAttempt {
+    card: String,
+    ip: IpAddr,
+    at: u64,
+    locks: Vec<LockChange>,
+}
+
+/// How the hub said an unlock went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnlockOutcome {
+    /// `x-pill-card-auth: ok`: the caller's tiers are cleared.
+    Ok,
+    /// `x-pill-card-auth: fail`: the failure stands.
+    Fail,
+    /// Nothing said (no such card, an error): not a failure after all.
+    Unknown,
+}
+
+/// Brute-force protection for card passwords: progressive lockouts per
+/// card and address tier, and a card-wide cooldown after a burst of
+/// failures from anywhere. In memory, bounded; times are ms on the
+/// relay's monotonic clock.
+pub struct CardGuard {
+    cards: Mutex<HashMap<String, CardRecord>>,
+    max_cards: usize,
+}
+
+impl Default for CardGuard {
+    fn default() -> Self {
+        Self::new(CARD_MAX_CARDS)
+    }
+}
+
+impl CardGuard {
+    /// A guard remembering at most `max_cards` cards.
+    pub fn new(max_cards: usize) -> Self {
+        Self {
+            cards: Mutex::new(HashMap::new()),
+            max_cards: max_cards.max(1),
+        }
+    }
+
+    /// Whether an unlock of `card` from `ip` may go to the hub. If so, it
+    /// counts as a failure until [`settle`](Self::settle)d, so parallel
+    /// guesses cannot slip past a lock; if not, how long until it may
+    /// (ms, more than 0).
+    pub fn attempt(&self, card: &str, ip: IpAddr, now: u64) -> Result<UnlockAttempt, u64> {
+        let mut cards = self.cards.lock().expect("card guard lock");
+        if !cards.contains_key(card) && cards.len() >= self.max_cards {
+            cards.retain(|_, record| {
+                record.prune(now);
+                !record.forgettable(now)
+            });
+            if cards.len() >= self.max_cards {
+                // Still full: forget the card touched longest ago, one that
+                // holds no lock first.
+                let pick = |locked: bool| {
+                    cards
+                        .iter()
+                        .filter(|(_, r)| {
+                            (r.cooldown_until > now || r.tiers.values().any(|t| t.locked_until > now)) == locked
+                        })
+                        .min_by_key(|(_, r)| r.touched)
+                        .map(|(k, _)| k.clone())
+                };
+                if let Some(oldest) = pick(false).or_else(|| pick(true)) {
+                    cards.remove(&oldest);
+                }
+            }
+        }
+        let record = cards.entry(card.to_owned()).or_default();
+        record.prune(now);
+        record.touched = now;
+        if let Some(wait) = record.held_for(ip, now) {
+            return Err(wait);
+        }
+        let locks = record.fail(ip, now);
+        Ok(UnlockAttempt {
+            card: card.to_owned(),
+            ip,
+            at: now,
+            locks,
+        })
+    }
+
+    /// Records how an attempt went.
+    pub fn settle(&self, attempt: UnlockAttempt, outcome: UnlockOutcome) {
+        let mut cards = self.cards.lock().expect("card guard lock");
+        let Some(record) = cards.get_mut(&attempt.card) else {
+            return;
+        };
+        match outcome {
+            UnlockOutcome::Fail => {}
+            UnlockOutcome::Unknown => record.refund(&attempt),
+            UnlockOutcome::Ok => {
+                if let Some(i) = record.recent.iter().position(|t| *t == attempt.at) {
+                    record.recent.remove(i);
+                }
+                for (key, _) in tiers(attempt.ip) {
+                    record.tiers.remove(&key);
+                }
+            }
+        }
+    }
+
+    /// Cards remembered now.
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.cards.lock().expect("card guard lock").len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,5 +665,176 @@ mod tests {
         let _c = limiter.acquire(ip).unwrap();
         drop(b);
         assert_eq!(limiter.count(ip), 1);
+    }
+
+    const MIN: u64 = 60_000;
+
+    fn v4(n: u8) -> IpAddr {
+        IpAddr::from([198, 51, 100, n])
+    }
+
+    /// Fails `n` unlocks from `ip`, each settled as `fail`, at `now`;
+    /// panics if any is held back.
+    fn fail_n(guard: &CardGuard, ip: IpAddr, n: u32, now: u64) {
+        for _ in 0..n {
+            let attempt = guard.attempt("card", ip, now).expect("let through");
+            guard.settle(attempt, UnlockOutcome::Fail);
+        }
+    }
+
+    #[test]
+    fn card_lockouts_grow_with_each_five_failures() {
+        let guard = CardGuard::default();
+        let ip = v4(1);
+        let mut now = 1_000;
+        // 5 failures: 60 s.
+        fail_n(&guard, ip, 5, now);
+        assert_eq!(guard.attempt("card", ip, now), Err(MIN));
+        assert_eq!(guard.attempt("card", ip, now + MIN - 1), Err(1));
+        // Another address is untouched; another card too.
+        assert!(guard.attempt("card", v4(2), now).is_ok());
+        assert!(guard.attempt("other", ip, now).is_ok());
+        now += MIN;
+        // 10: 15 min.
+        fail_n(&guard, ip, 5, now);
+        assert_eq!(guard.attempt("card", ip, now), Err(15 * MIN));
+        now += 15 * MIN;
+        // 15: an hour.
+        fail_n(&guard, ip, 5, now);
+        assert_eq!(guard.attempt("card", ip, now), Err(60 * MIN));
+        now += 60 * MIN;
+        // 20, and every failure after: a day.
+        fail_n(&guard, ip, 5, now);
+        assert_eq!(guard.attempt("card", ip, now), Err(24 * 60 * MIN));
+        now += 24 * 60 * MIN;
+        fail_n(&guard, ip, 1, now);
+        assert_eq!(guard.attempt("card", ip, now), Err(24 * 60 * MIN));
+    }
+
+    #[test]
+    fn failures_short_of_a_step_lock_nothing_and_ok_clears_them() {
+        let guard = CardGuard::default();
+        let ip = v4(3);
+        fail_n(&guard, ip, 4, 0);
+        let attempt = guard.attempt("card", ip, 0).unwrap();
+        guard.settle(attempt, UnlockOutcome::Ok);
+        // Cleared: four more failures still lock nothing.
+        fail_n(&guard, ip, 4, 0);
+        assert!(guard.attempt("card", ip, 0).is_ok());
+    }
+
+    #[test]
+    fn an_unknown_outcome_lifts_the_lock_it_set() {
+        // Four real failures, then an answer that says nothing: counted
+        // (and locking) while in flight, then taken back, lock and all.
+        let guard = CardGuard::default();
+        let ip = v4(6);
+        fail_n(&guard, ip, 4, 0);
+        let attempt = guard.attempt("card", ip, 0).unwrap();
+        assert_eq!(guard.attempt("card", ip, 0), Err(MIN), "locked while in flight");
+        guard.settle(attempt, UnlockOutcome::Unknown);
+        let fifth = guard.attempt("card", ip, 0).expect("the lock is lifted");
+        guard.settle(fifth, UnlockOutcome::Fail);
+        assert_eq!(guard.attempt("card", ip, 0), Err(MIN), "a real fifth failure locks");
+    }
+
+    #[test]
+    fn an_unknown_outcome_is_not_a_failure() {
+        let guard = CardGuard::default();
+        let ip = v4(4);
+        for _ in 0..20 {
+            let attempt = guard.attempt("card", ip, 0).unwrap();
+            guard.settle(attempt, UnlockOutcome::Unknown);
+        }
+        // Each was counted while in flight and taken back after.
+        assert!(guard.attempt("card", ip, 0).is_ok());
+    }
+
+    #[test]
+    fn parallel_guesses_cannot_slip_past_a_lock() {
+        // Five unlocks in flight at once: the sixth is held back before any
+        // answer comes.
+        let guard = CardGuard::default();
+        let ip = v4(5);
+        let held: Vec<_> = (0..5).map(|_| guard.attempt("card", ip, 0).unwrap()).collect();
+        assert_eq!(guard.attempt("card", ip, 0), Err(MIN));
+        for attempt in held {
+            guard.settle(attempt, UnlockOutcome::Fail);
+        }
+        assert_eq!(guard.attempt("card", ip, 0), Err(MIN));
+    }
+
+    #[test]
+    fn ipv6_tiers_lock_at_their_multiples() {
+        // Rotating /64s inside one /56: each /64 locks at 5, the /56 at 10.
+        let guard = CardGuard::default();
+        let a: IpAddr = "2001:db8:1:100::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:101::1".parse().unwrap();
+        let c: IpAddr = "2001:db8:1:102::1".parse().unwrap();
+        fail_n(&guard, a, 5, 0);
+        assert_eq!(guard.attempt("card", a, 0), Err(MIN), "the /64");
+        fail_n(&guard, b, 5, 0);
+        assert_eq!(guard.attempt("card", c, 0), Err(MIN), "a fresh /64, but its /56 has 10");
+        // Another /56 of the same /48 is free until the /48 has 20.
+        let d: IpAddr = "2001:db8:1:200::1".parse().unwrap();
+        assert!(guard.attempt("card", d, 0).is_ok());
+    }
+
+    #[test]
+    fn a_burst_from_everywhere_cools_the_whole_card_down() {
+        let guard = CardGuard::default();
+        // 29 failures from 29 addresses within 15 minutes: nobody locked.
+        for n in 0..29u8 {
+            fail_n(&guard, v4(n), 1, u64::from(n) * 1000);
+        }
+        assert!(guard.attempt("card", v4(200), 29_000).is_ok());
+        // That was the 30th (counted while in flight): the card cools down
+        // for 15 minutes, for everyone, even if its answer never comes.
+        assert_eq!(guard.attempt("card", v4(201), 29_000), Err(15 * MIN));
+        assert_eq!(guard.attempt("card", v4(202), 29_000 + 15 * MIN - 1), Err(1));
+        assert!(guard.attempt("card", v4(202), 29_000 + 15 * MIN).is_ok());
+        // Other cards are untouched.
+        assert!(guard.attempt("other", v4(201), 29_000).is_ok());
+    }
+
+    #[test]
+    fn failures_spread_past_the_window_never_cool_a_card_down() {
+        let guard = CardGuard::default();
+        for n in 0..60u32 {
+            fail_n(&guard, v4((n % 250) as u8), 1, u64::from(n) * 60_000);
+        }
+        assert!(guard.attempt("card", v4(251), 60 * 60_000).is_ok());
+    }
+
+    #[test]
+    fn tiers_are_forgotten_a_day_after_their_last_failure() {
+        let guard = CardGuard::default();
+        let ip = v4(9);
+        fail_n(&guard, ip, 4, 0);
+        let day = 24 * 60 * MIN;
+        // Four more after a day start from zero: no lock.
+        fail_n(&guard, ip, 4, day);
+        assert!(guard.attempt("card", ip, day).is_ok());
+    }
+
+    #[test]
+    fn the_guard_is_bounded() {
+        let guard = CardGuard::new(10);
+        for n in 0..100 {
+            let attempt = guard.attempt(&format!("card{n}"), v4(1), 0).unwrap();
+            guard.settle(attempt, UnlockOutcome::Fail);
+            assert!(guard.len() <= 10);
+        }
+        // Tiers per card too.
+        let guard = CardGuard::default();
+        for n in 0..(CARD_MAX_TIERS as u32 + 10) {
+            let ip = IpAddr::from(n.to_be_bytes());
+            let attempt = guard
+                .attempt("card", ip, u64::from(n))
+                .unwrap_or_else(|_| panic!("{n}"));
+            guard.settle(attempt, UnlockOutcome::Unknown);
+        }
+        let cards = guard.cards.lock().unwrap();
+        assert!(cards["card"].tiers.len() <= CARD_MAX_TIERS);
     }
 }

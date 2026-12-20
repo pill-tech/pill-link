@@ -108,6 +108,9 @@ pub struct Config {
     pub rate_secret: Rate,
     /// New streams to one hub.
     pub rate_stream_open: Rate,
+    /// Card requests (`/c/{hub_id}/{token}`) from one address, counted
+    /// before the hub id is read.
+    pub rate_card: Rate,
     /// Pushes (`POST /v1/push/send`) per address, and the same again per
     /// hub.
     pub rate_push: Rate,
@@ -132,6 +135,11 @@ pub struct Config {
     /// `<url>/{hub_id}?relay=…`. When unset, `<app_url>/secret`; when both
     /// are unset, the relay shows a short page instead.
     pub secrets_url: Option<String>,
+    /// The origin cards are served on (`https://cards.pill.link`). When
+    /// set, a card asked for on any other host is redirected there (308),
+    /// and that origin answers nothing but cards and `/healthz`. When unset,
+    /// cards are served on the relay's own origin (always sandboxed).
+    pub cards_origin: Option<String>,
     /// This relay's public origin, such as `https://pill.link`. Hubs sign
     /// it into their proof of key, so a proof made for one relay is no good
     /// at another; it is also used for the links the relay hands out.
@@ -176,12 +184,14 @@ impl Default for Config {
             rate_secret: Rate::new(60, 20),
             rate_stream_open: Rate::new(600, 120),
             rate_push: Rate::new(120, 30),
+            rate_card: Rate::new(60, 60),
             push_topics: vec![DEFAULT_APNS_TOPIC.to_owned()],
             push: None,
             client_ip_header: None,
             metrics_token: None,
             app_url: None,
             secrets_url: None,
+            cards_origin: None,
             public_url: None,
             shutdown_grace: Duration::from_secs(10),
             hsts_include_subdomains: false,
@@ -215,6 +225,8 @@ impl fmt::Debug for Config {
             .field("metrics", &self.metrics_token.as_ref().map(|_| "<token set>"))
             .field("app_url", &self.app_url)
             .field("secrets_url", &self.secrets_url)
+            .field("cards_origin", &self.cards_origin)
+            .field("rate_card", &self.rate_card)
             .field("public_url", &self.public_url)
             .field("hsts_include_subdomains", &self.hsts_include_subdomains)
             .field("rate_push", &self.rate_push)
@@ -396,6 +408,7 @@ impl Config {
             &mut c.rate_stream_open,
         )?;
         rate("PILL_LINK_RATE_PUSH", get("PILL_LINK_RATE_PUSH"), &mut c.rate_push)?;
+        rate("PILL_LINK_RATE_CARD", get("PILL_LINK_RATE_CARD"), &mut c.rate_card)?;
         if let Some(topics) = get("PILL_LINK_PUSH_TOPICS") {
             c.push_topics = topics
                 .split(',')
@@ -412,6 +425,7 @@ impl Config {
         c.metrics_token = get("PILL_LINK_METRICS_TOKEN");
         c.app_url = get("PILL_LINK_APP_URL").map(|u| u.trim_end_matches('/').to_owned());
         c.secrets_url = get("PILL_LINK_SECRETS_URL").map(|u| u.trim_end_matches('/').to_owned());
+        c.cards_origin = get("PILL_LINK_CARDS_ORIGIN").map(|u| u.trim_end_matches('/').to_owned());
         c.public_url = get("PILL_LINK_PUBLIC_URL").map(|u| u.trim_end_matches('/').to_owned());
         if let Some(value) = get("PILL_LINK_HSTS_INCLUDE_SUBDOMAINS") {
             c.hsts_include_subdomains = match value.to_ascii_lowercase().as_str() {
@@ -491,6 +505,7 @@ impl Config {
             ("rate_secret", self.rate_secret),
             ("rate_stream_open", self.rate_stream_open),
             ("rate_push", self.rate_push),
+            ("rate_card", self.rate_card),
         ] {
             if rate.per_minute > MAX_RATE || rate.burst > MAX_RATE {
                 return Err(format!("{name} must be at most {MAX_RATE} a minute and in bursts"));
@@ -524,6 +539,13 @@ impl Config {
                 return Err(format!("{name} must be a plain URL with no fragment (#)"));
             }
         }
+        if let Some(url) = &self.cards_origin {
+            let origin = parse_origin(url)
+                .map_err(|e| format!("PILL_LINK_CARDS_ORIGIN must be an origin like https://cards.pill.link: {e}"))?;
+            if self.public_url.as_deref().and_then(|u| parse_origin(u).ok()).as_deref() == Some(origin.as_str()) {
+                return Err("PILL_LINK_CARDS_ORIGIN must not be the relay's own origin".into());
+            }
+        }
         match &self.public_url {
             Some(url) => {
                 parse_origin(url)
@@ -547,6 +569,18 @@ impl Config {
             None => pill_link_protocol::canonical_origin(&format!("http://{bound}"))
                 .unwrap_or_else(|_| format!("http://{bound}")),
         }
+    }
+
+    /// The canonical cards origin, if one is set.
+    pub fn cards_origin(&self) -> Option<String> {
+        self.cards_origin.as_deref().and_then(|u| parse_origin(u).ok())
+    }
+
+    /// The origin of the Pill app URL, which may frame cards.
+    pub fn app_origin(&self) -> Option<String> {
+        self.app_url
+            .as_deref()
+            .and_then(|u| pill_link_protocol::canonical_origin(u).ok())
     }
 
     /// The limits sent to hubs in `welcome`.
@@ -627,8 +661,13 @@ mod tests {
             ("PILL_LINK_APP_URL", "https://app.example.com/"),
             ("PILL_LINK_SECRETS_URL", "https://secrets.example.com/"),
             ("PILL_LINK_RATE_SECRET", "7/3"),
+            ("PILL_LINK_RATE_CARD", "9/4"),
+            ("PILL_LINK_CARDS_ORIGIN", "https://Cards.Example.com/"),
         ])
         .unwrap();
+        assert_eq!(c.rate_card, Rate::new(9, 4));
+        assert_eq!(c.cards_origin().as_deref(), Some("https://cards.example.com"));
+        assert_eq!(c.app_origin().as_deref(), Some("https://app.example.com"));
         assert_eq!(c.listen, "127.0.0.1:9000".parse().unwrap());
         assert_eq!(c.max_frame, 32768);
         assert_eq!(c.idle_timeout, Duration::from_millis(1500));
@@ -706,6 +745,19 @@ mod tests {
         assert!(local(("PILL_LINK_MAX_BUFFER_PER_HUB", "35072")).is_ok());
         assert!(local(("PILL_LINK_MAX_BUFFER_PER_HUB", "999999999")).is_err());
         assert!(local(("PILL_LINK_HSTS_INCLUDE_SUBDOMAINS", "maybe")).is_err());
+        // The cards origin is an origin, and never the relay's own.
+        assert!(local(("PILL_LINK_CARDS_ORIGIN", "https://cards.example.com/x")).is_err());
+        assert!(local(("PILL_LINK_CARDS_ORIGIN", "javascript:alert(1)")).is_err());
+        assert!(local(("PILL_LINK_CARDS_ORIGIN", "https://cards.example.com")).is_ok());
+        assert!(
+            from(&[
+                ("PILL_LINK_LISTEN", "127.0.0.1:0"),
+                ("PILL_LINK_PUBLIC_URL", "https://pill.link"),
+                ("PILL_LINK_CARDS_ORIGIN", "https://PILL.link/"),
+            ])
+            .is_err()
+        );
+        assert!(local(("PILL_LINK_RATE_CARD", "99999999")).is_err());
         assert!(from(&[("PILL_LINK_MAX_FRAME", "100")]).is_err());
         assert!(from(&[("PILL_LINK_MAX_FRAME", "x")]).is_err());
         assert!(from(&[("PILL_LINK_WINDOW", "20000")]).is_err());

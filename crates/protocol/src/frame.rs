@@ -14,6 +14,12 @@
 //! | 4    | Window | ≠ 0    | credit (u32, > 0): more bytes the sender may send | both |
 //! | 5    | Ping   | 0      | nonce (u64) | both |
 //! | 6    | Pong   | 0      | nonce (u64), echoed | both |
+//! | 7    | CardOpen | ≠ 0  | window (u32), head_len (u32), head, request body | relay |
+//! | 8    | CardHead | ≠ 0  | status (u16), head | hub |
+//!
+//! `CardOpen` and `CardHead` carry a card's plain HTTP request and response
+//! head ([`crate::card`]): a hub only gets them when it dialed with
+//! `?cards=1`. A card stream's response body travels as `Data` frames.
 //!
 //! A stream's ids are picked by the relay. A `Data` frame costs its payload
 //! plus a flat [`FRAME_OVERHEAD`] ([`data_cost`]) in credit: a side may have
@@ -26,6 +32,7 @@
 
 use bytes::{BufMut, Bytes, BytesMut};
 
+use crate::card::{MAX_CARD_BODY, MAX_CARD_HEAD};
 use crate::close::MAX_REASON;
 
 /// Bytes before a frame's body.
@@ -53,6 +60,8 @@ const CLOSE: u8 = 3;
 const WINDOW: u8 = 4;
 const PING: u8 = 5;
 const PONG: u8 = 6;
+const CARD_OPEN: u8 = 7;
+const CARD_HEAD: u8 = 8;
 
 /// A frame on a hub's connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +106,31 @@ pub enum Frame {
         /// The ping's nonce.
         nonce: u64,
     },
+    /// Someone asked the relay for a card: a plain HTTP request for the
+    /// hub to answer on a new stream.
+    CardOpen {
+        /// The stream's id.
+        stream: u32,
+        /// Bytes the hub may send on it before the relay grants more.
+        window: u32,
+        /// The request head, JSON ([`crate::card::CardRequestHead`]), at
+        /// most [`MAX_CARD_HEAD`] bytes.
+        head: Bytes,
+        /// The request body, at most [`MAX_CARD_BODY`] bytes (empty but
+        /// for a `POST`).
+        body: Bytes,
+    },
+    /// The hub's answer to a card request: its status and head, before the
+    /// body's `Data` frames.
+    CardHead {
+        /// The stream's id.
+        stream: u32,
+        /// The HTTP status.
+        status: u16,
+        /// The response head, JSON ([`crate::card::CardResponseHead`]), at
+        /// most [`MAX_CARD_HEAD`] bytes.
+        head: Bytes,
+    },
 }
 
 /// A frame that could not be read.
@@ -129,7 +163,9 @@ impl Frame {
             Frame::Open { stream, .. }
             | Frame::Data { stream, .. }
             | Frame::Close { stream, .. }
-            | Frame::Window { stream, .. } => *stream,
+            | Frame::Window { stream, .. }
+            | Frame::CardOpen { stream, .. }
+            | Frame::CardHead { stream, .. } => *stream,
             Frame::Ping { .. } | Frame::Pong { .. } => 0,
         }
     }
@@ -163,6 +199,23 @@ impl Frame {
             Frame::Pong { nonce } => {
                 out = header(PONG, 0, 8);
                 out.put_u64(*nonce);
+            }
+            Frame::CardOpen {
+                stream,
+                window,
+                head,
+                body,
+            } => {
+                out = header(CARD_OPEN, *stream, 8 + head.len() + body.len());
+                out.put_u32(*window);
+                out.put_u32(u32::try_from(head.len()).unwrap_or(u32::MAX));
+                out.put_slice(head);
+                out.put_slice(body);
+            }
+            Frame::CardHead { stream, status, head } => {
+                out = header(CARD_HEAD, *stream, 2 + head.len());
+                out.put_u16(*status);
+                out.put_slice(head);
             }
         }
         out.freeze()
@@ -223,6 +276,34 @@ impl Frame {
             }
             PING => on_zero(Frame::Ping { nonce: u64_body(body)? }),
             PONG => on_zero(Frame::Pong { nonce: u64_body(body)? }),
+            CARD_OPEN => {
+                if body.len() < 8 {
+                    return Err(FrameError::Length);
+                }
+                let window = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+                let head_len = u32::from_be_bytes([body[4], body[5], body[6], body[7]]) as usize;
+                let rest = body.len() - 8;
+                if head_len > MAX_CARD_HEAD || head_len > rest || rest - head_len > MAX_CARD_BODY {
+                    return Err(FrameError::Length);
+                }
+                let at = HEADER_LEN + 8;
+                on_stream(Frame::CardOpen {
+                    stream,
+                    window,
+                    head: bytes.slice(at..at + head_len),
+                    body: bytes.slice(at + head_len..),
+                })
+            }
+            CARD_HEAD => {
+                if body.len() < 2 || body.len() - 2 > MAX_CARD_HEAD {
+                    return Err(FrameError::Length);
+                }
+                on_stream(Frame::CardHead {
+                    stream,
+                    status: u16::from_be_bytes([body[0], body[1]]),
+                    head: bytes.slice(HEADER_LEN + 2..),
+                })
+            }
             other => Err(FrameError::Kind(other)),
         }
     }
@@ -277,6 +358,85 @@ mod tests {
         round_trip(Frame::Window { stream: 9, credit: 1 });
         round_trip(Frame::Ping { nonce: 42 });
         round_trip(Frame::Pong { nonce: u64::MAX });
+        round_trip(Frame::CardOpen {
+            stream: 2,
+            window: 1 << 20,
+            head: Bytes::from_static(br#"{"method":"POST"}"#),
+            body: Bytes::from_static(b"password=x"),
+        });
+        round_trip(Frame::CardOpen {
+            stream: 2,
+            window: 0,
+            head: Bytes::new(),
+            body: Bytes::new(),
+        });
+        round_trip(Frame::CardHead {
+            stream: 5,
+            status: 206,
+            head: Bytes::from_static(br#"{"headers":[]}"#),
+        });
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn card_frames_match_the_cloudflare_relays_bytes() {
+        // The same vectors are pinned in cf/test (frame.ts).
+        let head = br#"{"headers":[]}"#;
+        let bytes = Frame::CardHead {
+            stream: 7,
+            status: 200,
+            head: Bytes::from_static(head),
+        }
+        .encode();
+        assert_eq!(hex(&bytes), format!("080000000700c8{}", hex(head)));
+
+        let head = br#"{"method":"GET","token":"Q2FyZHNBcmVQdWJsaWNMaW5r","path":"/","query":"","origin":"https://pill.link","headers":[]}"#;
+        let bytes = Frame::CardOpen {
+            stream: 1,
+            window: 65_536,
+            head: Bytes::from_static(head),
+            body: Bytes::new(),
+        }
+        .encode();
+        assert_eq!(
+            hex(&bytes),
+            format!("070000000100010000{:08x}{}", head.len(), hex(head))
+        );
+    }
+
+    #[test]
+    fn card_frames_are_bounded() {
+        let decode = |b: Vec<u8>| Frame::decode(&Bytes::from(b));
+        let open = |head_len: u32, head: usize, body: usize| {
+            let mut b = vec![7, 0, 0, 0, 1, 0, 0, 0, 1];
+            b.extend(head_len.to_be_bytes());
+            b.extend(std::iter::repeat_n(b'h', head));
+            b.extend(std::iter::repeat_n(b'b', body));
+            b
+        };
+        assert!(decode(open(MAX_CARD_HEAD as u32, MAX_CARD_HEAD, MAX_CARD_BODY)).is_ok());
+        assert_eq!(
+            decode(open(MAX_CARD_HEAD as u32 + 1, MAX_CARD_HEAD + 1, 0)),
+            Err(FrameError::Length)
+        );
+        assert_eq!(decode(open(4, 4, MAX_CARD_BODY + 1)), Err(FrameError::Length));
+        // A head longer than what follows.
+        assert_eq!(decode(open(10, 4, 0)), Err(FrameError::Length));
+        // Too short for its window and head length.
+        assert_eq!(decode(vec![7, 0, 0, 0, 1, 0, 0, 0]), Err(FrameError::Length));
+        assert_eq!(
+            decode(vec![7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            Err(FrameError::Stream)
+        );
+        // CardHead: a status, and a head of at most MAX_CARD_HEAD.
+        assert_eq!(decode(vec![8, 0, 0, 0, 1, 0]), Err(FrameError::Length));
+        let mut long = vec![8, 0, 0, 0, 1, 0, 200];
+        long.extend(std::iter::repeat_n(b'x', MAX_CARD_HEAD + 1));
+        assert_eq!(decode(long), Err(FrameError::Length));
+        assert!(decode(vec![8, 0, 0, 0, 1, 0, 200]).is_ok());
     }
 
     #[test]
