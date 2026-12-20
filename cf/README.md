@@ -76,22 +76,28 @@ An authenticated hub with idle tunnels lets its object hibernate, and nothing wa
   Tunnels of a hub that timed out may see an abnormal close (1006) instead of 4012 when the reset
   beats their close frame; they reconnect as for any lost connection and see 4004 until the hub is
   back.
-- **A dead socket among healthy peers costs nothing for long either.** Every close the relay starts
-  while peers stay on (a stream the hub or the relay ends, tunnels taken along when their hub goes,
-  the old socket of a hub replaced by its own reconnect (4013), a hub that missed its probe or
-  stopped reading while its successor authenticates) is watched: its peer has 10 s
-  (`PILL_LINK_CLOSE_CONFIRM_MS`) to answer it. One one-shot timer covers them all, armed only while
-  a close is unanswered and cleared by the last answer, so a healthy close leaves nothing behind. A
-  close still unanswered after that, or a device that has stopped reading while its hub is online
-  (4008), marks the socket dead. The hub is told (Close), and once no tunnel is open the object
-  resets as above: its alarm set to what is still due and made durable, the hub's `hub_offline`
-  point written when metrics are on, then `ctx.abort`. A device that stopped reading is sent no
-  close (it would queue behind what it never read), and with no other tunnel open the reset is
-  immediate. An open tunnel is never interrupted for it: the reset waits for the last one to close.
-  A connected hub goes with the object and reconnects, so the reset happens at most once a minute
-  (`shed` in storage, deleted by a later alarm once past, never given an alarm of its own); a dead
-  socket within that minute is left to the runtime. Closes to hubs still authenticating are not
-  watched: anyone can open those, and a flood of them must not reset the real hub's object.
+- **A dead socket among healthy peers costs nothing for long either.** Closes the relay starts
+  while peers stay on are watched, each with its own deadline: its peer has 10 s
+  (`PILL_LINK_CLOSE_CONFIRM_MS`) to answer it. Watched are the old socket of a hub replaced by its
+  own reconnect (4013), a hub that missed its probe or stopped reading while its successor
+  authenticates, and the closes of established tunnels (the hub has had a grant back on the
+  stream, or has sent it 512 KiB that drained or are in flight) that the hub asked for, that its
+  data or credit caused, or that its going took along. A tunnel closed for its own fault (a text,
+  empty or oversized frame, a full queue, its rate) or evicted at the stream cap is never watched,
+  nor is a tunnel that never carried a real transfer: anyone who knows a hub id can open one, and it
+  must not be able to drop the hub. Nor are closes to hubs still authenticating. One one-shot
+  timer, armed for the earliest deadline, covers them all, and the last answer clears it, so a
+  healthy close leaves nothing behind. A close still unanswered past its deadline, or an
+  established device that has stopped reading while its hub is online (4008), marks the socket
+  dead. The hub is told (Close), and once no tunnel is open the object resets as above: its alarm
+  set to what is still due and made durable, the hub's `hub_offline` point written when metrics are
+  on, then `ctx.abort`. Nothing is given up before a last check that no tunnel opened meanwhile; if
+  one did, the attempt is abandoned and the reset waits for it to close. A device that stopped
+  reading is sent no close (it would queue behind what it never read) and with no other tunnel open
+  the reset is immediate; when the reset does not happen, it gets its 4008 after all. An open tunnel
+  is never interrupted for it: the reset waits for the last one to close. A connected hub goes with
+  the object and reconnects, so the reset happens at most once every 2 minutes, longer than a hub's
+  reconnect backoff (`shed` in storage); a dead socket within that time is left to the runtime.
 
 So the bill is requests and messages actually relayed, not connected time.
 
@@ -157,7 +163,7 @@ not:
 | `/metrics` | Prometheus, with a token | none (404); use Cloudflare analytics, and the optional lifecycle points of [Metrics](#metrics) |
 | Text `ping` from a device | 1003 | `pong` (edge auto-response) |
 | Text `ping` from a hub after `welcome` | 4000 (unexpected text) | `pong` (the same auto-response covers every socket of the object) |
-| Logs and storage | short id prefixes in its own log; nothing on disk | no logs of its own, Workers Logs off; per hub id, a takeover bucket in DO storage until full again (~30 s), and pending one-shot alarms. Cloudflare sees every request. The zone's Network Error Logging (NEL) must be off: with it on, browsers report failed requests to `a.nel.cloudflare.com` with their full URLs, hub ids included |
+| Logs and storage | short id prefixes in its own log; nothing on disk | no logs of its own, Workers Logs off; per hub id, a takeover bucket in DO storage until full again (~30 s), the time of the last dead-socket reset (`shed`, until a later alarm finds it over 2 minutes old; never given an alarm of its own), and pending one-shot alarms. Cloudflare sees every request. The zone's Network Error Logging (NEL) must be off: with it on, browsers report failed requests to `a.nel.cloudflare.com` with their full URLs, hub ids included |
 
 **Checked on staging (Cloudflare's edge, 2026-12-09).** When the relay closed a device's
 *hibernatable* socket (4012 when the hub left, 4000 from a stream the hub closed), the close frame

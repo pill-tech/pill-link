@@ -470,6 +470,14 @@ test("a close the relay starts and the device answers: no reset, the hub stays o
   const device = await rawDevice(relay, keys.hubId);
   const open = await hub.nextFrame();
   assert.ok(open?.kind === "open");
+  // An established stream first (the device reads a quarter window, the hub gets its grant): its close is watched.
+  const payload = new Uint8Array(16_000);
+  const frames = Math.ceil(OPEN_WINDOW / 4 / payload.length);
+  for (let i = 0; i < frames; i++) hub.sendFrame({ kind: "data", stream: open.stream, payload });
+  for (let i = 0; i < frames; i++) assert.ok((await device.next()) instanceof Uint8Array, `frame ${i}`);
+  let grant = await hub.nextFrame();
+  while (grant && grant.kind !== "window") grant = await hub.nextFrame();
+  assert.ok(grant?.kind === "window", "the stream is established");
   hub.sendFrame({ kind: "close", stream: open.stream, code: 1000, reason: "done" });
   assert.deepEqual(await device.closed, { code: 1000, reason: "done" });
   await sleep(CLOSE_CONFIRM_MS + 2_000);
