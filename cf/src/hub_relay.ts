@@ -574,7 +574,7 @@ type CardStream = {
   complete: boolean;
   ended: boolean;
   /** An unlock charged to the brute-force guard, settled by the hub's head. */
-  guard: { key: string; tiers: AddressTier[]; at: number; locks: GuardLockChange[]; mem: boolean } | null;
+  guard: { key: string; tiers: AddressTier[]; at: number; locks: GuardLockChange[] } | null;
 };
 
 /** The reason a stream past its hub's fair-use bucket is closed with (4029). */
@@ -1042,7 +1042,7 @@ export class HubRelay extends DurableObject<Env> {
     this.flushIfIdle();
     // Last: nothing runs after an abort. What was re-armed is made durable first (an abort breaks the output gate).
     if (dead && !this.hasPeers()) {
-      await this.syncStorage();
+      await this.settleStorage();
       this.resetIfNoPeers(dead);
     } else if (deadHub) {
       // A peer keeps the object for now: the dead hub's close is watched, and the object resets once it goes unanswered.
@@ -1056,6 +1056,24 @@ export class HubRelay extends DurableObject<Env> {
       await this.ctx.storage.sync?.();
     } catch {
       // Not durable: the worst is an extra alarm wake or a takeover bucket kept a little longer.
+    }
+  }
+
+  /**
+   * Before a reset: waits for every guard write queued so far (a card's verdict settles after its caller may already
+   * have its answer, so the card can be gone while its `fail` is still queued), and any queued meanwhile, then for
+   * storage, until no guard work was queued while storage was awaited. What follows it up to the abort must not await:
+   * a reset never cuts off a verdict's write.
+   */
+  private async settleStorage(): Promise<void> {
+    for (;;) {
+      let chain: Promise<unknown>;
+      do {
+        chain = this.guardChain;
+        await chain;
+      } while (chain !== this.guardChain);
+      await this.syncStorage();
+      if (chain === this.guardChain) return;
     }
   }
 
@@ -1137,7 +1155,7 @@ export class HubRelay extends DurableObject<Env> {
       // Storage failed: the alarm still set covers it (it re-arms from the sockets).
     }
     if (this.hasPeers()) return;
-    await this.syncStorage();
+    await this.settleStorage();
     this.resetIfNoPeers(reason);
   }
 
@@ -1242,7 +1260,7 @@ export class HubRelay extends DurableObject<Env> {
       await this.ctx.storage.put(SHED_KEY, now);
       await this.forgetTakeoverIfFull(now);
       await this.rearm();
-      await this.syncStorage();
+      await this.settleStorage();
       if (this.transfers() > 0) {
         // A tunnel opened while storage was awaited: it keeps the object. This attempt's cooldown is taken back, so
         // the reset still happens once that tunnel closes.
@@ -1936,16 +1954,16 @@ export class HubRelay extends DurableObject<Env> {
         const pending = this.pendingGuards.get(key) ?? { ...(await this.loadGuard(key)), inflight: 0, dirty: false };
         guardPrune(pending.record, now);
         const wait = guardWait(pending.record, tiers, now);
-        if (wait > 0) return { wait, at: now, locks: [], mem: pending.mem };
+        if (wait > 0) return { wait, at: now, locks: [] };
         const locks = guardCharge(pending.record, tiers, now);
         // Not written yet: the hub's verdict decides whether it stands (settleGuard).
         pending.inflight += 1;
         this.pendingGuards.set(key, pending);
-        return { wait: 0, at: now, locks, mem: pending.mem };
+        return { wait: 0, at: now, locks };
       });
       // Held back at the edge: the hub never sees it.
       if (charged.wait > 0) return tooManyAttempts(env, charged.wait);
-      guard = { key, tiers, at: charged.at, locks: charged.locks, mem: charged.mem };
+      guard = { key, tiers, at: charged.at, locks: charged.locks };
     }
 
     // The hub may have gone, or filled up, while the guard was read.
@@ -2090,6 +2108,8 @@ export class HubRelay extends DurableObject<Env> {
         pending.inflight -= 1;
         const last = pending.inflight <= 0;
         if (last) this.pendingGuards.delete(guard.key);
+        // No verdict writes nothing, not even a card-wide cooldown its charge started (guardSettle): what is stored is
+        // what verdicts that stood left, their burst history included, so the next real failure starts it again.
         if (verdict === null && !(last && pending.dirty)) return;
         await this.saveGuard(guard.key, pending.record, pending.stored, pending.mem);
         pending.stored = !pending.mem && !guardEmpty(pending.record);

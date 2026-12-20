@@ -661,7 +661,13 @@ export function guardCharge(record: GuardRecord, tiers: readonly AddressTier[], 
  * burst history); no verdict (not a password answer) gives the failure back,
  * and lifts the tier locks this attempt alone set (`locks`, from
  * {@link guardCharge}: those still as it left them). A card-wide cooldown it
- * started stays. A refund that leaves a tier with no failures and no live lock
+ * started stays in `record`; the relay (`settleGuard`) writes a record after
+ * an answer with no verdict only to correct one written while it was in
+ * flight, so a cooldown started by a charge that turns out to be no failure
+ * lapses with the record in memory. Nothing that stood is lost by that: the
+ * stored record keeps the burst history of every failure that stood, so the
+ * next real failure starts the cooldown again (the Rust relay, all in memory,
+ * keeps it until it ends). A refund that leaves a tier with no failures and no live lock
  * (at `now`) forgets the tier at once, so answers without a verdict (a random
  * token's 404) leave nothing behind; the caller deletes a record left empty.
  */

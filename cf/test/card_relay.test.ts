@@ -90,6 +90,7 @@ const hubRelay = (await import(new URL("../src/hub_relay.ts", import.meta.url).h
   GUARD_PASS_KEY: string;
   GUARD_COUNT_KEY: string;
   GUARD_MAX_RECORDS: number;
+  PROBE_TIMEOUT_MS: number;
   MAX_HELD_TO_CARDS: number;
   MAX_HELD_TOTAL: number;
   CARD_DRAIN_TIMEOUT_MS: number;
@@ -121,6 +122,8 @@ function setup(t: TestContext, options: Options = {}) {
   const puts: string[] = [];
   const deletes: string[] = [];
   const aborts: string[] = [];
+  /** The guard records stored when each reset (abort) came: what a real reset would keep. */
+  const guardsAtAbort: string[][] = [];
   let alarmAt: number | null = null;
   const ctx = {
     getWebSockets: (tag: string) => sockets.filter((ws) => ws.tags.includes(tag)),
@@ -155,6 +158,7 @@ function setup(t: TestContext, options: Options = {}) {
     },
     abort: (reason: string) => {
       aborts.push(reason);
+      guardsAtAbort.push([...stored.keys()].filter((key) => key.startsWith("cg:")));
     },
   };
   const env: Record<string, string> = { PILL_LINK_APP_URL: APP };
@@ -204,6 +208,7 @@ function setup(t: TestContext, options: Options = {}) {
     sockets,
     lists,
     aborts,
+    guardsAtAbort,
     puts,
     deletes,
   };
@@ -699,6 +704,111 @@ test("a dead socket's reset waits for a live card, and goes once the card has en
   assert.equal((await answer.arrayBuffer()).byteLength, 5);
   await settle(50);
   assert.equal(s.aborts.length, 1, "the reset goes once the card has ended");
+});
+
+/** The relay's guard queue and dead-socket paths, as tests reach them. */
+type DeadSocketRelay = {
+  deadSocket: boolean;
+  shedIfDrained(reason?: string): void;
+  afterDeadSocket(reason: string): Promise<void>;
+  guarded<T>(work: () => Promise<T>): Promise<T>;
+};
+
+/** Holds the relay's guard queue busy until `release` is called: whatever is queued after waits for it. */
+function holdGuards(relay: Relay, work: () => void = () => {}): () => void {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  void (relay as unknown as DeadSocketRelay).guarded(async () => {
+    await gate;
+    work();
+  });
+  return release;
+}
+
+test("a dead socket's reset waits for a card's fail still queued behind other guard work, and keeps it", async (t) => {
+  const s = setup(t);
+  const { stream, answer } = await inFlight(s, "203.0.113.9");
+  const relay = s.relay as unknown as DeadSocketRelay;
+  // Other guard work (a sweep, another settle) holds the queue: the card's verdict settles behind it.
+  const release = holdGuards(s.relay);
+  relay.deadSocket = true;
+  // A bodyless answer ends the card with its head: the card is gone, its fail still queued.
+  await s.head(stream, 204, [["x-pill-card-auth", "fail"]]);
+  assert.equal((await answer).status, 204);
+  await settle(50);
+  assert.deepEqual(s.aborts, [], "no reset while a verdict waits to be written");
+  release();
+  await settle(50);
+  assert.equal(s.aborts.length, 1, "the reset goes once the verdict is written");
+  assert.equal(s.guardsAtAbort[0]!.length, 1, "the fail was stored before the reset");
+  assert.equal(s.stored.get(hubRelay.GUARD_COUNT_KEY), 1);
+});
+
+test("the pump's dead-socket reset waits for guard work queued before it", async (t) => {
+  // The pump's teardown, no peer left: the hub socket is done.
+  const s = setup(t);
+  s.hub.serializeAttachment({ ...(s.hub.deserializeAttachment() as object), s: "done" });
+  const release = holdGuards(s.relay, () => s.stored.set("cg:queued", { g: [], gl: 0, t: {} }));
+  const done = (s.relay as unknown as DeadSocketRelay).afterDeadSocket("dead socket");
+  await settle(50);
+  assert.deepEqual(s.aborts, [], "the pump's reset waits");
+  release();
+  await done;
+  assert.deepEqual(s.guardsAtAbort, [["cg:queued"]]);
+});
+
+test("the alarm's dead-hub reset waits for guard work queued before it", async (t) => {
+  // The alarm finds the hub dead (its probe unanswered), no peer left.
+  const a = setup(t);
+  const att = a.hub.deserializeAttachment() as { pr: number };
+  a.hub.serializeAttachment({ ...att, pr: Date.now() - hubRelay.PROBE_TIMEOUT_MS - 1 });
+  const releaseAlarm = holdGuards(a.relay, () => a.stored.set("cg:queued", { g: [], gl: 0, t: {} }));
+  const alarm = a.relay.alarm();
+  await settle(50);
+  assert.deepEqual(a.aborts, [], "the alarm's reset waits");
+  releaseAlarm();
+  await alarm;
+  assert.deepEqual(a.guardsAtAbort, [["cg:queued"]]);
+});
+
+test("a record swept while an unlock of its card is in flight is stored and counted again if that unlock fails", async (t) => {
+  const s = setup(t);
+  assert.equal((await unlock(s, "198.51.100.1", "fail")).status, 401);
+  const [key] = [...s.stored.keys()].filter((k) => k.startsWith("cg:"));
+  assert.ok(key);
+  assert.equal(s.stored.get(hubRelay.GUARD_COUNT_KEY), 1);
+  // The record expired long ago, and its sweep is due.
+  const long = Date.now() - 2 * 24 * 3_600_000;
+  s.stored.set(key!, { g: [], gl: 0, t: { ip: { f: 1, l: long, at: long } } });
+  s.stored.set(GUARD_SWEEP_KEY, long);
+  // A new unlock of the same card reads it (stored), then the sweep deletes it while that unlock is in flight.
+  const { stream, answer } = await inFlight(s, "198.51.100.2");
+  await s.relay.alarm();
+  assert.equal(s.stored.has(key!), false, "swept");
+  assert.equal(s.stored.get(hubRelay.GUARD_COUNT_KEY), undefined, "counted out");
+  await answerUnlock(s, stream, "fail");
+  assert.equal((await answer).status, 401);
+  assert.ok(s.stored.has(key!), "the failure is stored again");
+  assert.equal(s.stored.get(hubRelay.GUARD_COUNT_KEY), 1, "and counted once");
+});
+
+test("ok from one address while another's unlock is in flight, then no verdict for it: no record left, none counted", async (t) => {
+  const s = setup(t);
+  const a = await inFlight(s, "198.51.100.1");
+  const b = await inFlight(s, "198.51.100.2");
+  // A's ok stands and is written: B's charge is in the record for now.
+  await answerUnlock(s, a.stream, "ok");
+  const [key] = [...s.stored.keys()].filter((k) => k.startsWith("cg:"));
+  assert.ok(key, "written with B's charge still in it");
+  assert.equal(s.stored.get(hubRelay.GUARD_COUNT_KEY), 1);
+  // B comes back with no verdict, the last in flight: its charge is taken back, leaving nothing.
+  await answerUnlock(s, b.stream, null);
+  assert.deepEqual([...s.stored.keys()].filter((k) => k.startsWith("cg:")), []);
+  assert.equal(s.stored.get(hubRelay.GUARD_COUNT_KEY) ?? 0, 0);
+  void a.answer;
+  void b.answer;
 });
 
 test("live records: a pass resumes where it stopped, writes back nothing unchanged, and ends armed for the earliest expiry", async (t) => {
