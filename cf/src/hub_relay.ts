@@ -1999,7 +1999,7 @@ export class HubRelay extends DurableObject<Env> {
       this.settleGuard(card.guard, filtered.auth);
       card.guard = null;
     }
-    clearTimeout(card.headTimer);
+    if (card.headTimer !== undefined) clearTimeout(card.headTimer);
     card.headTimer = undefined;
     const headers = cardAnswerHeaders(this.env, card.facts, status, filtered);
     const answer = card.answer;
@@ -2093,7 +2093,7 @@ export class HubRelay extends DurableObject<Env> {
   private cardComplete(card: CardStream): void {
     card.complete = true;
     this.cards.delete(card.stream);
-    clearTimeout(card.idleTimer);
+    if (card.idleTimer !== undefined) clearTimeout(card.idleTimer);
     card.idleTimer = undefined;
     if (card.bodyless || card.queue.length === 0) this.cardFinish(card);
   }
@@ -2113,7 +2113,7 @@ export class HubRelay extends DurableObject<Env> {
 
   /** (Re)starts the body's idle clock: 30 s with nothing from the hub cuts it off (4008). */
   private cardIdle(card: CardStream): void {
-    clearTimeout(card.idleTimer);
+    if (card.idleTimer !== undefined) clearTimeout(card.idleTimer);
     card.idleTimer = setTimeout(() => this.cardAbort(card, 504, CODE.IDLE_TIMEOUT, "card body idle"), CARD_IDLE_TIMEOUT_MS);
   }
 
@@ -2145,8 +2145,8 @@ export class HubRelay extends DurableObject<Env> {
     if (card.ended) return;
     card.ended = true;
     this.liveCards.delete(card);
-    clearTimeout(card.headTimer);
-    clearTimeout(card.idleTimer);
+    if (card.headTimer !== undefined) clearTimeout(card.headTimer);
+    if (card.idleTimer !== undefined) clearTimeout(card.idleTimer);
     card.headTimer = card.idleTimer = undefined;
     this.heldToDevices -= card.queuedCost;
     card.queuedCost = 0;
