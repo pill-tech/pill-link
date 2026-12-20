@@ -29,6 +29,17 @@ pub const MAX_CARD_RESPONSE: u64 = 64 * 1024 * 1024;
 pub const CARD_HEAD_TIMEOUT_MS: u64 = 30_000;
 /// How long a card's body may carry nothing, in milliseconds.
 pub const CARD_IDLE_TIMEOUT_MS: u64 = 30_000;
+/// How long a waiting body may go unread by its caller, in milliseconds.
+pub const CARD_DRAIN_TIMEOUT_MS: u64 = 30_000;
+/// How long a card may be open in all, however steadily it trickles.
+pub const CARD_LIFETIME_MS: u64 = 300_000;
+/// The largest `CardOpen` frame (header, window, head length, head, body):
+/// the one relay → hub frame that may exceed `max_frame`.
+pub const MAX_CARD_OPEN_FRAME: usize = crate::frame::HEADER_LEN + 8 + MAX_CARD_HEAD + MAX_CARD_BODY;
+/// The most cookies one card answer may set.
+pub const MAX_SET_COOKIES: usize = 4;
+/// The longest cookie (`set-cookie` value) a card answer may set.
+pub const MAX_SET_COOKIE_LEN: usize = 4096;
 /// The hub's response header that says how a password went (`ok`/`fail`).
 pub const CARD_AUTH_HEADER: &str = "x-pill-card-auth";
 /// The hub's response header that marks a private answer (password
@@ -176,6 +187,12 @@ fn is_asset_segment(segment: &str) -> bool {
             if !(hex(i + 1) && hex(i + 2)) {
                 return false;
             }
+            // Never an encoded separator or NUL: a hub that decodes the
+            // whole subpath would see `/`, `\\` or a string end there.
+            let code = &segment[i + 1..i + 3];
+            if ["2f", "5c", "00"].iter().any(|c| code.eq_ignore_ascii_case(c)) {
+                return false;
+            }
             i += 3;
             continue;
         }
@@ -250,6 +267,57 @@ pub fn response_header_allowed(name: &str) -> bool {
     !(DROPPED_RESPONSE_HEADERS.contains(&name.as_str())
         || name.starts_with("access-control-")
         || name.starts_with("x-pill-"))
+}
+
+/// A hub's `set-cookie` value, rewritten so it can only reach its own card
+/// (`base` = `/c/<hub_id>/<token>`), or `None` when it must be dropped
+/// (`docs/protocol.md`, "Cookies"): no `Domain`, no `__Host-` name, a
+/// `Path` of `base` or below it (set to `base` when there is none), at most
+/// [`MAX_SET_COOKIE_LEN`] bytes. The Cloudflare relay's `rewriteSetCookie`
+/// gives the same bytes.
+pub fn rewrite_set_cookie(value: &str, base: &str) -> Option<String> {
+    let mut parts = value.split(';').map(str::trim).filter(|p| !p.is_empty());
+    let pair = parts.next()?;
+    let (name, _) = pair.split_once('=')?;
+    let name = name.trim();
+    if name.is_empty() || name.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("__host-")) {
+        return None;
+    }
+    let mut out = vec![pair];
+    let mut paths = 0;
+    for part in parts {
+        let key = part.split_once('=').map_or(part, |(k, _)| k).trim();
+        if key.eq_ignore_ascii_case("domain") {
+            continue;
+        }
+        if key.eq_ignore_ascii_case("path") {
+            paths += 1;
+            let path = part.split_once('=').map_or("", |(_, v)| v.trim());
+            if !path_within(path, base) {
+                return None;
+            }
+        }
+        out.push(part);
+    }
+    if paths > 1 {
+        return None;
+    }
+    let mut cookie = out.join("; ");
+    if paths == 0 {
+        cookie.push_str("; Path=");
+        cookie.push_str(base);
+    }
+    (cookie.len() <= MAX_SET_COOKIE_LEN).then_some(cookie)
+}
+
+/// Whether a cookie's `path` is `base` or below it, with no dot segments.
+fn path_within(path: &str, base: &str) -> bool {
+    if path == base {
+        return true;
+    }
+    path.strip_prefix(base)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .is_some_and(|rest| !rest.split('/').any(|s| s == "." || s == ".."))
 }
 
 /// Whether a `content-length` value is a plain number.
@@ -393,7 +461,13 @@ mod tests {
             assert!(parse_card_path(&bad).is_none(), "{bad}");
         }
         assert!(parse_card_path(&format!("/c/{HUB}/{TOKEN}/assets/{}", "x/".repeat(15) + "y")).is_some());
-        assert!(parse_card_path(&format!("/c/{HUB}/{TOKEN}/assets/a%2F")).is_some());
+        for encoded in ["a%2F", "a%2fb", "x%5Cy", "%5c", "a%00", "..%2F..%2Fsecret"] {
+            assert!(
+                parse_card_path(&format!("/c/{HUB}/{TOKEN}/assets/{encoded}")).is_none(),
+                "{encoded}"
+            );
+        }
+        assert!(parse_card_path(&format!("/c/{HUB}/{TOKEN}/assets/a%20b%41")).is_some());
     }
 
     #[test]
@@ -516,5 +590,56 @@ mod tests {
         )
         .unwrap();
         assert_eq!(card_auth(&answer), Some(CardAuth::Fail));
+    }
+
+    #[test]
+    fn cookies_only_reach_their_own_card() {
+        let base = "/c/H/T";
+        let rw = |v: &str| rewrite_set_cookie(v, base);
+        // The documented examples, byte for byte (cf/test/card.test.ts has the same).
+        assert_eq!(
+            rw("sid=1; Domain=pill.link; HttpOnly; SameSite=Lax").as_deref(),
+            Some("sid=1; HttpOnly; SameSite=Lax; Path=/c/H/T")
+        );
+        assert_eq!(
+            rw("sid=1;Path=/c/H/T/assets ; Secure").as_deref(),
+            Some("sid=1; Path=/c/H/T/assets; Secure")
+        );
+        assert_eq!(rw("sid=1; Path=/"), None);
+        assert_eq!(
+            rw("a=1; path=/c/H/T; Max-Age=60").as_deref(),
+            Some("a=1; path=/c/H/T; Max-Age=60")
+        );
+        assert_eq!(rw(" b = 2 ;; Secure").as_deref(), Some("b = 2; Secure; Path=/c/H/T"));
+        assert_eq!(
+            rw("a=1; domain=.pill.link; PATH=/c/H/T/x").as_deref(),
+            Some("a=1; PATH=/c/H/T/x")
+        );
+        // Dropped: another card, a prefix that is not a parent, dot segments,
+        // two paths, __Host-, no name, too long.
+        for bad in [
+            "a=1; Path=/c/H/U",
+            "a=1; Path=/c/H/Tx",
+            "a=1; Path=/c/H/T/../U",
+            "a=1; Path=/c/H/T/./x",
+            "a=1; Path=/c/H/T; Path=/",
+            "__Host-a=1; Secure; Path=/",
+            "__HOST-a=1",
+            "=1",
+            "novalue",
+            "",
+        ] {
+            assert_eq!(rw(bad), None, "{bad}");
+        }
+        assert!(rw(&format!("a={}", "x".repeat(MAX_SET_COOKIE_LEN))).is_none());
+        assert!(
+            rw(&format!(
+                "a={}",
+                "x".repeat(MAX_SET_COOKIE_LEN - 2 - "; Path=/c/H/T".len())
+            ))
+            .is_some()
+        );
+        // __Secure- cookies are fine (they only demand Secure).
+        assert!(rw("__Secure-a=1; Secure").is_some());
     }
 }

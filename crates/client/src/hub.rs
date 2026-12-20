@@ -942,7 +942,8 @@ pub enum ServeEnd {
 /// `handler` on every stream that finishes its handshake. Returns when
 /// `shutdown` turns true (or its sender is dropped), or when other
 /// connections of the same hub took over
-/// [`HubOptions::stop_after_replaced`] times in a row.
+/// [`HubOptions::stop_after_replaced`] times in a row. Never takes cards
+/// ([`HubOptions::cards`] is ignored): use [`serve_with_cards`].
 pub async fn serve<F, Fut>(
     relay: &str,
     identity: Arc<HubIdentity>,
@@ -954,6 +955,12 @@ where
     F: Fn(SecureStream) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
+    // No card handler here: a hub that dialed ?cards=1 would leave every
+    // card to time out (504). Cards take serve_with_cards.
+    let options = HubOptions {
+        cards: false,
+        ..options
+    };
     serve_inner(relay, identity, options, shutdown, Arc::new(handler), None).await
 }
 

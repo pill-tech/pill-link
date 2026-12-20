@@ -111,6 +111,22 @@ pub struct Config {
     /// Card requests (`/c/{hub_id}/{token}`) from one address, counted
     /// before the hub id is read.
     pub rate_card: Rate,
+    /// Cards open to one hub at once (past it: 503 busy).
+    pub max_cards_per_hub: usize,
+    /// Bytes one hub's cards may hold at the relay (requests on their way
+    /// to the hub, bodies waiting for their callers), apart from the
+    /// tunnels' share: a card can never shed a tunnel.
+    pub card_buffer_per_hub: usize,
+    /// The same over every hub, apart from `buffer_budget`.
+    pub card_buffer_budget: usize,
+    /// How long the hub has to send a card's head.
+    pub card_head_timeout: Duration,
+    /// How long a card's body may carry nothing from the hub.
+    pub card_idle_timeout: Duration,
+    /// How long a card's caller may read nothing of a waiting body.
+    pub card_drain_timeout: Duration,
+    /// How long a card may be open in all.
+    pub card_lifetime: Duration,
     /// Pushes (`POST /v1/push/send`) per address, and the same again per
     /// hub.
     pub rate_push: Rate,
@@ -185,6 +201,13 @@ impl Default for Config {
             rate_stream_open: Rate::new(600, 120),
             rate_push: Rate::new(120, 30),
             rate_card: Rate::new(60, 60),
+            max_cards_per_hub: 64,
+            card_buffer_per_hub: 2 * 1024 * 1024,
+            card_buffer_budget: 16 * 1024 * 1024,
+            card_head_timeout: Duration::from_millis(pill_link_protocol::card::CARD_HEAD_TIMEOUT_MS),
+            card_idle_timeout: Duration::from_millis(pill_link_protocol::card::CARD_IDLE_TIMEOUT_MS),
+            card_drain_timeout: Duration::from_millis(pill_link_protocol::card::CARD_DRAIN_TIMEOUT_MS),
+            card_lifetime: Duration::from_millis(pill_link_protocol::card::CARD_LIFETIME_MS),
             push_topics: vec![DEFAULT_APNS_TOPIC.to_owned()],
             push: None,
             client_ip_header: None,
@@ -492,6 +515,10 @@ impl Config {
             ("shutdown_grace", self.shutdown_grace),
             ("write_timeout", self.write_timeout),
             ("header_read_timeout", self.header_read_timeout),
+            ("card_head_timeout", self.card_head_timeout),
+            ("card_idle_timeout", self.card_idle_timeout),
+            ("card_drain_timeout", self.card_drain_timeout),
+            ("card_lifetime", self.card_lifetime),
         ] {
             if value < Duration::from_millis(10) || value > MAX_DURATION {
                 return Err(format!("{name} must be between 10 ms and {} s", MAX_DURATION.as_secs()));
@@ -538,6 +565,17 @@ impl Config {
             if url.contains('#') || !url.bytes().all(|b| b.is_ascii_graphic()) {
                 return Err(format!("{name} must be a plain URL with no fragment (#)"));
             }
+        }
+        // A card's budget must take its largest request, and a frame of its
+        // answer, and fit in the budget for all.
+        let card_min = pill_link_protocol::card::MAX_CARD_OPEN_FRAME as u64 + data_cost(self.max_frame as usize);
+        if (self.card_buffer_per_hub as u64) < card_min || self.card_buffer_per_hub > self.card_buffer_budget {
+            return Err(format!(
+                "card_buffer_per_hub must be between {card_min} and card_buffer_budget"
+            ));
+        }
+        if self.max_cards_per_hub == 0 {
+            return Err("max_cards_per_hub must be more than 0".into());
         }
         if let Some(url) = &self.cards_origin {
             let origin = parse_origin(url)
@@ -640,7 +678,9 @@ mod tests {
         // and one frame read but not yet queued.
         let per_socket = 8 * 1024 + frame + (2 * (frame + 5) + 4096) + frame;
         let sockets = (c.max_tunnels + c.max_hubs + c.max_pending_auth) * per_socket;
-        let worst = sockets + c.buffer_budget;
+        // A hub's socket may also hold one CardOpen being written.
+        let card_opens = c.max_hubs * (pill_link_protocol::card::MAX_CARD_OPEN_FRAME + 14);
+        let worst = sockets + card_opens + c.buffer_budget + c.card_buffer_budget;
         assert!(worst < 700 * 1024 * 1024, "{} MiB", worst >> 20);
     }
 

@@ -401,15 +401,23 @@ every `CardOpen`, if only with a `Close`.
 | --- | --- |
 | Path | `/c/<hub_id>/<token>` and a subpath: `` (none) or `/`, `/og.png`, `/unlock`, `/action`, `/assets/<file>` |
 | `token` | 16 to 128 characters of `A-Z a-z 0-9 - _` (Pill makes 128-bit random ones: 22 characters) |
-| `<file>` | 1 to 16 segments joined by `/`, each 1 to 128 characters (a `%XX` counts 3) of `A-Z a-z 0-9 . _ ~ - @ + , =` or `%XX`, never `.` or `..`, plain or percent-encoded (`%2e`) |
+| `<file>` | 1 to 16 segments joined by `/`, each 1 to 128 characters (a `%XX` counts 3) of `A-Z a-z 0-9 . _ ~ - @ + , =` or `%XX`, never `.` or `..`, plain or percent-encoded (`%2e`), and never an encoded separator or NUL (`%2f`, `%5c`, `%00`, any case) |
 | Methods | `GET` and `HEAD` on every subpath; `POST` only on `/unlock` and `/action`; anything else is 405 with `Allow` |
-| Query | passed on as is (without the `?`), at most 2,048 bytes (else 414) |
+| Query | passed on (without the `?`), at most 2,048 bytes (else 414) |
 | Body | `POST` only, at most 65,536 bytes (else 413); a `GET`'s or `HEAD`'s is never passed on |
 | Head | the request head JSON (below) at most 16,384 bytes (else 431) |
-| Headers | only `accept`, `accept-language`, `content-type`, `cookie`, `if-modified-since`, `if-none-match`, `if-range`, `range` and `user-agent` are passed on, names lowercased, values at most 4,096 bytes each (longer ones are dropped) |
+| Headers | only `accept`, `accept-language`, `content-type`, `cookie`, `if-modified-since`, `if-none-match`, `if-range`, `range` and `user-agent` are passed on, names lowercased, values at most 4,096 bytes each (longer ones are dropped); repeated `cookie` headers are joined into one with `; ` |
 
 Anything else under `/c/` is 404, without waking the hub. The caller's
-address is never passed on.
+address is never passed on. Path and query are passed on as the relay's
+HTTP stack hands them over: a Worker's URL parser may normalize some
+characters (WHATWG URL), and a relay may drop header values that are not
+visible ASCII. Hubs must not rely on either byte for byte.
+
+**Hubs serving assets** must decode the subpath segment by segment (never
+the whole path at once), and check that the file resolved stays inside
+the card's assets folder: the relay's segment rules are a first line, not
+the only one.
 
 ### Frames
 
@@ -421,7 +429,11 @@ Two kinds join the [frame table](#frames):
 | 8 | `CardHead` | ≠ 0 | `status` (u16) ‖ `head` (UTF-8 JSON, the rest, at most 16,384 bytes) | hub |
 
 A `CardOpen` or `CardHead` with the wrong length, an oversized head or
-body, or stream 0 is a protocol error (4000), as for any frame. The
+body, or stream 0 is a protocol error (4000), as for any frame.
+`CardOpen` is the one relay → hub frame that may exceed `max_frame`: up to
+5 + 8 + 16,384 + 65,536 = 81,933 bytes. A hub that opts in to cards must
+take WebSocket messages that large, and a relay must be able to write
+them. The
 request head:
 
 ```json
@@ -451,11 +463,23 @@ tunnels, and its life is short:
    hub's connection.
 4. The relay sends `Close` when the caller goes away (1001), when the hub
    sends no head within 30 s (4008, and a 504), when the body carries
-   nothing for 30 s (4008), or when it passes 64 MiB (4029). The body is
-   cut off then.
+   nothing for 30 s (4008), when the caller reads nothing of a waiting
+   body for 30 s (4008), when the card has been open 300 s in all (4008,
+   however steadily it trickles), or when the body passes 64 MiB or the
+   card budget below (4029). The body is cut off then.
 
-A hub answers `HEAD` with a head and `Close` 1000; whatever body it sends
-is dropped. A response head with both `x-pill-card-auth: ok` and `fail`
+**What the relay holds for cards** is its own budget, never the tunnels':
+a card body waiting for its caller can never shed a tunnel (4029). On the
+Rust relay at most 64 cards are open per hub, their bodies hold at most
+2 MiB per hub and 32 MiB relay-wide; on Cloudflare at most 64 cards per
+hub (counted until the caller has read the last byte, not only until the
+hub's `Close`), holding at most 8 MiB. A card whose body would pass its
+budget is cut off (4029, "card buffer full"); past the card cap the
+answer is 503 "busy".
+
+A hub answers `HEAD` (and any 204, 205 or 304) with a head and `Close`
+1000; whatever body it sends is dropped, and the relay ends the stream
+itself once the head is passed on. A response head with both `x-pill-card-auth: ok` and `fail`
 counts as `fail`.
 
 ### Answers
@@ -467,8 +491,8 @@ hop-by-hop headers (`connection`, `keep-alive`, `proxy-connection`, `te`,
 `x-frame-options`, `strict-transport-security`, `referrer-policy`,
 `x-robots-tag`, `x-content-type-options`), `access-control-*`, `alt-svc`
 and every `x-pill-*` header. `content-length` passes on when it is a plain
-number; `set-cookie` passes on (an unlocked card's session). Every card
-answer, the relay's own included, carries:
+number. `set-cookie` passes on only as below. Every card answer, the
+relay's own included, carries:
 
 ```text
 Content-Security-Policy: sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; frame-ancestors 'self' https://app.pill.link; base-uri 'none'
@@ -491,6 +515,27 @@ protected, expired or revoked card's answers with the latter); and on any
 status of 400 or more. Otherwise the hub's `Cache-Control`, if any, passes
 on.
 
+**Cookies.** Every hub's cards share one origin, so a hub may only set
+cookies for its own card. With `base` = `/c/<hub_id>/<token>` (as in the
+request path), each `set-cookie`, in order:
+
+1. Split on `;`; each part is trimmed and empty parts are dropped. The
+   first is `name=value` (no `=`, or an empty name: the cookie is
+   dropped). A name starting with `__Host-` (any case) is dropped.
+2. Every `Domain` attribute (any case) is dropped: cookies stay host-only.
+3. `Path` (any case): none → `Path=<base>` is appended last; exactly one,
+   whose value is `base` or starts with `base/` and has no `.` or `..`
+   segment → kept as written; anything else (a wider or other path, or
+   two `Path`s) → the cookie is dropped.
+4. The parts are joined again with `; `. A cookie longer than 4,096 bytes
+   is dropped, and only the first 4 that survive pass on.
+
+So `sid=1; Domain=pill.link; HttpOnly; SameSite=Lax` becomes
+`sid=1; HttpOnly; SameSite=Lax; Path=/c/<hub_id>/<token>`,
+`sid=1;Path=/c/<hub_id>/<token>/assets ; Secure` becomes
+`sid=1; Path=/c/<hub_id>/<token>/assets; Secure`, and `sid=1; Path=/` is
+dropped.
+
 **Hub offline.** When no hub with that id is connected, or it did not dial
 with `?cards=1`, the answer is a static 503 page ("This Pill Hub is
 offline — try again shortly") with `Retry-After: 30` and `no-store`. When
@@ -501,9 +546,17 @@ the hub is at its stream cap, the same with 503 "busy".
 With `PILL_LINK_CARDS_ORIGIN` set (`https://cards.pill.link`), cards are
 only served there: a `/c/…` request on any other host gets a 308 to the
 same path and query on the cards origin, without waking the hub, and the
-cards origin answers nothing but `/c/…` and `/healthz` (404). Card pages
-then never share an origin, cookies or storage with the relay or the app.
+cards origin answers nothing but `/c/…` and `/healthz` (404); it may not
+be the relay's own origin or the app's. Card pages then never share an
+origin or storage with the relay or the app.
 Unset, cards are served on the relay's own origin, still sandboxed.
+
+**A hosted relay should not serve cards without a cards origin.** Unset,
+any hub's pages and forms appear at `https://<relay>/c/…`, the domain
+every pairing link uses. A subdomain (`cards.pill.link`) is still
+same-site with the relay and the app, so prefer an origin on a separate
+registrable domain. pill.link turns cards on only once one is set (an
+owner decision at deploy).
 
 ### Brute-force protection
 
@@ -531,8 +584,14 @@ back, without passing it to the hub:
 An unlock counts as a failure from the moment it is passed to the hub
 until the hub's answer says `ok` (cleared) or says nothing (not counted,
 and a tier lock that attempt alone set is lifted again), so parallel
-guesses cannot slip past a lock while their answers are on the way. A relay tracks at most 10,000 cards and 2,048 tiers per card,
-forgetting the oldest unlocked ones first.
+guesses cannot slip past a lock while their answers are on the way. A
+refund that leaves a tier at no failures and no lock forgets the tier at
+once, and a card with nothing left is forgotten too, so answers without a
+verdict (a random token's 404) leave nothing behind. The Rust relay
+tracks at most 1,000 cards per hub, 2,048 tiers per card and 250,000
+tiers relay-wide, forgetting the oldest unlocked ones first (the same
+hub's before another's); Cloudflare keeps a record per card in the hub's
+own object and sweeps them a page at a time.
 
 **Per address.** Every request under `/c/` is limited to 60 a minute per
 address (`CARD_LIMITER` on Cloudflare, `PILL_LINK_RATE_CARD` on the Rust
