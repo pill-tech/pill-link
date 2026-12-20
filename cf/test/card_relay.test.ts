@@ -81,11 +81,18 @@ type Relay = {
   webSocketMessage(ws: FakeSocket, message: string | ArrayBuffer): Promise<void>;
   webSocketClose(ws: FakeSocket, code: number, reason: string, wasClean: boolean): Promise<void>;
 };
-const { HubRelay, CARD_WINDOW, GUARD_SWEEP_KEY } = (await import(new URL("../src/hub_relay.ts", import.meta.url).href)) as {
+const hubRelay = (await import(new URL("../src/hub_relay.ts", import.meta.url).href)) as {
   HubRelay: new (ctx: unknown, env: Record<string, string>) => Relay;
   CARD_WINDOW: number;
   GUARD_SWEEP_KEY: string;
+  GUARD_SWEEP_PAGE: number;
+  GUARD_SWEEP_PAGES: number;
+  MAX_HELD_TO_CARDS: number;
+  MAX_HELD_TOTAL: number;
+  CARD_DRAIN_TIMEOUT_MS: number;
+  CARD_LIFETIME_MS: number;
 };
+const { HubRelay, CARD_WINDOW, GUARD_SWEEP_KEY } = hubRelay;
 const card = (await import(new URL("../src/card.ts", import.meta.url).href)) as typeof import("../src/card.ts");
 
 const HUB = "a".repeat(32);
@@ -107,6 +114,8 @@ function setup(t: TestContext, options: Options = {}) {
   });
   const sockets: FakeSocket[] = [hub];
   const stored = new Map<string, unknown>();
+  const lists: { prefix: string; limit?: number; startAfter?: string }[] = [];
+  const aborts: string[] = [];
   let alarmAt: number | null = null;
   const ctx = {
     getWebSockets: (tag: string) => sockets.filter((ws) => ws.tags.includes(tag)),
@@ -129,8 +138,14 @@ function setup(t: TestContext, options: Options = {}) {
         stored.set(key, structuredClone(value));
       },
       delete: async (key: string) => stored.delete(key),
-      list: async ({ prefix }: { prefix: string }) =>
-        new Map([...stored].filter(([key]) => key.startsWith(prefix)).map(([k, v]) => [k, structuredClone(v)])),
+      list: async ({ prefix, limit, startAfter }: { prefix: string; limit?: number; startAfter?: string }) => {
+        lists.push({ prefix, limit, startAfter });
+        const keys = [...stored.keys()].filter((key) => key.startsWith(prefix) && (startAfter === undefined || key > startAfter)).sort();
+        return new Map(keys.slice(0, limit ?? keys.length).map((k) => [k, structuredClone(stored.get(k))]));
+      },
+    },
+    abort: (reason: string) => {
+      aborts.push(reason);
     },
   };
   const env: Record<string, string> = { PILL_LINK_APP_URL: APP };
@@ -162,7 +177,7 @@ function setup(t: TestContext, options: Options = {}) {
   const head = (stream: number, status: number, headers: [string, string][] = []) =>
     send({ kind: "card-head", stream, status, head: utf8.encode(JSON.stringify({ headers })) });
   const opens = () => hub.frames().filter((f) => f.kind === "card-open");
-  return { relay, hub, ask, send, head, opens, stored, alarm: () => alarmAt, sockets };
+  return { relay, hub, ask, send, head, opens, stored, alarm: () => alarmAt, sockets, lists, aborts };
 }
 
 /** Lets the relay's awaits (the guard's digest and storage) run. */
@@ -257,7 +272,7 @@ test("credit goes back to the hub as the caller reads, coalesced", async (t) => 
   const stream = opens()[0]!.stream;
   await head(stream, 200, [["content-type", "application/octet-stream"]]);
   const reader = (await pending).body!.getReader();
-  const chunk = new Uint8Array(300 * 1024);
+  const chunk = new Uint8Array(200 * 1024);
   await send({ kind: "data", stream, payload: chunk });
   assert.equal((await reader.read()).value?.length, chunk.length);
   const windows = hub.frames().filter((f) => f.kind === "window");
@@ -294,7 +309,7 @@ test("an early close is a 502; data before the head and a bad head end the strea
   assert.equal(hub.closed, null, "the hub stays connected");
 });
 
-test("HEAD: the head only; whatever body the hub sends is dropped and its credit handed back", async (t) => {
+test("HEAD: the head only; the relay ends the stream itself (1000), whatever the hub sends after is dropped", async (t) => {
   const { ask, opens, head, send, hub } = setup(t);
   const pending = ask({ method: "HEAD" });
   await settle();
@@ -304,9 +319,23 @@ test("HEAD: the head only; whatever body the hub sends is dropped and its credit
   assert.equal(answer.status, 200);
   assert.equal(answer.body, null);
   assert.equal(answer.headers.get("content-length"), "5");
+  assert.deepEqual(hub.frames().filter((f) => f.kind === "close"), [{ kind: "close", stream, code: 1000, reason: "" }]);
   await send({ kind: "data", stream, payload: utf8.encode("hello") });
-  assert.deepEqual(hub.frames().filter((f) => f.kind === "window"), [{ kind: "window", stream, credit: 5 + 128 }]);
   await send({ kind: "close", stream, code: 1000, reason: "" });
+  assert.equal(hub.closed, null, "late frames on an ended card never end the hub");
+});
+
+test("bodyless answers (204, 304) never hold a card slot, even from a hub that never closes them", async (t) => {
+  const { ask, opens, head, hub } = setup(t, { maxStreams: 1 });
+  for (const status of [204, 304, 204]) {
+    const pending = ask();
+    await settle();
+    const stream = opens().at(-1)!.stream;
+    await head(stream, status);
+    assert.equal((await pending).status, status);
+    assert.deepEqual(hub.frames().filter((f) => f.kind === "close").at(-1), { kind: "close", stream, code: 1000, reason: "" });
+  }
+  assert.equal(opens().length, 3, "each one freed the hub's only slot");
 });
 
 test("no head within 30 s: 504, and the hub is told 4008", async (t) => {
@@ -442,4 +471,130 @@ test("an answer with no verdict lifts the lock its own attempt set: four failure
   await settle();
   assert.equal((await unlock(s, "203.0.113.9", "fail")).status, 401, "allowed again: a real fifth failure");
   assert.equal((await unlock(s, "203.0.113.9", "fail")).status, 429, "which locks");
+});
+
+/** A card answered 200 with `bytes` of body (left unread), its stream id and the caller's answer. */
+async function unreadCard(s: ReturnType<typeof setup>, bytes: number): Promise<{ stream: number; answer: Response }> {
+  const pending = s.ask();
+  await settle();
+  const stream = s.opens().at(-1)!.stream;
+  await s.head(stream, 200, [["content-type", "application/octet-stream"]]);
+  const answer = await pending;
+  if (bytes > 0) await s.send({ kind: "data", stream, payload: new Uint8Array(bytes) });
+  return { stream, answer };
+}
+
+function held(relay: Relay): { toDevices: number; toCards: number } {
+  const r = relay as unknown as { heldToDevices: number; heldToCards: number };
+  return { toDevices: r.heldToDevices, toCards: r.heldToCards };
+}
+
+test("card bodies have a budget of their own: callers that never read cut off only their own cards, never a tunnel's room", async (t) => {
+  const s = setup(t);
+  assert.ok(hubRelay.MAX_HELD_TOTAL + hubRelay.MAX_HELD_TO_CARDS <= 56 * 1024 * 1024, "within the isolate");
+  const full = hubRelay.MAX_HELD_TO_CARDS / CARD_WINDOW;
+  for (let i = 0; i < full; i++) await unreadCard(s, CARD_WINDOW - 128);
+  assert.deepEqual(held(s.relay), { toDevices: 0, toCards: hubRelay.MAX_HELD_TO_CARDS });
+  const { stream } = await unreadCard(s, 1000);
+  assert.deepEqual(
+    s.hub.frames().filter((f) => f.kind === "close").at(-1),
+    { kind: "close", stream, code: 4029, reason: "card buffer full" },
+    "the card past the budget is cut off",
+  );
+  assert.equal(held(s.relay).toDevices, 0, "the tunnels' budget was never touched");
+  assert.equal(s.hub.closed, null);
+});
+
+test("a body the caller never reads is cut off after 30 s, even once the hub finished it; until then it holds its slot", async (t) => {
+  const s = setup(t, { maxStreams: 1 });
+  const { stream, answer } = await unreadCard(s, 10);
+  await s.send({ kind: "close", stream, code: 1000, reason: "" });
+  // Complete at the hub, unread by the caller: still a card, so the hub's only slot is taken.
+  const busy = await s.ask();
+  assert.equal(busy.status, 503);
+  t.mock.timers.tick(hubRelay.CARD_DRAIN_TIMEOUT_MS);
+  await assert.rejects(answer.text(), "the body is cut off");
+  assert.equal(held(s.relay).toCards, 0);
+  // The hub's stream had ended already: nothing more is said to it.
+  assert.equal(s.hub.frames().filter((f) => f.kind === "close").length, 0);
+  const next = s.ask();
+  await settle();
+  assert.equal(s.opens().length, 2, "the slot is free again");
+  void next;
+});
+
+test("a body the caller stops reading mid-way is cut off after 30 s, and the hub is told 4008", async (t) => {
+  const s = setup(t);
+  const { stream } = await unreadCard(s, 10);
+  // The hub keeps sending (its idle clock starts again); the caller's clock does not, as it reads nothing.
+  t.mock.timers.tick(15_000);
+  await s.send({ kind: "data", stream, payload: utf8.encode("more") });
+  t.mock.timers.tick(hubRelay.CARD_DRAIN_TIMEOUT_MS - 15_000 - 1);
+  assert.equal(s.hub.frames().filter((f) => f.kind === "close").length, 0);
+  t.mock.timers.tick(1);
+  assert.deepEqual(s.hub.frames().filter((f) => f.kind === "close").at(-1), {
+    kind: "close",
+    stream,
+    code: 4008,
+    reason: "the caller is not reading",
+  });
+});
+
+test("a card lives at most 300 s, however steadily its hub trickles and its caller reads", async (t) => {
+  const s = setup(t);
+  const { stream, answer } = await unreadCard(s, 0);
+  const reader = answer.body!.getReader();
+  let at = 0;
+  while (at + 20_000 < hubRelay.CARD_LIFETIME_MS) {
+    t.mock.timers.tick(20_000);
+    at += 20_000;
+    await s.send({ kind: "data", stream, payload: utf8.encode("x") });
+    assert.equal((await reader.read()).value?.length, 1);
+  }
+  t.mock.timers.tick(hubRelay.CARD_LIFETIME_MS - at);
+  await assert.rejects(reader.read());
+  assert.deepEqual(s.hub.frames().filter((f) => f.kind === "close").at(-1), { kind: "close", stream, code: 4008, reason: "card lifetime" });
+});
+
+test("unlocks answered without a verdict (a random token's 404) leave no guard record behind", async (t) => {
+  const s = setup(t);
+  for (let i = 0; i < 3; i++) assert.equal((await unlock(s, `198.51.100.${i}`, null)).status, 401);
+  await settle();
+  assert.deepEqual([...s.stored.keys()].filter((k) => k.startsWith("cg:")), []);
+});
+
+test("the alarm sweeps guard records a page at a time, and comes back soon for the rest", async (t) => {
+  const s = setup(t);
+  const count = hubRelay.GUARD_SWEEP_PAGE * hubRelay.GUARD_SWEEP_PAGES + 10;
+  const long = Date.now() - 2 * 24 * 3_600_000;
+  for (let i = 0; i < count; i++) {
+    s.stored.set(`cg:${String(i).padStart(64, "0")}`, { g: [], gl: 0, t: { ip: { f: 1, l: long, at: long } } });
+  }
+  s.stored.set(GUARD_SWEEP_KEY, long);
+  await s.relay.alarm();
+  assert.ok(s.lists.every((l) => l.limit === hubRelay.GUARD_SWEEP_PAGE), "never one unbounded list");
+  assert.equal(s.lists.length, hubRelay.GUARD_SWEEP_PAGES);
+  assert.equal([...s.stored.keys()].filter((k) => k.startsWith("cg:")).length, 10);
+  const again = s.stored.get(GUARD_SWEEP_KEY) as number;
+  assert.ok(again - Date.now() <= 10_000, "the rest are swept soon");
+  assert.ok(s.alarm() !== null && s.alarm()! <= again);
+  t.mock.timers.setTime(again);
+  await s.relay.alarm();
+  assert.deepEqual([...s.stored.keys()].filter((k) => k.startsWith("cg")), []);
+});
+
+test("a dead socket's reset waits for a live card, and goes once the card has ended", async (t) => {
+  const s = setup(t);
+  const { stream, answer } = await unreadCard(s, 5);
+  const relay = s.relay as unknown as { deadSocket: boolean; shedIfDrained(reason?: string): void };
+  relay.deadSocket = true;
+  relay.shedIfDrained();
+  await settle();
+  assert.deepEqual(s.aborts, [], "never while a card is in flight");
+  await s.send({ kind: "close", stream, code: 1000, reason: "" });
+  await settle();
+  assert.deepEqual(s.aborts, [], "nor while its caller has the body's tail to read");
+  assert.equal((await answer.arrayBuffer()).byteLength, 5);
+  await settle(50);
+  assert.equal(s.aborts.length, 1, "the reset goes once the card has ended");
 });

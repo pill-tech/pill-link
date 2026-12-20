@@ -193,3 +193,26 @@ test("answers that are not cards still carry X-Frame-Options DENY", async () => 
   const answer = await worker.fetch(new Request("https://pill.link/healthz"), base(), ctx);
   assert.equal(answer.headers.get("x-frame-options"), "DENY");
 });
+
+test("CARD_LIMITER's 429 says when to come back (60 s), as the Rust relay's", async () => {
+  const answer = await worker.fetch(new Request(`https://pill.link${CARD}`), base({ CARD_LIMITER: limiter(false) }), ctx);
+  assert.equal(answer.status, 429);
+  assert.equal(answer.headers.get("retry-after"), "60");
+});
+
+test("only a card path the protocol allows is sent on to the cards origin: anything else is a 404 where it was asked", async () => {
+  const env = base({ PILL_LINK_CARDS_ORIGIN: "https://cards.pill.link" });
+  for (const path of [`/c/${HUB}/short`, `${CARD}/elsewhere`, `${CARD}/assets/a%2Fb`, "/c/NOPE/x"]) {
+    const answer = await worker.fetch(new Request(`https://pill.link${path}`), env, ctx);
+    assert.equal(answer.status, 404, path);
+    assert.equal(answer.headers.get("location"), null, path);
+  }
+});
+
+test("a cards origin that is the relay's own counts as unset: the relay's routes keep answering", async () => {
+  const env = base({ PILL_LINK_CARDS_ORIGIN: "https://pill.link" });
+  assert.equal((await worker.fetch(new Request("https://pill.link/"), env, ctx)).status, 200);
+  assert.equal((await worker.fetch(new Request(`https://pill.link/pair/${HUB}`), env, ctx)).status, 303);
+  const served = await worker.fetch(new Request(`https://pill.link${CARD}`), env, ctx);
+  assert.equal(served.status, 200, "served on the relay's own origin, never a 308 to itself");
+});

@@ -114,6 +114,54 @@ test("/v1/hub/{hub_id}/status says online and offline", live, async () => {
   assert.equal(bad.headers.get("access-control-allow-origin"), "*");
 });
 
+/** Waits (up to 15 s) until the echo hub is online again: other tests take it down and it reconnects. */
+async function echoHubOnline(id: string): Promise<void> {
+  for (let i = 0; i < 150; i++) {
+    const status = (await (await fetch(`${relay}/v1/hub/${id}/status`)).json()) as { online?: boolean };
+    if (status.online) return;
+    await sleep(100);
+  }
+  assert.fail("the echo hub never came back online");
+}
+
+test("cards through the relay to the Rust echo hub: headers, Range, unlock verdicts stripped, and callers that leave", live, async () => {
+  const id = await echoHubId();
+  await echoHubOnline(id);
+  const card = `${relay}/c/${id}/Q2FyZHNBcmVQdWJsaWNMaW5r`;
+
+  const page = await fetch(`${card}?v=3`, { headers: { Range: "bytes=0-9" } });
+  assert.equal(page.status, 200);
+  assert.equal(await page.text(), `card path=/ query=v=3 range=bytes=0-9 origin=${new URL(relay).origin}`);
+  assert.equal(
+    page.headers.get("content-security-policy"),
+    "sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; frame-ancestors 'self' https://app.pill.link; base-uri 'none'",
+  );
+  assert.equal(page.headers.get("x-frame-options"), null);
+  assert.equal(page.headers.get("x-robots-tag"), "noindex, nofollow");
+
+  const wrong = await fetch(`${card}/unlock`, { method: "POST", body: "password=guess" });
+  assert.equal(wrong.status, 401);
+  assert.equal(wrong.headers.get("x-pill-card-auth"), null, "the hub's verdict is the relay's alone");
+  assert.equal(wrong.headers.get("cache-control"), "no-store");
+  await wrong.arrayBuffer();
+  const right = await fetch(`${card}/unlock`, { method: "POST", body: "password=open" });
+  assert.equal(right.status, 200);
+  assert.equal(await right.text(), "unlocked");
+
+  // A caller that cancels its body, and one that aborts its request: the next card is served all the same.
+  const cancelled = await fetch(`${card}/og.png`);
+  await cancelled.body?.cancel();
+  const aborter = new AbortController();
+  const aborted = fetch(`${card}/assets/a.bin`, { signal: aborter.signal }).then((r) => r.arrayBuffer());
+  aborter.abort();
+  await assert.rejects(aborted);
+  const next = await fetch(`${card}/action`, { method: "POST", body: "{}" });
+  assert.equal(next.status, 200);
+  assert.match(await next.text(), /^card path=\/action /);
+  const status = (await (await fetch(`${relay}/v1/hub/${id}/status`)).json()) as { online?: boolean };
+  assert.equal(status.online, true, "the hub stayed connected throughout");
+});
+
 test("the legacy connect path, and connect paths without a valid id, are refused before the upgrade", live, async () => {
   const legacy = await fetch(`${relay}/v1/hub/connect`);
   assert.equal(legacy.status, 400);
