@@ -9,6 +9,11 @@
 // | 4    | Window | != 0   | credit (u32, > 0)                           |
 // | 5    | Ping   | 0      | nonce (u64)                                 |
 // | 6    | Pong   | 0      | nonce (u64), echoed                         |
+// | 7    | CardOpen | != 0 | window (u32) || head_len (u32) || head || body (relay -> hub) |
+// | 8    | CardHead | != 0 | status (u16) || head (hub -> relay)          |
+//
+// CardOpen and CardHead carry a card's plain HTTP request and answer head
+// (docs/protocol.md, "Cards"): JSON, read by the relay, never end to end.
 
 export const OPEN = 1;
 export const DATA = 2;
@@ -16,6 +21,13 @@ export const CLOSE = 3;
 export const WINDOW = 4;
 export const PING = 5;
 export const PONG = 6;
+export const CARD_OPEN = 7;
+export const CARD_HEAD = 8;
+
+/** The largest card request or response head (JSON), in bytes. */
+export const MAX_CARD_HEAD = 16_384;
+/** The largest card request body a CardOpen carries, in bytes. */
+export const MAX_CARD_BODY = 65_536;
 
 /** Bytes before a frame's body. */
 export const HEADER_LEN = 5;
@@ -35,7 +47,9 @@ export type Frame =
   | { kind: "close"; stream: number; code: number; reason: string }
   | { kind: "window"; stream: number; credit: number }
   | { kind: "ping"; nonce: Uint8Array }
-  | { kind: "pong"; nonce: Uint8Array };
+  | { kind: "pong"; nonce: Uint8Array }
+  | { kind: "card-open"; stream: number; window: number; head: Uint8Array; body: Uint8Array }
+  | { kind: "card-head"; stream: number; status: number; head: Uint8Array };
 
 /** A frame that could not be read; `message` matches the Rust FrameError text. */
 export class FrameError extends Error {
@@ -116,6 +130,24 @@ export function encode(frame: Frame): Uint8Array {
       out.set(frame.nonce, HEADER_LEN);
       return out;
     }
+    case "card-open": {
+      if (frame.head.length > MAX_CARD_HEAD || frame.body.length > MAX_CARD_BODY) {
+        throw new FrameError("frame has the wrong length");
+      }
+      const { out, view } = header(CARD_OPEN, frame.stream, 8 + frame.head.length + frame.body.length);
+      view.setUint32(HEADER_LEN, frame.window >>> 0);
+      view.setUint32(HEADER_LEN + 4, frame.head.length);
+      out.set(frame.head, HEADER_LEN + 8);
+      out.set(frame.body, HEADER_LEN + 8 + frame.head.length);
+      return out;
+    }
+    case "card-head": {
+      if (frame.head.length > MAX_CARD_HEAD) throw new FrameError("frame has the wrong length");
+      const { out, view } = header(CARD_HEAD, frame.stream, 2 + frame.head.length);
+      view.setUint16(HEADER_LEN, frame.status);
+      out.set(frame.head, HEADER_LEN + 2);
+      return out;
+    }
   }
 }
 
@@ -168,6 +200,26 @@ export function decode(bytes: Uint8Array): Frame {
       return onZero({ kind: "ping", nonce: u64() });
     case PONG:
       return onZero({ kind: "pong", nonce: u64() });
+    case CARD_OPEN: {
+      if (body.length < 8) throw new FrameError("frame has the wrong length");
+      const window = view.getUint32(HEADER_LEN);
+      const headLen = view.getUint32(HEADER_LEN + 4);
+      const rest = body.length - 8;
+      if (headLen > MAX_CARD_HEAD || headLen > rest || rest - headLen > MAX_CARD_BODY) {
+        throw new FrameError("frame has the wrong length");
+      }
+      return onStream({
+        kind: "card-open",
+        stream,
+        window,
+        head: body.subarray(8, 8 + headLen),
+        body: body.subarray(8 + headLen),
+      });
+    }
+    case CARD_HEAD: {
+      if (body.length < 2 || body.length - 2 > MAX_CARD_HEAD) throw new FrameError("frame has the wrong length");
+      return onStream({ kind: "card-head", stream, status: view.getUint16(HEADER_LEN), head: body.subarray(2) });
+    }
     default:
       throw new FrameError(`unknown frame kind ${kind}`);
   }

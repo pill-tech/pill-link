@@ -35,6 +35,11 @@ PILL_LINK_APP_URL = "https://app.pill.link"
 # Where /secret/{hub_id} sends browsers: an isolated secret-intake origin,
 # as <url>/{hub_id}?relay=…. Left unset, PILL_LINK_APP_URL/secret.
 #   PILL_LINK_SECRETS_URL = "https://secrets.example.com"
+# Where /c/{hub_id}/{token} card links are served: an origin of their own, so
+# a card's page never shares an origin with the relay or the app. /c/… on any
+# other host is a 308 there, and that host answers only cards and /healthz.
+# Left unset, the relay's own origin serves cards (still sandboxed by their CSP).
+#   PILL_LINK_CARDS_ORIGIN = "https://cards.example.com"
 
 [[durable_objects.bindings]]
 name = "HUB_RELAY"
@@ -82,6 +87,14 @@ simple = { limit = 120, period = 60 }
 [[ratelimits]]
 name = "SECRET_LIMITER"
 namespace_id = "7106"
+simple = { limit = 60, period = 60 }
+
+# /c/{hub_id}/{token}…: card links (src/card.ts), 60 a minute per address,
+# before the hub id is even read, as the Rust relay's PILL_LINK_RATE_CARD.
+# Unlocks have their own brute-force guard in the hub's Durable Object.
+[[ratelimits]]
+name = "CARD_LIMITER"
+namespace_id = "7107"
 simple = { limit = 60, period = 60 }
 
 # Push relay (docs/push-protocol.md): optional. Without the secrets below,
@@ -137,6 +150,13 @@ PILL_LINK_APP_URL = "https://app.pill.link"
 #   1. deploy secrets.pill.link and check it serves /{hub_id}?relay=…
 #   2. uncomment the line below, then `npm run deploy:production`
 #   PILL_LINK_SECRETS_URL = "https://secrets.pill.link"
+# Where card links are served. Left unset until cards.pill.link routes to this
+# Worker: setting it early would 308 every card link to a host that does not
+# answer. Deploy checklist, in this order:
+#   1. add { pattern = "cards.pill.link", custom_domain = true } to routes above
+#      and `npm run deploy:production`; check https://cards.pill.link/healthz
+#   2. uncomment the line below, then `npm run deploy:production`
+#   PILL_LINK_CARDS_ORIGIN = "https://cards.pill.link"
 
 [[env.production.durable_objects.bindings]]
 name = "HUB_RELAY"
@@ -170,6 +190,11 @@ simple = { limit = 120, period = 60 }
 [[env.production.ratelimits]]
 name = "SECRET_LIMITER"
 namespace_id = "7106"
+simple = { limit = 60, period = 60 }
+
+[[env.production.ratelimits]]
+name = "CARD_LIMITER"
+namespace_id = "7107"
 simple = { limit = 60, period = 60 }
 
 # Optional zero-knowledge metrics (src/metrics.ts, cf/README.md "Metrics"):

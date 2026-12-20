@@ -135,6 +135,33 @@ runs the relay, scaled to its number of hubs:
 Duration is what an idle relay must never accrue: a daily DO duration well above what the day's
 transfers explain points at objects kept awake without traffic.
 
+## Cards
+
+`/c/{hub_id}/{token}[/og.png|/unlock|/action|/assets/…]` serves a hub's cards: public pages,
+previews and files anyone with the link opens without Pill (docs/protocol.md, "Cards"). The
+Worker limits them per address (`CARD_LIMITER`, 60 a minute, before the hub id is read), moves
+them to `PILL_LINK_CARDS_ORIGIN` when it is set (308; that host answers only cards and
+`/healthz`), and refuses what the protocol does not allow (404, 405, 413, 414, 431) without
+waking the hub. The hub's object asks the hub over its connection (`CardOpen`, answered by
+`CardHead` and `Data`) and streams the answer back; nothing is stored but the unlock guard's
+counts. Only hubs that dialed with `?cards=1` are asked; any other, or none, gets a static 503
+("This Pill Hub is offline — try again shortly", `Retry-After: 30`).
+
+Every card answer carries a sandboxed CSP (`sandbox allow-scripts allow-forms`, framed only by the
+relay and `PILL_LINK_APP_URL`'s origin, no `X-Frame-Options`), `Referrer-Policy: no-referrer` and
+`X-Robots-Tag: noindex, nofollow`; unlocks, POSTs, requests with cookies, answers the hub marks
+(`x-pill-card-auth`, `x-pill-card-private`) and errors are `no-store`. The hub's `x-pill-*`
+headers never reach the caller.
+
+`POST …/unlock` passes a brute-force guard first: per card and address tier (IPv4, or IPv6 /64,
+/56 ×2, /48 ×4), 5 failures lock 60 s, 10 lock 15 min, 15 lock 1 h, 20 and on lock 24 h; 30
+failures from anywhere in 15 min cool the whole card down for 15 min. A held-back unlock is a 429
+with `Retry-After` at the edge, never passed to the hub. The hub says how a password went with
+`x-pill-card-auth: ok|fail`; an attempt counts as a failure while it is in flight, so parallel
+guesses cannot slip past a lock.
+
+Cards are not end to end encrypted: the relay reads them, as any HTTPS proxy would.
+
 ## Differences from the Rust relay
 
 The wire protocol and close codes are the Rust relay's. Its limits are larger (protocol v1 lets a relay announce
@@ -163,7 +190,9 @@ not:
 | `/metrics` | Prometheus, with a token | none (404); use Cloudflare analytics, and the optional lifecycle points of [Metrics](#metrics) |
 | Text `ping` from a device | 1003 | `pong` (edge auto-response) |
 | Text `ping` from a hub after `welcome` | 4000 (unexpected text) | `pong` (the same auto-response covers every socket of the object) |
-| Logs and storage | short id prefixes in its own log; nothing on disk | no logs of its own, Workers Logs off; per hub id, a takeover bucket in DO storage until full again (~30 s), the time of the last dead-socket reset (`shed`, until a later alarm finds it over 2 minutes old; never given an alarm of its own), and pending one-shot alarms. Cloudflare sees every request. The zone's Network Error Logging (NEL) must be off: with it on, browsers report failed requests to `a.nel.cloudflare.com` with their full URLs, hub ids included |
+| Card bodies (`/c/…`) | streamed as the hub sends them, within the CardOpen window | wait in the object until the caller reads them, at most CardOpen's 1 MiB window per card and within the 28 MiB hub → device budget (else cut off, 4029 "relay buffer full"); at most 64 cards at once per hub, sharing the hub's stream cap with tunnels (503 busy past it) |
+| Card unlock guard | in memory, gone on restart | one record per card in the hub's object storage, under a SHA-256 of `<hub_id>/<token>` (never the token), deleted by a one-shot alarm once nothing in it matters (24 h after the last failure or lock end) |
+| Logs and storage | short id prefixes in its own log; nothing on disk | no logs of its own, Workers Logs off; per hub id, a takeover bucket in DO storage until full again (~30 s), the time of the last dead-socket reset (`shed`, until a later alarm finds it over 2 minutes old; never given an alarm of its own), pending one-shot alarms, and card unlock guard records (above). Cloudflare sees every request. The zone's Network Error Logging (NEL) must be off: with it on, browsers report failed requests to `a.nel.cloudflare.com` with their full URLs, hub ids included |
 
 **Checked on staging (Cloudflare's edge, 2026-12-09).** When the relay closed a device's
 *hibernatable* socket (4012 when the hub left, 4000 from a stream the hub closed), the close frame

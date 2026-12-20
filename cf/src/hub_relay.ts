@@ -37,8 +37,37 @@
 
 import { DurableObject } from "cloudflare:workers";
 
-import { fullTier, pendingToEvict, streamToEvict } from "./address.ts";
+import { type AddressTier, fullTier, pendingToEvict, streamToEvict } from "./address.ts";
 import { base64urlDecode, base64urlEncode, isHubAuth, randomBytes, verifyAuth } from "./auth.ts";
+import {
+  CARD_HEAD_TIMEOUT_MS,
+  CARD_IDLE_TIMEOUT_MS,
+  type CardAuth,
+  type CardRequestFacts,
+  type GuardLockChange,
+  type GuardRecord,
+  MAX_CARD_RESPONSE,
+  MAX_CARDS_PER_HUB,
+  asGuardRecord,
+  busyPage,
+  cardAnswerHeaders,
+  cardError,
+  decodeAnswerHead,
+  decodeCardEnvelope,
+  decodeRequestHead,
+  filterAnswerHeaders,
+  guardCharge,
+  guardEmpty,
+  guardExpiry,
+  guardKey,
+  guardPrune,
+  guardSettle,
+  guardWait,
+  isBodyless,
+  isCardStatus,
+  offlinePage,
+  tooManyAttempts,
+} from "./card.ts";
 import { relayOrigin, requestAddressTiers } from "./http.ts";
 import { type Frame, FrameError, HEADER_LEN, dataCost, decode, encode, isSendable, sanitizeReason, sendable } from "./frame.ts";
 import {
@@ -74,6 +103,14 @@ export interface Env {
   STATUS_LIMITER?: RateLimit;
   PAIR_LIMITER?: RateLimit;
   SECRET_LIMITER?: RateLimit;
+  /** Card requests (`/c/…`) per address, before the hub id is read (src/card.ts). */
+  CARD_LIMITER?: RateLimit;
+  /**
+   * Where cards are served (`https://cards.pill.link`): `/c/…` elsewhere is a
+   * 308 there, and that host answers only cards and `/healthz`. Unset: the
+   * relay's own origin serves them (still sandboxed).
+   */
+  PILL_LINK_CARDS_ORIGIN?: string;
   /**
    * Optional zero-knowledge metrics (src/metrics.ts): a Workers Analytics
    * Engine dataset and the secret pepper of hub cohort hashes. Both or
@@ -349,8 +386,10 @@ type HubAttachment = {
   at: number;
   /** Whether the challenge was answered (spent by its first answer, right or wrong). */
   sp: boolean;
-  /** The next stream id to try. */
+  /** The next stream id to try (tunnels and cards share the id space). */
   ns: number;
+  /** The hub dialed with `?cards=1`: it answers CardOpen. Absent: never sent one. */
+  cd?: boolean;
   /** When the hub was last heard (any message), and when a probe Ping was sent (0: none). */
   hd: number;
   pr: number;
@@ -434,6 +473,42 @@ type Flow = {
   progressAt: number;
   /** The device socket's unsent bytes when last read: any shrink is progress, even mid-frame. */
   lastBuffered: number;
+};
+
+/**
+ * The hub's credit toward the relay on a card stream (CardOpen's window): two of the largest frames. A card body waits
+ * in this object only until its caller reads it, charged to MAX_HELD_TO_DEVICES like a tunnel's.
+ */
+export const CARD_WINDOW = 1024 * 1024;
+/** Where the earliest time a card's guard record may be forgotten is kept, for the alarm (never a recurring timer). */
+export const GUARD_SWEEP_KEY = "cg-sweep";
+
+/** A card request in flight: in memory only (the caller's request keeps the object awake while it lasts). */
+type CardStream = {
+  stream: number;
+  facts: CardRequestFacts;
+  /** The caller's answer, until the hub's head (null after). */
+  answer: ((response: Response) => void) | null;
+  headTimer: ReturnType<typeof setTimeout> | undefined;
+  idleTimer: ReturnType<typeof setTimeout> | undefined;
+  /** HEAD, 204, 205, 304: whatever body the hub sends is dropped. */
+  bodyless: boolean;
+  controller: ReadableStreamDefaultController<Uint8Array> | null;
+  /** Body frames from the hub, waiting for the caller to read them, and their cost (charged to heldToDevices). */
+  queue: Uint8Array[];
+  queuedCost: number;
+  /** A read waiting for the next frame. */
+  waiting: (() => void) | null;
+  /** Credit the hub spent and has not had back; of that, what the caller took and waits to be granted back. */
+  owed: number;
+  drained: number;
+  /** Body bytes so far. */
+  total: number;
+  /** The hub closed with 1000: once the queue drains, the body ends. */
+  complete: boolean;
+  ended: boolean;
+  /** An unlock charged to the brute-force guard, settled by the hub's head. */
+  guard: { key: string; tiers: AddressTier[]; at: number; locks: GuardLockChange[] } | null;
 };
 
 /** The reason a stream past its hub's fair-use bucket is closed with (4029). */
@@ -549,6 +624,12 @@ export class HubRelay extends DurableObject<Env> {
   private deadSocket = false;
   /** A reset for a dead socket is under way: a second one waits for it. */
   private shedding = false;
+  /** Card requests in flight, by stream id (in memory: a request in flight keeps the object awake). */
+  private readonly cards = new Map<number, CardStream>();
+  /** Every card not yet ended, its body's tail still unread included (`cards` lets go at the hub's Close). */
+  private readonly liveCards = new Set<CardStream>();
+  /** The guard's storage reads and writes, one after another: parallel unlocks never read a stale record. */
+  private guardChain: Promise<unknown> = Promise.resolve();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -629,6 +710,7 @@ export class HubRelay extends DurableObject<Env> {
     const parts = path.split("/");
     // /v1/hub/connect/{id}, /v1/tunnel/{id}, /v1/hub/{id}/status (checked by the Worker).
     if (path.startsWith("/v1/hub/connect/")) return await this.hubConnect(request, parts[4] ?? "");
+    if (path.startsWith("/c/")) return await this.card(request);
     if (path.startsWith("/v1/tunnel/")) {
       const answer = await this.tunnel(request);
       this.maybeHeartbeat();
@@ -674,6 +756,7 @@ export class HubRelay extends DurableObject<Env> {
       hd: now,
       pr: 0,
     };
+    if (new URL(request.url).searchParams.get("cards") === "1") att.cd = true;
     if (this.metrics) {
       this.hubId = hubId;
       att.cc = cleanCountry(request.headers.get(COUNTRY_HEADER));
@@ -711,7 +794,8 @@ export class HubRelay extends DurableObject<Env> {
     const open = this.openDevices().map((d) => ({ ...d, key: d.att.ip ?? "unknown", at: d.att.at ?? 0 }));
     const ownFull = fullTier(open, tiers, MAX_STREAMS_PER_ADDRESS, this.cfg.maxStreams) !== undefined;
     let evict: (typeof open)[number] | undefined;
-    if (open.length >= this.cfg.maxStreams) {
+    // Card streams hold slots of the hub's cap too: a hub refuses a relay that opens more than it announced.
+    if (open.length + this.cards.size >= this.cfg.maxStreams) {
       evict = ownFull ? undefined : streamToEvict(open, tiers);
       if (!evict) return refuse(CODE.LIMIT, "too many streams to this hub");
     } else if (ownFull) {
@@ -730,13 +814,7 @@ export class HubRelay extends DurableObject<Env> {
     // the hub's attachment: read it again, or the copy read above, saved
     // below, would wipe that.
     const hubAtt = evict ? ((this.att(hub.ws) as HubAttachment | null) ?? hub.att) : hub.att;
-    let id = hubAtt.ns >>> 0;
-    for (;;) {
-      if (id !== 0 && !this.device(id)) break;
-      id = (id + 1) >>> 0;
-    }
-    hubAtt.ns = (id + 1) >>> 0;
-    this.save(hub.ws, hubAtt);
+    const id = this.nextStreamId(hub.ws, hubAtt);
 
     this.ctx.acceptWebSocket(server, [TAG_DEVICE, streamTag(id)]);
     const devAtt: DeviceAttachment = { r: "dev", s: "open", id, cr: WINDOW, ow: 0, dr: 0, w: OPEN_WINDOW, ip, at: now };
@@ -751,6 +829,18 @@ export class HubRelay extends DurableObject<Env> {
     // A hub that went quiet may be gone without a close: ask it.
     await this.probeIfQuiet(hub.ws, hubAtt);
     return new Response(null, { status: 101, webSocket: client });
+  }
+
+  /** The next free stream id, tunnels' and cards' alike, saved on the hub's attachment. */
+  private nextStreamId(ws: WebSocket, att: HubAttachment): number {
+    let id = att.ns >>> 0;
+    for (;;) {
+      if (id !== 0 && !this.device(id) && !this.cards.has(id)) break;
+      id = (id + 1) >>> 0;
+    }
+    att.ns = (id + 1) >>> 0;
+    this.save(ws, att);
+    return id;
   }
 
   private addressRate(key: string, now: number): boolean {
@@ -868,6 +958,7 @@ export class HubRelay extends DurableObject<Env> {
       }
     }
     await this.forgetTakeoverIfFull(now);
+    await this.sweepGuards(now);
     await this.rearm();
     this.maybeHeartbeat();
     this.flushIfIdle();
@@ -905,8 +996,17 @@ export class HubRelay extends DurableObject<Env> {
     }
   }
 
+  /**
+   * What a reset for a dead socket must wait for: open device tunnels and cards in flight (a reset would cut either
+   * off mid-transfer).
+   */
+  private transfers(): number {
+    return this.openDevices().length + this.liveCards.size;
+  }
+
   /** Whether any peer is still worth this object's life: a hub socket not done, or an open device stream. */
   private hasPeers(): boolean {
+    if (this.liveCards.size > 0) return true;
     for (const ws of this.ctx.getWebSockets(TAG_HUB)) {
       const att = this.att(ws);
       if (att?.r === "hub" && att.s !== "done") return true;
@@ -1032,19 +1132,19 @@ export class HubRelay extends DurableObject<Env> {
 
   /** With a dead socket known and no device tunnel left open: the reset, out of the current event. */
   private shedIfDrained(reason = "deferred dead socket shed"): void {
-    if (this.deadSocket && !this.shedding && this.openDevices().length === 0) this.untilDone(this.shedDeadSocket(reason));
+    if (this.deadSocket && !this.shedding && this.transfers() === 0) this.untilDone(this.shedDeadSocket(reason));
   }
 
   /**
    * Resets the object (`ctx.abort`) for a dead socket's stuck write, so it stops keeping the object awake. Never while
-   * a device tunnel is open (it would lose its transfer): it waits for the last one to close. An authenticated hub is
+   * a device tunnel is open or a card is in flight (it would lose its transfer): it waits for the last one to close. An authenticated hub is
    * dropped with it and reconnects, so this is done at most once per SHED_COOLDOWN_MS (persisted). The alarm is set to
    * what is still due and made durable first. Nothing is given up before the last check that no tunnel opened: a
    * tunnel that did keeps the object, the cooldown written for this attempt is taken back, and the reset waits for it
    * to close. Whether it aborted (nothing runs after a real abort).
    */
   private async shedDeadSocket(reason: string): Promise<boolean> {
-    if (this.shedding || this.openDevices().length > 0 || typeof this.ctx.abort !== "function") return false;
+    if (this.shedding || this.transfers() > 0 || typeof this.ctx.abort !== "function") return false;
     this.shedding = true;
     try {
       const now = Date.now();
@@ -1055,16 +1155,16 @@ export class HubRelay extends DurableObject<Env> {
         this.deadSocket = false;
         return false;
       }
-      if (this.openDevices().length > 0) return false;
+      if (this.transfers() > 0) return false;
       // The hub's cohort hash is worked out now, so its offline point is written at once at the reset, not queued.
       const hub = this.hub();
       if (hub && this.metrics) await this.metrics.cohort(hub.att.id).catch(() => null);
-      if (this.openDevices().length > 0) return false;
+      if (this.transfers() > 0) return false;
       await this.ctx.storage.put(SHED_KEY, now);
       await this.forgetTakeoverIfFull(now);
       await this.rearm();
       await this.syncStorage();
-      if (this.openDevices().length > 0) {
+      if (this.transfers() > 0) {
         // A tunnel opened while storage was awaited: it keeps the object. This attempt's cooldown is taken back, so
         // the reset still happens once that tunnel closes.
         if (typeof last === "number") await this.ctx.storage.put(SHED_KEY, last);
@@ -1096,6 +1196,8 @@ export class HubRelay extends DurableObject<Env> {
     }
     const takeover = await this.ctx.storage.get<{ tokens: number; at: number }>(TAKEOVER_KEY);
     if (takeover) consider(new Bucket(TAKEOVER.burst, TAKEOVER.everyMs, takeover.at, takeover.tokens).fullAt());
+    const sweep = await this.ctx.storage.get<unknown>(GUARD_SWEEP_KEY);
+    if (typeof sweep === "number") consider(sweep);
     if (next === null) await this.ctx.storage.deleteAlarm();
     else await this.ctx.storage.setAlarm(Math.max(next, Date.now() + 1));
   }
@@ -1200,11 +1302,18 @@ export class HubRelay extends DurableObject<Env> {
     } catch (err) {
       return this.bye(ws, att, CODE.PROTOCOL, err instanceof FrameError ? err.message : "bad frame");
     }
+    const card = "stream" in frame ? this.cards.get(frame.stream) : undefined;
+    if (card) return this.onCardFrame(ws, att, card, frame);
     switch (frame.kind) {
       case "data":
         return this.dataToDevice(ws, att, frame.stream, frame.payload);
       case "window":
         return this.grant(frame.stream, frame.credit);
+      case "card-head":
+        // A card already ended (timed out, its caller gone): nothing waits for it.
+        return;
+      case "card-open":
+        return this.bye(ws, att, CODE.PROTOCOL, "a hub does not open streams");
       case "close": {
         const device = this.device(frame.stream);
         if (device) {
@@ -1529,7 +1638,7 @@ export class HubRelay extends DurableObject<Env> {
       return;
     }
     this.deadSocket = true;
-    if (this.openDevices().length > 0) {
+    if (this.transfers() > 0) {
       safeClose(ws, CODE.IDLE_TIMEOUT, reason);
       return;
     }
@@ -1630,6 +1739,8 @@ export class HubRelay extends DurableObject<Env> {
 
   /** Closes every device stream, telling each why (the hub is gone). */
   private closeAllDevices(code: number, reason: string): void {
+    // The hub is gone: its cards with it (a 502 for those still waiting for a head).
+    for (const card of [...this.cards.values()]) this.cardAbort(card, 502, null, "hub disconnected");
     const open = this.openDevices();
     let active = open.length;
     for (const { ws, att } of open) {
@@ -1710,6 +1821,346 @@ export class HubRelay extends DurableObject<Env> {
       const hub = this.hub();
       if (hub) safeSend(hub.ws, encode({ kind: "close", stream: att.id, code: forHub, reason: "device closed" }));
     }
+  }
+
+  // ------------------------------------------------------------ cards
+  //
+  // A card request (docs/protocol.md, "Cards"): the Worker checked its path,
+  // method and sizes and built the head; here it becomes a short stream to the
+  // hub (CardOpen), answered by a CardHead and Data frames, streamed to the
+  // caller. Unlocks pass the brute-force guard first. Nothing of it outlives
+  // the request but the guard's record.
+
+  private async card(request: Request): Promise<Response> {
+    const env = this.env;
+    const envelope = decodeCardEnvelope(new Uint8Array(await request.arrayBuffer()));
+    const head = envelope ? decodeRequestHead(new TextDecoder().decode(envelope.head)) : null;
+    if (!envelope || !head) return cardError(env, 400, "bad card request");
+    const facts: CardRequestFacts = {
+      method: head.method,
+      subpath: head.path,
+      cookie: head.headers.some(([name]) => name === "cookie"),
+    };
+    const first = this.hub();
+    if (!first || first.att.cd !== true) return offlinePage(env);
+    if (this.cardsFull()) return busyPage(env);
+
+    let guard: CardStream["guard"] = null;
+    if (head.method === "POST" && head.path === "/unlock") {
+      const tiers = requestAddressTiers(request);
+      const key = await guardKey(first.att.id, head.token);
+      const charged = await this.guarded(async () => {
+        const now = Date.now();
+        const record = asGuardRecord(await this.ctx.storage.get<unknown>(key));
+        guardPrune(record, now);
+        const wait = guardWait(record, tiers, now);
+        if (wait > 0) return { wait, at: now, locks: [] };
+        const locks = guardCharge(record, tiers, now);
+        await this.saveGuard(key, record);
+        return { wait: 0, at: now, locks };
+      });
+      // Held back at the edge: the hub never sees it.
+      if (charged.wait > 0) return tooManyAttempts(env, charged.wait);
+      guard = { key, tiers, at: charged.at, locks: charged.locks };
+    }
+
+    // The hub may have gone, or filled up, while the guard was read.
+    const hub = this.hub();
+    if (!hub || hub.att.cd !== true || this.cardsFull()) {
+      if (guard) this.settleGuard(guard, null);
+      return hub && hub.att.cd === true ? busyPage(env) : offlinePage(env);
+    }
+    const stream = this.nextStreamId(hub.ws, hub.att);
+    const card: CardStream = {
+      stream,
+      facts,
+      answer: null,
+      headTimer: undefined,
+      idleTimer: undefined,
+      bodyless: false,
+      controller: null,
+      queue: [],
+      queuedCost: 0,
+      waiting: null,
+      owed: 0,
+      drained: 0,
+      total: 0,
+      complete: false,
+      ended: false,
+      guard,
+    };
+    const answer = new Promise<Response>((resolve) => {
+      card.answer = resolve;
+    });
+    this.cards.set(stream, card);
+    this.liveCards.add(card);
+    card.headTimer = setTimeout(() => this.cardAbort(card, 504, CODE.IDLE_TIMEOUT, "no answer from the hub"), CARD_HEAD_TIMEOUT_MS);
+    safeSend(hub.ws, encode({ kind: "card-open", stream, window: CARD_WINDOW, head: envelope.head, body: envelope.body }));
+    // A hub that went quiet may be gone without a close: ask it (its streams, this one too, end if it is).
+    await this.probeIfQuiet(hub.ws, hub.att);
+    return answer;
+  }
+
+  /** Whether the hub has no room for another card: 64 at once, and never past its stream cap with its tunnels. */
+  private cardsFull(): boolean {
+    return this.cards.size >= MAX_CARDS_PER_HUB || this.openDevices().length + this.cards.size >= this.cfg.maxStreams;
+  }
+
+  /** Runs the guard's storage work after whatever is already running: one record is never read twice at once. */
+  private guarded<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.guardChain.then(work, work);
+    this.guardChain = run.catch(() => {});
+    return run;
+  }
+
+  /** Writes a card's guard record (or deletes it, empty), and makes sure the alarm will sweep it once it expires. */
+  private async saveGuard(key: string, record: GuardRecord): Promise<void> {
+    if (guardEmpty(record)) {
+      await this.ctx.storage.delete(key);
+      return;
+    }
+    await this.ctx.storage.put(key, record);
+    const expiry = guardExpiry(record);
+    const sweep = await this.ctx.storage.get<unknown>(GUARD_SWEEP_KEY);
+    if (typeof sweep !== "number" || expiry < sweep) {
+      await this.ctx.storage.put(GUARD_SWEEP_KEY, expiry);
+      await this.armAlarm(expiry);
+    }
+  }
+
+  /** The hub's verdict on a charged unlock (or none), applied after any guard work already queued. */
+  private settleGuard(guard: NonNullable<CardStream["guard"]>, verdict: CardAuth | null): void {
+    if (verdict === "fail") return;
+    this.untilDone(
+      this.guarded(async () => {
+        const record = asGuardRecord(await this.ctx.storage.get<unknown>(guard.key));
+        guardSettle(record, guard.tiers, guard.at, verdict, guard.locks);
+        guardPrune(record, Date.now());
+        await this.saveGuard(guard.key, record);
+      }),
+    );
+  }
+
+  /**
+   * Deletes guard records nothing in them still matters for, once the earliest is due; keeps the time of the next.
+   * One-shot, on the alarm: an idle hub with no unlocks costs nothing.
+   */
+  private async sweepGuards(now: number): Promise<void> {
+    const due = await this.ctx.storage.get<unknown>(GUARD_SWEEP_KEY);
+    if (typeof due !== "number" || due - now > ALARM_SLACK_MS) return;
+    await this.guarded(async () => {
+      let next: number | null = null;
+      const records = await this.ctx.storage.list<unknown>({ prefix: "cg:" });
+      for (const [key, value] of records) {
+        const record = asGuardRecord(value);
+        guardPrune(record, now);
+        if (guardEmpty(record)) {
+          await this.ctx.storage.delete(key);
+          continue;
+        }
+        await this.ctx.storage.put(key, record);
+        const expiry = guardExpiry(record);
+        next = next === null ? expiry : Math.min(next, expiry);
+      }
+      if (next === null) await this.ctx.storage.delete(GUARD_SWEEP_KEY);
+      else await this.ctx.storage.put(GUARD_SWEEP_KEY, Math.max(next, now + ALARM_SLACK_MS + 1));
+    });
+  }
+
+  /** A frame from the hub on a card stream. Anything out of order ends that stream (4000, a 502), never the hub. */
+  private onCardFrame(ws: WebSocket, att: HubAttachment, card: CardStream, frame: Frame): void {
+    switch (frame.kind) {
+      case "card-head":
+        return this.cardHead(card, frame.status, frame.head);
+      case "data":
+        if (frame.payload.length > MAX_FRAME) return this.bye(ws, att, CODE.PROTOCOL, "frame larger than max_frame");
+        return this.cardData(card, frame.payload);
+      case "close":
+        if (frame.code === CODE.NORMAL && card.answer === null) return this.cardComplete(card);
+        return this.cardAbort(card, 502, null, "the hub ended the card");
+      case "window":
+        // The request body went whole in CardOpen: nothing waits for credit toward the hub.
+        return;
+      case "card-open":
+      case "open":
+        return this.bye(ws, att, CODE.PROTOCOL, "a hub does not open streams");
+      case "ping":
+      case "pong":
+        return;
+    }
+  }
+
+  private cardHead(card: CardStream, status: number, headBytes: Uint8Array): void {
+    if (card.answer === null) return this.cardAbort(card, 502, CODE.PROTOCOL, "a second card head");
+    const pairs = decodeAnswerHead(headBytes);
+    if (pairs === null || !isCardStatus(status)) return this.cardAbort(card, 502, CODE.PROTOCOL, "bad card head");
+    const filtered = filterAnswerHeaders(pairs);
+    if (card.guard) {
+      this.settleGuard(card.guard, filtered.auth);
+      card.guard = null;
+    }
+    clearTimeout(card.headTimer);
+    card.headTimer = undefined;
+    const headers = cardAnswerHeaders(this.env, card.facts, status, filtered);
+    const answer = card.answer;
+    card.answer = null;
+    if (isBodyless(card.facts.method, status)) {
+      card.bodyless = true;
+      answer(new Response(null, { status, headers }));
+      return;
+    }
+    const body = new ReadableStream<Uint8Array>(
+      {
+        start: (controller) => {
+          card.controller = controller;
+        },
+        pull: () => this.cardPull(card),
+        cancel: () => this.cardEnd(card, CODE.GOING_AWAY, "caller gone"),
+      },
+      { highWaterMark: 0 },
+    );
+    this.cardIdle(card);
+    answer(new Response(body, { status, headers }));
+  }
+
+  /** Hub → caller: a body frame waits until the caller reads it; its credit goes back as it is read. */
+  private cardData(card: CardStream, payload: Uint8Array): void {
+    if (card.answer !== null) return this.cardAbort(card, 502, CODE.PROTOCOL, "card data before its head");
+    const cost = dataCost(payload.length);
+    if (card.owed + cost > CARD_WINDOW) return this.cardAbort(card, 502, CODE.PROTOCOL, "data beyond the window");
+    card.owed += cost;
+    if (card.bodyless) {
+      // Nobody reads it: its credit goes straight back.
+      card.drained += cost;
+      this.cardGrant(card, true);
+      return;
+    }
+    const now = Date.now();
+    if (this.heldToDevices + cost > MAX_HELD_TO_DEVICES) return this.cardAbort(card, 502, CODE.LIMIT, "relay buffer full");
+    if (!this.fairUse(payload.length, now)) return this.cardAbort(card, 502, CODE.LIMIT, HUB_RATE_LIMIT);
+    card.total += payload.length;
+    if (card.total > MAX_CARD_RESPONSE) return this.cardAbort(card, 502, CODE.LIMIT, "card body too large");
+    // A view into the hub's message: copied, since it waits for the caller.
+    card.queue.push(payload.slice());
+    card.queuedCost += cost;
+    this.heldToDevices += cost;
+    this.cardIdle(card);
+    if (card.waiting) this.cardDeliver(card);
+  }
+
+  /** The caller wants more: the next frame, the end, or a wait for either. */
+  private cardPull(card: CardStream): Promise<void> | void {
+    if (card.queue.length > 0) return this.cardDeliver(card);
+    if (card.complete) return this.cardFinish(card);
+    if (card.ended) return;
+    return new Promise<void>((resolve) => {
+      card.waiting = resolve;
+    });
+  }
+
+  /** Hands the caller the next frame, and its credit back to the hub (coalesced). */
+  private cardDeliver(card: CardStream): void {
+    const chunk = card.queue.shift();
+    const waiting = card.waiting;
+    card.waiting = null;
+    if (chunk) {
+      const cost = dataCost(chunk.length);
+      card.queuedCost -= cost;
+      this.heldToDevices -= cost;
+      card.drained += cost;
+      try {
+        card.controller?.enqueue(chunk);
+      } catch {
+        // The caller is gone: cancel() ends the stream.
+      }
+      if (!card.complete) this.cardGrant(card, false);
+      else if (card.queue.length === 0) this.cardFinish(card);
+    }
+    waiting?.();
+  }
+
+  /** Grants the hub what the caller took, once a quarter of the window is owed (or at once). */
+  private cardGrant(card: CardStream, now: boolean): void {
+    if (card.drained === 0 || card.ended || card.complete) return;
+    if (!now && card.drained < CARD_WINDOW / 4) return;
+    const hub = this.hub();
+    if (hub) safeSend(hub.ws, encode({ kind: "window", stream: card.stream, credit: card.drained }));
+    card.owed -= card.drained;
+    card.drained = 0;
+  }
+
+  /** The hub said the body is complete (1000): its stream is over; the caller reads what is left. */
+  private cardComplete(card: CardStream): void {
+    card.complete = true;
+    this.cards.delete(card.stream);
+    clearTimeout(card.idleTimer);
+    card.idleTimer = undefined;
+    if (card.bodyless || card.queue.length === 0) this.cardFinish(card);
+  }
+
+  /** Closes the caller's body (all of it read) and lets go of the card. */
+  private cardFinish(card: CardStream): void {
+    try {
+      card.controller?.close();
+    } catch {
+      // Already closed or errored.
+    }
+    const waiting = card.waiting;
+    card.waiting = null;
+    waiting?.();
+    this.cardEnd(card, null, "");
+  }
+
+  /** (Re)starts the body's idle clock: 30 s with nothing from the hub cuts it off (4008). */
+  private cardIdle(card: CardStream): void {
+    clearTimeout(card.idleTimer);
+    card.idleTimer = setTimeout(() => this.cardAbort(card, 504, CODE.IDLE_TIMEOUT, "card body idle"), CARD_IDLE_TIMEOUT_MS);
+  }
+
+  /**
+   * Ends a card that failed: a caller still waiting for its head gets `status` (502, 504), one already reading has its
+   * body cut off. The hub is told (`hubCode`) unless it ended the stream itself (null).
+   */
+  private cardAbort(card: CardStream, status: number, hubCode: number | null, reason: string): void {
+    if (card.ended) return;
+    if (card.answer !== null) {
+      const answer = card.answer;
+      card.answer = null;
+      answer(cardError(this.env, status, status === 504 ? "the hub did not answer in time" : "bad answer from the hub"));
+    } else {
+      try {
+        card.controller?.error(new Error(reason));
+      } catch {
+        // Already closed.
+      }
+    }
+    const waiting = card.waiting;
+    card.waiting = null;
+    waiting?.();
+    this.cardEnd(card, hubCode, reason);
+  }
+
+  /** Lets go of a card: its timers, what it held, its guard charge (not counted), and tells the hub when asked. */
+  private cardEnd(card: CardStream, hubCode: number | null, reason: string): void {
+    if (card.ended) return;
+    card.ended = true;
+    this.liveCards.delete(card);
+    clearTimeout(card.headTimer);
+    clearTimeout(card.idleTimer);
+    card.headTimer = card.idleTimer = undefined;
+    this.heldToDevices -= card.queuedCost;
+    card.queuedCost = 0;
+    card.queue = [];
+    if (card.guard) {
+      this.settleGuard(card.guard, null);
+      card.guard = null;
+    }
+    const open = this.cards.get(card.stream) === card;
+    if (open) this.cards.delete(card.stream);
+    const hub = this.hub();
+    if (open && hubCode !== null && hub) safeSend(hub.ws, encode({ kind: "close", stream: card.stream, code: hubCode, reason }));
+    // A reset for a dead socket that waited for this card may go now.
+    this.shedIfDrained();
   }
 
   // ------------------------------------------------------------ metrics

@@ -1,0 +1,443 @@
+// Cards through the real HubRelay with a hand-driven hub socket: `?cards=1`
+// recorded, CardOpen sent with the Worker's head, the hub's head and body
+// streamed back (x-pill-* stripped, card headers on), 502 on an early close or
+// out-of-order frames (the stream ends, never the hub), HEAD's body dropped,
+// 504 when no head comes, offline and busy pages, and the unlock guard: 429
+// with Retry-After at the edge, never forwarded, parallel guesses pre-charged,
+// records swept by the alarm.
+
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import { type TestContext, test } from "node:test";
+
+import { type Frame, decode, encode } from "../src/frame.ts";
+
+registerHooks({
+  resolve(specifier, context, next) {
+    if (specifier === "cloudflare:workers") {
+      const source = "export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }";
+      return { url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true };
+    }
+    return next(specifier, context);
+  },
+});
+
+class FakeSocket {
+  tags: string[];
+  readonly sent: (string | Uint8Array)[] = [];
+  closed: { code: number; reason: string } | null = null;
+  readonly bufferedAmount = 0;
+  private att: unknown = null;
+  constructor(tags: string[] = [], att: unknown = null) {
+    this.tags = tags;
+    this.att = att;
+  }
+  accept(): void {}
+  send(data: string | Uint8Array): void {
+    if (this.closed) throw new Error("closed");
+    this.sent.push(typeof data === "string" ? data : data.slice());
+  }
+  close(code: number, reason: string): void {
+    this.closed ??= { code, reason };
+  }
+  serializeAttachment(att: unknown): void {
+    this.att = structuredClone(att);
+  }
+  deserializeAttachment(): unknown {
+    return structuredClone(this.att);
+  }
+  frames(): Frame[] {
+    return this.sent.filter((m): m is Uint8Array => typeof m !== "string").map((m) => decode(m));
+  }
+}
+
+const NodeResponse = globalThis.Response;
+// Node's Response reads `status` while it is being built (null-body checks): the upgrade status is only answered once set.
+const upgraded = new WeakSet<object>();
+class UpgradeResponse extends NodeResponse {
+  constructor(body?: BodyInit | null, init?: ResponseInit & { webSocket?: unknown }) {
+    super(body, init?.status === 101 ? { ...init, status: 200 } : init);
+    if (init?.status === 101) upgraded.add(this);
+  }
+  override get status(): number {
+    return upgraded.has(this) ? 101 : super.status;
+  }
+}
+let lastServer: FakeSocket | null = null;
+Object.assign(globalThis, {
+  Response: UpgradeResponse,
+  WebSocketRequestResponsePair: class {
+    constructor(_request: string, _response: string) {}
+  },
+  WebSocketPair: class {
+    0 = new FakeSocket();
+    1 = (lastServer = new FakeSocket());
+  },
+});
+
+type Relay = {
+  fetch(request: Request): Promise<Response>;
+  alarm(): Promise<void>;
+  webSocketMessage(ws: FakeSocket, message: string | ArrayBuffer): Promise<void>;
+  webSocketClose(ws: FakeSocket, code: number, reason: string, wasClean: boolean): Promise<void>;
+};
+const { HubRelay, CARD_WINDOW, GUARD_SWEEP_KEY } = (await import(new URL("../src/hub_relay.ts", import.meta.url).href)) as {
+  HubRelay: new (ctx: unknown, env: Record<string, string>) => Relay;
+  CARD_WINDOW: number;
+  GUARD_SWEEP_KEY: string;
+};
+const card = (await import(new URL("../src/card.ts", import.meta.url).href)) as typeof import("../src/card.ts");
+
+const HUB = "a".repeat(32);
+const TOKEN = "Q2FyZHNBcmVQdWJsaWNMaW5r";
+const APP = "https://app.pill.link";
+const utf8 = new TextEncoder();
+
+interface Options {
+  cards?: boolean;
+  maxStreams?: number;
+}
+
+function setup(t: TestContext, options: Options = {}) {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
+  const now = Date.now();
+  const hub = new FakeSocket(["hub"], {
+    r: "hub", s: "authed", id: HUB, o: "https://pill.link", ip: "ip", ch: "", at: now, sp: true, ns: 1, hd: now, pr: 0,
+    ...(options.cards === false ? {} : { cd: true }),
+  });
+  const sockets: FakeSocket[] = [hub];
+  const stored = new Map<string, unknown>();
+  let alarmAt: number | null = null;
+  const ctx = {
+    getWebSockets: (tag: string) => sockets.filter((ws) => ws.tags.includes(tag)),
+    setWebSocketAutoResponse: () => {},
+    acceptWebSocket: (ws: FakeSocket, tags: string[]) => {
+      ws.tags = tags;
+      sockets.push(ws);
+    },
+    waitUntil: () => {},
+    storage: {
+      getAlarm: async () => alarmAt,
+      setAlarm: async (at: number) => {
+        alarmAt = at;
+      },
+      deleteAlarm: async () => {
+        alarmAt = null;
+      },
+      get: async (key: string) => structuredClone(stored.get(key)),
+      put: async (key: string, value: unknown) => {
+        stored.set(key, structuredClone(value));
+      },
+      delete: async (key: string) => stored.delete(key),
+      list: async ({ prefix }: { prefix: string }) =>
+        new Map([...stored].filter(([key]) => key.startsWith(prefix)).map(([k, v]) => [k, structuredClone(v)])),
+    },
+  };
+  const env: Record<string, string> = { PILL_LINK_APP_URL: APP };
+  if (options.maxStreams !== undefined) env.PILL_LINK_MAX_STREAMS = String(options.maxStreams);
+  const relay = new HubRelay(ctx, env);
+
+  /** A card request as the Worker hands it over. */
+  const ask = (
+    init: { method?: string; path?: string; query?: string; headers?: [string, string][]; body?: string; ip?: string } = {},
+  ): Promise<Response> => {
+    const head = card.encodeRequestHead({
+      method: init.method ?? "GET",
+      token: TOKEN,
+      path: init.path ?? "/",
+      query: init.query ?? "",
+      origin: "https://pill.link",
+      headers: init.headers ?? [],
+    });
+    const body = card.encodeCardEnvelope(head, utf8.encode(init.body ?? ""));
+    const headers: Record<string, string> = {};
+    if (init.ip) headers["CF-Connecting-IP"] = init.ip;
+    return relay.fetch(new Request(`https://do/c/${HUB}`, { method: "POST", body, headers }));
+  };
+  /** The hub sends `frame`. */
+  const send = (frame: Frame) => {
+    const bytes = encode(frame);
+    return relay.webSocketMessage(hub, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer);
+  };
+  const head = (stream: number, status: number, headers: [string, string][] = []) =>
+    send({ kind: "card-head", stream, status, head: utf8.encode(JSON.stringify({ headers })) });
+  const opens = () => hub.frames().filter((f) => f.kind === "card-open");
+  return { relay, hub, ask, send, head, opens, stored, alarm: () => alarmAt, sockets };
+}
+
+/** Lets the relay's awaits (the guard's digest and storage) run. */
+async function settle(rounds = 20): Promise<void> {
+  for (let i = 0; i < rounds; i++) await new Promise((resolve) => setImmediate(resolve));
+}
+
+function assertCardHeaders(answer: Response): void {
+  assert.equal(
+    answer.headers.get("content-security-policy"),
+    `sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; frame-ancestors 'self' ${APP}; base-uri 'none'`,
+  );
+  assert.equal(answer.headers.get("referrer-policy"), "no-referrer");
+  assert.equal(answer.headers.get("x-robots-tag"), "noindex, nofollow");
+}
+
+test("a hub that dials ?cards=1 is recorded as answering cards; one that does not is not", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  for (const [query, expected] of [["?cards=1", true], ["", undefined]] as const) {
+    const sockets: FakeSocket[] = [];
+    const ctx = {
+      getWebSockets: (tag: string) => sockets.filter((ws) => ws.tags.includes(tag)),
+      setWebSocketAutoResponse: () => {},
+      acceptWebSocket: (ws: FakeSocket, tags: string[]) => {
+        ws.tags = tags;
+        sockets.push(ws);
+      },
+      storage: { getAlarm: async () => null, setAlarm: async () => {}, deleteAlarm: async () => {}, get: async () => undefined, put: async () => {} },
+    };
+    const relay = new HubRelay(ctx, {});
+    lastServer = null;
+    await relay.fetch(new Request(`https://pill.link/v1/hub/connect/${HUB}${query}`, { headers: { Upgrade: "websocket" } }));
+    assert.ok(lastServer);
+    assert.equal((lastServer.deserializeAttachment() as { cd?: boolean }).cd, expected, query || "no query");
+  }
+});
+
+test("offline: no card-capable hub is a 503 page, Retry-After 30, no-store, and nothing sent", async (t) => {
+  const { ask, hub } = setup(t, { cards: false });
+  const answer = await ask();
+  assert.equal(answer.status, 503);
+  assert.equal(answer.headers.get("retry-after"), "30");
+  assert.equal(answer.headers.get("cache-control"), "no-store");
+  assert.match(await answer.text(), /This Pill Hub is offline — try again shortly/);
+  assertCardHeaders(answer);
+  assert.equal(hub.sent.length, 0);
+});
+
+test("a card streams: CardOpen with the head, then the hub's head and body; x-pill-* stripped, card headers on", async (t) => {
+  const { ask, opens, head, send, hub } = setup(t);
+  const pending = ask({ path: "/assets/clip.mp4", query: "v=3", headers: [["range", "bytes=0-10"]] });
+  await settle();
+  const [open] = opens();
+  assert.ok(open && open.kind === "card-open");
+  assert.equal(open.window, CARD_WINDOW);
+  assert.deepEqual(JSON.parse(new TextDecoder().decode(open.head)), {
+    method: "GET",
+    token: TOKEN,
+    path: "/assets/clip.mp4",
+    query: "v=3",
+    origin: "https://pill.link",
+    headers: [["range", "bytes=0-10"]],
+  });
+  await head(open.stream, 206, [
+    ["content-type", "video/mp4"],
+    ["content-range", "bytes 0-10/100"],
+    ["cache-control", "public, max-age=60"],
+    ["x-pill-card-auth", "ok"],
+    ["x-frame-options", "ALLOWALL"],
+  ]);
+  const answer = await pending;
+  assert.equal(answer.status, 206);
+  assert.equal(answer.headers.get("content-range"), "bytes 0-10/100");
+  assert.equal(answer.headers.get("x-pill-card-auth"), null);
+  assert.equal(answer.headers.get("x-frame-options"), null);
+  assert.equal(answer.headers.get("cache-control"), "no-store", "a password verdict is never cached");
+  assertCardHeaders(answer);
+  const body = answer.text();
+  await send({ kind: "data", stream: open.stream, payload: utf8.encode("hello ") });
+  await send({ kind: "data", stream: open.stream, payload: utf8.encode("world") });
+  await send({ kind: "close", stream: open.stream, code: 1000, reason: "" });
+  assert.equal(await body, "hello world");
+  assert.equal(hub.closed, null);
+});
+
+test("credit goes back to the hub as the caller reads, coalesced", async (t) => {
+  const { ask, opens, head, send, hub } = setup(t);
+  const pending = ask();
+  await settle();
+  const stream = opens()[0]!.stream;
+  await head(stream, 200, [["content-type", "application/octet-stream"]]);
+  const reader = (await pending).body!.getReader();
+  const chunk = new Uint8Array(300 * 1024);
+  await send({ kind: "data", stream, payload: chunk });
+  assert.equal((await reader.read()).value?.length, chunk.length);
+  const windows = hub.frames().filter((f) => f.kind === "window");
+  assert.deepEqual(windows, [{ kind: "window", stream, credit: chunk.length + 128 }]);
+  await send({ kind: "close", stream, code: 1000, reason: "" });
+  assert.equal((await reader.read()).done, true);
+});
+
+test("an early close is a 502; data before the head and a bad head end the stream (4000), never the hub", async (t) => {
+  const { ask, opens, head, send, hub } = setup(t);
+  const early = ask();
+  await settle();
+  await send({ kind: "close", stream: opens()[0]!.stream, code: 1011, reason: "boom" });
+  assert.equal((await early).status, 502);
+
+  const eager = ask();
+  await settle();
+  const second = opens()[1]!.stream;
+  await send({ kind: "data", stream: second, payload: utf8.encode("x") });
+  const answer = await eager;
+  assert.equal(answer.status, 502);
+  assertCardHeaders(answer);
+  assert.deepEqual(hub.frames().filter((f) => f.kind === "close").at(-1), { kind: "close", stream: second, code: 4000, reason: "card data before its head" });
+
+  const odd = ask();
+  await settle();
+  await head(opens()[2]!.stream, 700);
+  assert.equal((await odd).status, 502);
+
+  const garbled = ask();
+  await settle();
+  await send({ kind: "card-head", stream: opens()[3]!.stream, status: 200, head: utf8.encode("not json") });
+  assert.equal((await garbled).status, 502);
+  assert.equal(hub.closed, null, "the hub stays connected");
+});
+
+test("HEAD: the head only; whatever body the hub sends is dropped and its credit handed back", async (t) => {
+  const { ask, opens, head, send, hub } = setup(t);
+  const pending = ask({ method: "HEAD" });
+  await settle();
+  const stream = opens()[0]!.stream;
+  await head(stream, 200, [["content-type", "text/html"], ["content-length", "5"]]);
+  const answer = await pending;
+  assert.equal(answer.status, 200);
+  assert.equal(answer.body, null);
+  assert.equal(answer.headers.get("content-length"), "5");
+  await send({ kind: "data", stream, payload: utf8.encode("hello") });
+  assert.deepEqual(hub.frames().filter((f) => f.kind === "window"), [{ kind: "window", stream, credit: 5 + 128 }]);
+  await send({ kind: "close", stream, code: 1000, reason: "" });
+});
+
+test("no head within 30 s: 504, and the hub is told 4008", async (t) => {
+  const { ask, opens, hub } = setup(t);
+  const pending = ask();
+  await settle();
+  const stream = opens()[0]!.stream;
+  t.mock.timers.tick(30_000);
+  const answer = await pending;
+  assert.equal(answer.status, 504);
+  assert.deepEqual(hub.frames().at(-1), { kind: "close", stream, code: 4008, reason: "no answer from the hub" });
+});
+
+test("the hub going away fails its cards with 502", async (t) => {
+  const { ask, relay, hub } = setup(t);
+  const pending = ask();
+  await settle();
+  await relay.webSocketClose(hub, 1006, "", false);
+  assert.equal((await pending).status, 502);
+});
+
+test("busy: cards hold the hub's stream slots, and past them the answer is 503 busy", async (t) => {
+  const { ask, opens } = setup(t, { maxStreams: 1 });
+  void ask();
+  await settle();
+  assert.equal(opens().length, 1);
+  const busy = await ask();
+  assert.equal(busy.status, 503);
+  assert.match(await busy.text(), /busy/);
+  assert.equal(opens().length, 1);
+});
+
+/** An unlock from `ip`, answered by the hub with `verdict` (or 429 at the edge). */
+async function unlock(
+  s: ReturnType<typeof setup>,
+  ip: string,
+  verdict: "ok" | "fail" | null,
+): Promise<Response> {
+  const before = s.opens().length;
+  let answered = false;
+  const pending = s.ask({ method: "POST", path: "/unlock", body: "password=x", ip }).finally(() => {
+    answered = true;
+  });
+  // The guard's digest runs off the thread: wait until the hub is asked or the edge answers.
+  for (let i = 0; i < 10_000 && !answered && s.opens().length === before; i++) await settle(1);
+  if (s.opens().length === before) return pending;
+  const stream = s.opens().at(-1)!.stream;
+  await s.head(stream, verdict === "ok" ? 303 : 401, verdict ? [["x-pill-card-auth", verdict]] : []);
+  await s.send({ kind: "close", stream, code: 1000, reason: "" });
+  const answer = await pending;
+  await settle();
+  return answer;
+}
+
+test("the unlock guard: five failures lock the address for 60 s at the edge; the hub never sees the sixth", async (t) => {
+  const s = setup(t);
+  for (let i = 0; i < 5; i++) {
+    const answer = await unlock(s, "203.0.113.9", "fail");
+    assert.equal(answer.status, 401, `attempt ${i + 1}`);
+    assert.equal(answer.headers.get("cache-control"), "no-store");
+    assert.equal(answer.headers.get("x-pill-card-auth"), null);
+  }
+  const held = await unlock(s, "203.0.113.9", "fail");
+  assert.equal(held.status, 429);
+  assert.equal(held.headers.get("retry-after"), "60");
+  assert.equal(held.headers.get("cache-control"), "no-store");
+  assertCardHeaders(held);
+  assert.equal(s.opens().length, 5, "not forwarded");
+  // Another address is not held back; the token is never stored.
+  assert.equal((await unlock(s, "198.51.100.7", "fail")).status, 401);
+  for (const key of s.stored.keys()) assert.ok(!key.includes(TOKEN));
+  t.mock.timers.tick(60_000);
+  assert.equal((await unlock(s, "203.0.113.9", "fail")).status, 401, "the lock ended");
+});
+
+test("parallel guesses are counted as they go: the sixth in flight is held back", async (t) => {
+  const s = setup(t);
+  let refused = 0;
+  const pending = Array.from({ length: 6 }, () =>
+    s.ask({ method: "POST", path: "/unlock", body: "x", ip: "203.0.113.9" }).then((answer) => {
+      if (answer.status === 429) refused += 1;
+      return answer;
+    }),
+  );
+  for (let i = 0; i < 10_000 && s.opens().length + refused < 6; i++) await settle(1);
+  assert.equal(s.opens().length, 5, "five went to the hub at once");
+  assert.equal(refused, 1, "the sixth, charged against the five in flight, was held back");
+  void pending;
+});
+
+test("ok clears the address; an answer with no verdict does not count", async (t) => {
+  const s = setup(t);
+  for (let i = 0; i < 4; i++) await unlock(s, "203.0.113.9", "fail");
+  await unlock(s, "203.0.113.9", "ok");
+  for (let i = 0; i < 4; i++) assert.equal((await unlock(s, "203.0.113.9", "fail")).status, 401);
+  for (let i = 0; i < 3; i++) assert.equal((await unlock(s, "203.0.113.9", null)).status, 401);
+  assert.equal((await unlock(s, "203.0.113.9", "fail")).status, 401, "the fifth failure");
+  assert.equal((await unlock(s, "203.0.113.9", "fail")).status, 429);
+});
+
+test("30 failures from anywhere cool the card down; the alarm sweeps records once they expire", async (t) => {
+  const s = setup(t);
+  for (let i = 0; i < 30; i++) assert.equal((await unlock(s, `198.51.100.${i + 1}`, "fail")).status, 401);
+  const held = await unlock(s, "192.0.2.1", "fail");
+  assert.equal(held.status, 429);
+  assert.equal(held.headers.get("retry-after"), "900");
+  const sweep = s.stored.get(GUARD_SWEEP_KEY) as number;
+  assert.equal(typeof sweep, "number");
+  assert.ok(s.alarm() !== null && s.alarm()! <= sweep);
+  // A day and a quarter hour on, nothing in the record matters: the alarm deletes it.
+  t.mock.timers.setTime(sweep + 1);
+  await s.relay.alarm();
+  assert.deepEqual([...s.stored.keys()].filter((k) => k.startsWith("cg")), []);
+});
+
+test("an answer with no verdict lifts the lock its own attempt set: four failures and a 404 leave the address free", async (t) => {
+  const s = setup(t);
+  for (let i = 0; i < 4; i++) await unlock(s, "203.0.113.9", "fail");
+  // The fifth, while in flight, locks the address (pre-charged)...
+  let answered = false;
+  const fifth = s.ask({ method: "POST", path: "/unlock", body: "x", ip: "203.0.113.9" }).finally(() => {
+    answered = true;
+  });
+  for (let i = 0; i < 10_000 && s.opens().length < 5; i++) await settle(1);
+  const stream = s.opens().at(-1)!.stream;
+  const during = await unlock(s, "203.0.113.9", "fail");
+  assert.equal(during.status, 429, "held back while the fifth is in flight");
+  // ...but its answer is no password verdict: the failure and its lock are given back.
+  await s.head(stream, 404);
+  await s.send({ kind: "close", stream, code: 1000, reason: "" });
+  assert.equal((await fifth).status, 404);
+  assert.ok(answered);
+  await settle();
+  assert.equal((await unlock(s, "203.0.113.9", "fail")).status, 401, "allowed again: a real fifth failure");
+  assert.equal((await unlock(s, "203.0.113.9", "fail")).status, 429, "which locks");
+});

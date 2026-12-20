@@ -88,7 +88,7 @@ test("[env.production] repeats every binding the top level has", () => {
   );
   assert.deepEqual(normal(toml.arrays.get("durable_objects.bindings")), [{ name: '"HUB_RELAY"', class_name: '"HubRelay"' }]);
   assert.deepEqual(normal(toml.arrays.get("env.production.ratelimits")), normal(toml.arrays.get("ratelimits")));
-  assert.equal(toml.arrays.get("ratelimits")?.length, 6);
+  assert.equal(toml.arrays.get("ratelimits")?.length, 7);
   assert.ok(
     normal(toml.arrays.get("env.production.ratelimits")).some(
       (r) => r.name === '"PUSH_LIMITER"' && r.namespace_id === '"7105"' && r.simple === "{limit=120,period=60}",
@@ -114,6 +114,23 @@ test("SECRET_LIMITER is bound in both deployments, in a namespace apart from PAI
     assert.notEqual(secret.namespace_id, pair.namespace_id, `${key}: secret links spend no pairing allowance`);
     const namespaces = limiters.map((r) => r.namespace_id);
     assert.equal(new Set(namespaces).size, namespaces.length, `${key}: namespace ids are unique`);
+  }
+});
+
+test("CARD_LIMITER is bound in both deployments: 60 a minute, namespace 7107", () => {
+  for (const key of ["ratelimits", "env.production.ratelimits"]) {
+    const card = normal(toml.arrays.get(key)).find((r) => r.name === '"CARD_LIMITER"');
+    assert.ok(card, `${key}: CARD_LIMITER is bound`);
+    assert.equal(card.namespace_id, '"7107"', key);
+    assert.equal(card.simple, "{limit=60,period=60}", key);
+  }
+});
+
+test("a PILL_LINK_CARDS_ORIGIN set in either deployment is a usable origin", () => {
+  for (const table of ["vars", "env.production.vars"]) {
+    const value = unquote(toml.tables.get(table)?.get("PILL_LINK_CARDS_ORIGIN"));
+    if (value === undefined) continue;
+    assert.notEqual(redirectBase(value), null, `${table}.PILL_LINK_CARDS_ORIGIN=${value} would be ignored`);
   }
 });
 

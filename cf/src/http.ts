@@ -17,13 +17,23 @@ export function json(body: unknown, status = 200, headers: Record<string, string
   return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json", ...headers } });
 }
 
+/**
+ * Whether an answer's CSP lets some ancestor frame it (a card answer:
+ * `frame-ancestors 'self' https://app.pill.link`). X-Frame-Options DENY would
+ * then forbid what the CSP allows, in the browsers that still read it first.
+ */
+function framedByCsp(headers: Headers): boolean {
+  const ancestors = /(?:^|;)\s*frame-ancestors\s+([^;]*)/i.exec(headers.get("Content-Security-Policy") ?? "");
+  return ancestors !== null && ancestors[1]!.trim().toLowerCase() !== "'none'";
+}
+
 /** Headers on every plain HTTP answer (never on a 101, which has its own). */
 export function withSecurityHeaders(response: Response, https: boolean): Response {
   if (response.status === 101) return response;
   const out = new Response(response.body, response);
   out.headers.set("X-Content-Type-Options", "nosniff");
   out.headers.set("Referrer-Policy", "no-referrer");
-  out.headers.set("X-Frame-Options", "DENY");
+  if (!framedByCsp(out.headers)) out.headers.set("X-Frame-Options", "DENY");
   if (https) out.headers.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
   return out;
 }

@@ -1,0 +1,375 @@
+// The pure side of cards (src/card.ts): which paths, methods and headers a
+// card request may have, which of the hub's answer headers pass on, the card
+// CSP and no-store rules, and the brute-force guard's progressive lockout
+// and per-card burst cap (docs/protocol.md, "Cards").
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { addressTiers } from "../src/address.ts";
+import {
+  GUARD_BURST,
+  allowedMethods,
+  cardAnswerHeaders,
+  cardCsp,
+  cardNoStore,
+  cardRequestHeaders,
+  cardsOrigin,
+  decodeAnswerHead,
+  decodeCardEnvelope,
+  encodeCardEnvelope,
+  encodeRequestHead,
+  filterAnswerHeaders,
+  guardCharge,
+  guardEmpty,
+  guardExpiry,
+  guardKey,
+  guardPrune,
+  guardSettle,
+  guardWait,
+  lockFor,
+  newGuardRecord,
+  parseCardPath,
+  retryAfterSeconds,
+} from "../src/card.ts";
+
+const HUB = "a".repeat(32);
+const TOKEN = "Q2FyZHNBcmVQdWJsaWNMaW5r";
+const S = 1000;
+const M = 60 * S;
+const H = 60 * M;
+
+test("card paths: the card, its og image, unlock, action and assets; nothing else", () => {
+  const base = `/c/${HUB}/${TOKEN}`;
+  assert.deepEqual(parseCardPath(base), { hubId: HUB, token: TOKEN, subpath: "/" });
+  assert.equal(parseCardPath(`${base}/`)?.subpath, "/");
+  for (const sub of ["/og.png", "/unlock", "/action", "/assets/app.js", "/assets/css/site.min.css", "/assets/a%20b.png", "/assets/x@2x,v=1+a~b.png"]) {
+    assert.equal(parseCardPath(base + sub)?.subpath, sub, sub);
+  }
+  const refused = [
+    `/c/${HUB}`,
+    `/c/${HUB}/`,
+    `/c/NOTAHUB/${TOKEN}`,
+    `/c/${HUB}/short`,
+    `/c/${HUB}/${"x".repeat(129)}`,
+    `/c/${HUB}/tok.en.with.dots.123`,
+    `${base}/og.png/`,
+    `${base}/other`,
+    `${base}/assets`,
+    `${base}/assets/`,
+    `${base}/assets/../secret`,
+    `${base}/assets/a/./b`,
+    `${base}/assets/%2e%2e/x`,
+    `${base}/assets/%2E`,
+    `${base}/assets/a//b`,
+    `${base}/assets/a b`,
+    `${base}/assets/a%zz`,
+    `${base}/assets/${"x".repeat(129)}`,
+    `${base}/assets/${Array(17).fill("a").join("/")}`,
+    "/cards",
+  ];
+  for (const path of refused) assert.equal(parseCardPath(path), null, path);
+  assert.equal(parseCardPath(`${base}/assets/${"x".repeat(128)}`)?.subpath.length, "/assets/".length + 128);
+  assert.ok(parseCardPath(`${base}/assets/${Array(16).fill("a").join("/")}`));
+  assert.equal(parseCardPath(`/c/${HUB}/${"x".repeat(16)}`)?.token, "x".repeat(16));
+});
+
+test("methods: GET and HEAD everywhere, POST on unlock and action only", () => {
+  assert.deepEqual(allowedMethods("/"), ["GET", "HEAD"]);
+  assert.deepEqual(allowedMethods("/og.png"), ["GET", "HEAD"]);
+  assert.deepEqual(allowedMethods("/assets/a.js"), ["GET", "HEAD"]);
+  assert.deepEqual(allowedMethods("/unlock"), ["GET", "HEAD", "POST"]);
+  assert.deepEqual(allowedMethods("/action"), ["GET", "HEAD", "POST"]);
+});
+
+test("request headers: the allowlist only, lowercased, Range passed through, long values dropped", () => {
+  const headers = new Headers({
+    Range: "bytes=0-1023",
+    "If-Range": '"v3"',
+    Cookie: "pill_card=abc",
+    "User-Agent": "facebookexternalhit/1.1",
+    Accept: "text/html",
+    "Accept-Language": "en",
+    "Content-Type": "application/x-www-form-urlencoded",
+    "If-None-Match": '"x"',
+    "If-Modified-Since": "Mon, 01 Jan 2026 00:00:00 GMT",
+    Authorization: "Bearer secret",
+    "X-Pill-Card-Auth": "ok",
+    "CF-Connecting-IP": "203.0.113.9",
+    "X-Forwarded-For": "203.0.113.9",
+    Referer: "https://elsewhere.example/",
+  });
+  const passed = cardRequestHeaders(headers);
+  assert.deepEqual(Object.fromEntries(passed), {
+    accept: "text/html",
+    "accept-language": "en",
+    "content-type": "application/x-www-form-urlencoded",
+    cookie: "pill_card=abc",
+    "if-modified-since": "Mon, 01 Jan 2026 00:00:00 GMT",
+    "if-none-match": '"x"',
+    "if-range": '"v3"',
+    range: "bytes=0-1023",
+    "user-agent": "facebookexternalhit/1.1",
+  });
+  assert.deepEqual(cardRequestHeaders(new Headers({ "User-Agent": "x".repeat(4097), Range: "bytes=1-" })), [["range", "bytes=1-"]]);
+  assert.equal(cardRequestHeaders(new Headers({ "User-Agent": "x".repeat(4096) })).length, 1);
+});
+
+test("the request head is the protocol's JSON, field for field", () => {
+  const head = encodeRequestHead({
+    method: "GET",
+    token: TOKEN,
+    path: "/og.png",
+    query: "v=3",
+    origin: "https://pill.link",
+    headers: [["range", "bytes=0-1023"]],
+  });
+  assert.equal(
+    head,
+    '{"method":"GET","token":"Q2FyZHNBcmVQdWJsaWNMaW5r","path":"/og.png","query":"v=3","origin":"https://pill.link","headers":[["range","bytes=0-1023"]]}',
+  );
+  const envelope = decodeCardEnvelope(encodeCardEnvelope(head, new TextEncoder().encode("password=x")));
+  assert.ok(envelope);
+  assert.equal(new TextDecoder().decode(envelope.head), head);
+  assert.equal(new TextDecoder().decode(envelope.body), "password=x");
+  assert.equal(decodeCardEnvelope(new Uint8Array([0, 0, 0, 9, 1])), null);
+});
+
+test("answer headers: framing, relay-set, CORS and x-pill-* are dropped; the auth verdict is read first", () => {
+  const filtered = filterAnswerHeaders([
+    ["Content-Type", "text/html; charset=utf-8"],
+    ["Content-Length", "1234"],
+    ["Content-Range", "bytes 0-1023/4096"],
+    ["Accept-Ranges", "bytes"],
+    ["Set-Cookie", "pill_card=s; HttpOnly; Secure; SameSite=Lax; Path=/c/x/y"],
+    ["Cache-Control", "public, max-age=60"],
+    ["ETag", '"v3"'],
+    ["Connection", "close"],
+    ["Transfer-Encoding", "chunked"],
+    ["Content-Security-Policy", "default-src *"],
+    ["X-Frame-Options", "ALLOWALL"],
+    ["Strict-Transport-Security", "max-age=1"],
+    ["Access-Control-Allow-Origin", "*"],
+    ["Alt-Svc", "h3=\":443\""],
+    ["X-Pill-Card-Auth", "fail"],
+    ["X-Pill-Card-Private", "1"],
+    ["X-Pill-Anything", "secret"],
+    ["Bad Name", "x"],
+    ["X-Evil", "a\r\nInjected: 1"],
+  ]);
+  assert.deepEqual(filtered.headers, [
+    ["content-type", "text/html; charset=utf-8"],
+    ["content-length", "1234"],
+    ["content-range", "bytes 0-1023/4096"],
+    ["accept-ranges", "bytes"],
+    ["set-cookie", "pill_card=s; HttpOnly; Secure; SameSite=Lax; Path=/c/x/y"],
+    ["cache-control", "public, max-age=60"],
+    ["etag", '"v3"'],
+  ]);
+  assert.equal(filtered.auth, "fail");
+  assert.equal(filtered.marked, true);
+  assert.deepEqual(filterAnswerHeaders([["content-length", "12, 13"]]).headers, []);
+  assert.equal(filterAnswerHeaders([["x-pill-card-auth", "ok"]]).auth, "ok");
+  assert.equal(filterAnswerHeaders([["x-pill-card-auth", "ok"], ["x-pill-card-auth", "fail"]]).auth, "fail");
+  assert.equal(filterAnswerHeaders([["x-pill-card-auth", "maybe"]]).auth, null);
+  assert.deepEqual(decodeAnswerHead(new TextEncoder().encode('{"headers":[["a","b"]]}')), [["a", "b"]]);
+  for (const bad of ['{"headers":{}}', '{"headers":[["a"]]}', '{"headers":[["a",1]]}', "nope", "[]"]) {
+    assert.equal(decodeAnswerHead(new TextEncoder().encode(bad)), null, bad);
+  }
+});
+
+test("the card CSP: sandboxed scripts, framed by the relay and the Pill app only", () => {
+  assert.equal(
+    cardCsp("https://app.pill.link"),
+    "sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; frame-ancestors 'self' https://app.pill.link; base-uri 'none'",
+  );
+  assert.equal(cardCsp("https://app.pill.link/some/path?x=1"), cardCsp("https://app.pill.link"));
+  assert.match(cardCsp(undefined), /frame-ancestors 'self'; base-uri 'none'$/);
+  assert.match(cardCsp("javascript:alert(1)"), /frame-ancestors 'self';/);
+  assert.equal(cardsOrigin({ PILL_LINK_CARDS_ORIGIN: "https://cards.pill.link/" }), "https://cards.pill.link");
+  assert.equal(cardsOrigin({}), null);
+  assert.equal(cardsOrigin({ PILL_LINK_CARDS_ORIGIN: "cards.pill.link" }), null);
+});
+
+test("no-store: POSTs, unlocks, cookies, marked answers and errors; else the hub's Cache-Control passes", () => {
+  const get = { method: "GET", subpath: "/", cookie: false };
+  assert.equal(cardNoStore(get, 200, false), false);
+  assert.equal(cardNoStore({ ...get, method: "POST", subpath: "/action" }, 200, false), true);
+  assert.equal(cardNoStore({ ...get, subpath: "/unlock" }, 200, false), true);
+  assert.equal(cardNoStore({ ...get, cookie: true }, 200, false), true);
+  assert.equal(cardNoStore(get, 200, true), true);
+  assert.equal(cardNoStore(get, 404, false), true);
+  assert.equal(cardNoStore(get, 410, false), true);
+  const env = { PILL_LINK_APP_URL: "https://app.pill.link" };
+  const cached = cardAnswerHeaders(env, get, 200, filterAnswerHeaders([["cache-control", "public, max-age=60"]]));
+  assert.equal(cached.get("cache-control"), "public, max-age=60");
+  assert.equal(cached.get("x-robots-tag"), "noindex, nofollow");
+  assert.equal(cached.get("referrer-policy"), "no-referrer");
+  assert.equal(cached.get("x-content-type-options"), "nosniff");
+  assert.equal(cached.get("x-frame-options"), null);
+  const revoked = cardAnswerHeaders(env, get, 200, filterAnswerHeaders([["cache-control", "public"], ["x-pill-card-private", "1"]]));
+  assert.equal(revoked.get("cache-control"), "no-store");
+  assert.equal(revoked.get("x-pill-card-private"), null);
+});
+
+test("lock steps: 5 → 60 s, 10 → 15 min, 15 → 1 h, 20 and beyond → 24 h; tiers counted twice and four times step slower", () => {
+  const locks = Array.from({ length: 25 }, (_, i) => lockFor(i + 1, 1));
+  assert.deepEqual(
+    locks.map((ms, i) => [i + 1, ms]).filter(([, ms]) => ms !== 0),
+    [[5, 60 * S], [10, 15 * M], [15, H], [20, 24 * H], [21, 24 * H], [22, 24 * H], [23, 24 * H], [24, 24 * H], [25, 24 * H]],
+  );
+  assert.equal(lockFor(5, 2), 0);
+  assert.equal(lockFor(10, 2), 60 * S);
+  assert.equal(lockFor(20, 4), 60 * S);
+  assert.equal(lockFor(80, 4), 24 * H);
+  assert.equal(retryAfterSeconds(59_001), 60);
+  assert.equal(retryAfterSeconds(0), 1);
+});
+
+/** Failures from `ip` against `record`, each let through and settled as `fail`, starting at `at`, one a second: the next time. */
+function fail(record: ReturnType<typeof newGuardRecord>, ip: string, n: number, at: number): number {
+  let now = at;
+  const tiers = addressTiers(ip);
+  for (let i = 0; i < n; i++) {
+    assert.equal(guardWait(record, tiers, now), 0, `attempt ${i + 1} from ${ip} at +${now - at} ms`);
+    guardCharge(record, tiers, now);
+    guardSettle(record, tiers, now, "fail");
+    now += S;
+  }
+  return now;
+}
+
+test("progressive lockout from one IPv4 address", () => {
+  const record = newGuardRecord();
+  const ip = "203.0.113.9";
+  const tiers = addressTiers(ip);
+  let now = fail(record, ip, 5, 1_000_000);
+  const last = now - S;
+  assert.equal(guardWait(record, tiers, now), last + 60 * S - now);
+  assert.ok(guardWait(record, addressTiers("198.51.100.1"), now) === 0, "another address is not locked");
+  now = last + 60 * S;
+  now = fail(record, ip, 5, now);
+  assert.equal(guardWait(record, tiers, now - S), 15 * M);
+  now = now - S + 15 * M;
+  now = fail(record, ip, 5, now);
+  assert.equal(guardWait(record, tiers, now - S), H);
+  now = now - S + H;
+  now = fail(record, ip, 5, now);
+  assert.equal(guardWait(record, tiers, now - S), 24 * H);
+  now = now - S + 24 * H;
+  // Past 20, every failure locks for a day.
+  now = fail(record, ip, 1, now);
+  assert.equal(guardWait(record, tiers, now - S), 24 * H);
+});
+
+test("IPv6: the /64 locks at 5, its /56 at 10 and its /48 at 20, however the /64s rotate", () => {
+  const record = newGuardRecord();
+  let now = 5_000_000;
+  // Four /64s of one /56, four failures each (under the /64's step): the /56 locks at its 10th.
+  for (const [i, ip] of ["2001:db8:1:100::1", "2001:db8:1:101::1"].entries()) {
+    now = fail(record, ip, 4, now);
+    assert.equal(guardWait(record, addressTiers(ip), now), 0, `/64 #${i}`);
+  }
+  now = fail(record, "2001:db8:1:102::1", 2, now);
+  assert.equal(guardWait(record, addressTiers("2001:db8:1:103::1"), now), 60 * S - S, "the /56 is locked for a fresh /64 in it");
+  assert.equal(guardWait(record, addressTiers("2001:db8:1:200::1"), now), 0, "another /56 of the /48 is not");
+  // Another /56 of the same /48 brings the /48 to 20 failures: locked for everyone in it.
+  now += 60 * S;
+  now = fail(record, "2001:db8:1:200::1", 4, now);
+  now = fail(record, "2001:db8:1:201::1", 4, now);
+  now = fail(record, "2001:db8:1:202::1", 2, now);
+  assert.ok(guardWait(record, addressTiers("2001:db8:1:ff00::1"), now) > 0, "the /48 is locked");
+  assert.equal(guardWait(record, addressTiers("2001:db8:2::1"), now), 0, "another /48 is not");
+});
+
+test("per card: 30 failures from anywhere in 15 minutes cool the whole card down for 15 minutes", () => {
+  const record = newGuardRecord();
+  let now = 9_000_000;
+  for (let i = 0; i < GUARD_BURST - 1; i++) now = fail(record, `198.51.100.${i + 1}`, 1, now);
+  assert.equal(record.gl, 0);
+  const last = now;
+  now = fail(record, "198.51.100.200", 1, now);
+  assert.equal(record.gl, last + 15 * M);
+  assert.deepEqual(record.g, [], "the history clears when the cooldown starts");
+  assert.equal(guardWait(record, addressTiers("192.0.2.1"), now), last + 15 * M - now, "a fresh address waits too");
+  assert.equal(guardWait(record, addressTiers("192.0.2.1"), last + 15 * M), 0);
+  // Spread over more than 15 minutes, 30 failures never cool the card down.
+  const slow = newGuardRecord();
+  let t = 0;
+  for (let i = 0; i < 60; i++) t = fail(slow, `192.0.2.${i + 1}`, 1, t) + 40 * S;
+  assert.equal(slow.gl, 0);
+});
+
+test("pre-charge: parallel unlocks are counted before the hub answers; ok clears, no verdict gives back", () => {
+  const record = newGuardRecord();
+  const tiers = addressTiers("203.0.113.9");
+  const now = 100_000;
+  // Five guesses in flight at once: the sixth is held back before any answer.
+  for (let i = 0; i < 5; i++) {
+    assert.equal(guardWait(record, tiers, now), 0);
+    guardCharge(record, tiers, now + i);
+  }
+  assert.ok(guardWait(record, tiers, now + 5) > 0, "the sixth waits");
+  // No verdict (not a password answer): given back, the lock already set stays.
+  guardSettle(record, tiers, now + 4, null);
+  assert.equal(record.t[tiers[0]!.key]?.f, 4);
+  assert.equal(record.g.length, 4);
+  assert.ok(guardWait(record, tiers, now + 5) > 0);
+  // ok: the caller's tiers are cleared, its attempt leaves the burst history.
+  guardSettle(record, tiers, now + 3, "ok");
+  assert.equal(record.t[tiers[0]!.key], undefined);
+  assert.equal(record.g.length, 3);
+  assert.equal(guardWait(record, tiers, now + 5), 0);
+});
+
+test("forgetting: a tier goes 24 h after its last failure or lock end, whichever is later; empty records go", () => {
+  const record = newGuardRecord();
+  const tiers = addressTiers("203.0.113.9");
+  // Twenty failures, locks ignored: the 20th locks for a day.
+  for (let i = 0; i < 20; i++) guardCharge(record, tiers, i * S);
+  const last = 19 * S;
+  const lockEnd = last + 24 * H;
+  assert.equal(guardExpiry(record), lockEnd + 24 * H);
+  guardPrune(record, lockEnd + 1);
+  assert.ok(record.t[tiers[0]!.key], "kept past its lock: the count still matters");
+  guardPrune(record, lockEnd + 24 * H);
+  assert.equal(guardEmpty(record), true);
+});
+
+test("the guard's key is a SHA-256 of hub/token, never the token", async () => {
+  const key = await guardKey(HUB, TOKEN);
+  assert.match(key, /^cg:[0-9a-f]{64}$/);
+  assert.ok(!key.includes(TOKEN));
+  assert.notEqual(await guardKey(HUB, `${TOKEN}x`), key);
+});
+
+test("at most 2,048 tiers per card: the oldest unlocked go first", () => {
+  const record = newGuardRecord();
+  // A locked tier, oldest of all.
+  const locked = addressTiers("10.0.0.1");
+  for (let i = 0; i < 5; i++) guardCharge(record, locked, i);
+  for (let i = 0; i < 2100; i++) guardCharge(record, addressTiers(`10.1.${i >> 8}.${i & 255}`), 1000 + i);
+  assert.equal(Object.keys(record.t).length, 2048);
+  assert.ok(record.t["10.0.0.1"], "the locked tier stayed");
+  assert.equal(record.t["10.1.0.0"], undefined, "the oldest unlocked went");
+});
+
+test("no verdict lifts only the lock its own attempt set; a lock set meanwhile by another stays", () => {
+  const record = newGuardRecord();
+  const tiers = addressTiers("203.0.113.9");
+  for (let i = 0; i < 4; i++) {
+    guardCharge(record, tiers, i);
+    guardSettle(record, tiers, i, "fail");
+  }
+  const locks = guardCharge(record, tiers, 10);
+  assert.deepEqual(locks, [{ key: "203.0.113.9", before: 0, after: 10 + 60 * S }]);
+  assert.ok(guardWait(record, tiers, 11) > 0);
+  guardSettle(record, tiers, 10, null, locks);
+  assert.equal(guardWait(record, tiers, 11), 0);
+  assert.equal(record.t["203.0.113.9"]?.f, 4);
+  // A lock moved since (by a later failure) is not this attempt's to lift.
+  const mine = guardCharge(record, tiers, 20);
+  record.t["203.0.113.9"]!.l = 20 + 15 * M;
+  guardSettle(record, tiers, 20, null, mine);
+  assert.equal(record.t["203.0.113.9"]?.l, 20 + 15 * M);
+});
