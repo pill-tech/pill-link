@@ -145,14 +145,9 @@ routes = [{ pattern = "pill.link", custom_domain = true }]
 PILL_LINK_PUBLIC_URL = "https://pill.link"
 # Where /pair/{hub_id} sends browsers.
 PILL_LINK_APP_URL = "https://app.pill.link"
-# Where /secret/{hub_id} sends browsers. Left unset on purpose until
-# secrets.pill.link serves the form: /secret falls back to
-# https://app.pill.link/secret meanwhile, and setting it early would send
-# every secret link to an origin that does not answer yet.
-# Deploy checklist (N2), in this order:
-#   1. deploy secrets.pill.link and check it serves /{hub_id}?relay=…
-#   2. uncomment the line below, then `npm run deploy:production`
-#   PILL_LINK_SECRETS_URL = "https://secrets.pill.link"
+# Where /secret/{hub_id} sends browsers: the isolated secret-intake origin
+# (Cloudflare Pages `pill-secrets`, https://secrets.pill.link).
+PILL_LINK_SECRETS_URL = "https://secrets.pill.link"
 # Where card links are served. Production needs one before cards are on:
 # without it any hub's pages and forms appear on pill.link itself, the domain
 # every pairing link uses. A subdomain is still same-site with pill.link and

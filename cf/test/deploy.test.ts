@@ -75,6 +75,7 @@ test("[env.production] is pill.link: its custom domain, its origin, its Worker n
   const vars = toml.tables.get("env.production.vars")!;
   assert.equal(unquote(vars.get("PILL_LINK_PUBLIC_URL")), "https://pill.link");
   assert.equal(unquote(vars.get("PILL_LINK_APP_URL")), "https://app.pill.link");
+  assert.equal(unquote(vars.get("PILL_LINK_SECRETS_URL")), "https://secrets.pill.link");
   const envs = [...toml.tables.keys(), ...toml.arrays.keys()]
     .filter((k) => k.startsWith("env."))
     .map((k) => k.split(".")[1]);
