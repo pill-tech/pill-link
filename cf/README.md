@@ -90,12 +90,18 @@ An authenticated hub with idle tunnels lets its object hibernate, and nothing wa
   healthy close leaves nothing behind. A close still unanswered past its deadline, or an
   established device that has stopped reading while its hub is online (4008), marks the socket
   dead. The hub is told (Close), and once no tunnel is open the object resets as above: its alarm
-  set to what is still due and made durable, the hub's `hub_offline` point written when metrics are
-  on, then `ctx.abort`. Nothing is given up before a last check that no tunnel opened meanwhile; if
-  one did, the attempt is abandoned and the reset waits for it to close. A device that stopped
-  reading is sent no close (it would queue behind what it never read) and with no other tunnel open
-  the reset is immediate; when the reset does not happen, it gets its 4008 after all. An open tunnel
-  is never interrupted for it: the reset waits for the last one to close. A connected hub goes with
+  set to what is still due and made durable, the hub's `hub_offline` point queued when metrics are
+  on (the abort may drop it: see Metrics), then `ctx.abort`. Nothing is given up before a last
+  check that no tunnel opened meanwhile; if one did, the attempt is abandoned and the reset is tried
+  again as soon as that tunnel closes, even mid-rollback. A dead socket that still closes (a late
+  answer, or it breaks) took its stuck write along: once none is left, no reset is owed. An
+  established device that stopped reading, alone on its hub, is sent no close (it would queue behind
+  what it never read) and the reset is immediate; when the reset does not happen (the cooldown, a
+  tunnel that opened, or a storage error), it gets its 4008 after all. With other tunnels open, it
+  gets its 4008 at once and the reset waits for the last of them to close; a light device (under
+  `SHED_MIN_HUB_BYTES` of credit from its hub) only gets its 4008. An open tunnel is never
+  interrupted for it. `SHED_MIN_HUB_BYTES` (512 KiB) counts flow-control credit, as the window
+  does (payload plus 128 per frame), not raw payload. A connected hub goes with
   the object and reconnects, so the reset happens at most once every 2 minutes, longer than a hub's
   reconnect backoff (`shed` in storage); a dead socket within that time is left to the runtime.
 
@@ -315,7 +321,9 @@ id can open tunnels; hub points are never held back by that cap (they are bounde
 limit and the 15-minute throttle), so a hub's heartbeats and its `hub_offline` survive tunnel churn.
 One invocation writes at most 202 points (WAE takes 250). A heartbeat that cannot be written is
 retried a minute later with its whole window, never marked reported. A code
-deploy drops sockets without a close, so a hub may have no `hub_offline`; retention reads
+deploy drops sockets without a close, so a hub may have no `hub_offline`; so may a hub taken along
+by a dead-socket reset, whose `ctx.abort` drops the point queued just before it (`hub_online` then
+outnumbers `hub_offline` by the resets; billing and availability are unaffected). Retention reads
 `hub_online` and `hub_heartbeat`.
 
 **Pill's own hubs are never counted.** A hub's `User-Agent` is classified as releases.pill.dev

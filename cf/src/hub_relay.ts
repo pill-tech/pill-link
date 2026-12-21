@@ -238,8 +238,11 @@ export const SHED_COOLDOWN_MS = 120_000;
 const SHED_KEY = "shed";
 /**
  * What the hub must have sent a device (drained, or still in flight to it) before that device's socket may reset the
- * object: a quarter of the Open window, the first grant. Anyone who knows a hub id can open a tunnel, so a tunnel that
- * never carried a real transfer must never be able to drop the hub by leaving a close unanswered.
+ * object: a quarter of the Open window, the first grant. Counted in flow-control credit, as the window is
+ * (`dataCost`: payload plus FRAME_OVERHEAD per frame), not in raw payload bytes, so a hub sending tiny frames gets
+ * there with less payload (about 4 KiB in 1-byte frames). Anyone who knows a hub id can open a tunnel, but only its
+ * hub decides what it sends it: a tunnel the hub never carried a real transfer to must never be able to drop the hub
+ * by leaving a close unanswered.
  */
 export const SHED_MIN_HUB_BYTES = OPEN_WINDOW / 4;
 
@@ -480,11 +483,11 @@ function windowOf(att: DeviceAttachment): number {
 
 /**
  * Whether the stream of `att` is established: the hub has had a grant back on it, or has sent it at least
- * SHED_MIN_HUB_BYTES that drained or are still in flight (`inflightBytes`). Only such a device's dead socket resets
- * the object.
+ * SHED_MIN_HUB_BYTES of credit that drained (`dr`) or is still in flight (`inflightCost`), both in `dataCost` units.
+ * Only such a device's dead socket resets the object.
  */
-export function isEstablishedDevice(att: DeviceAttachment, inflightBytes = 0): boolean {
-  return att.sd === 1 || att.dr + inflightBytes >= SHED_MIN_HUB_BYTES;
+export function isEstablishedDevice(att: DeviceAttachment, inflightCost = 0): boolean {
+  return att.sd === 1 || att.dr + inflightCost >= SHED_MIN_HUB_BYTES;
 }
 
 /** What one stream has in flight, in memory: only while the pump runs, so never across hibernation. */
@@ -692,8 +695,15 @@ export class HubRelay extends DurableObject<Env> {
    * keeping this object awake: the object resets (`shedDeadSocket`) as soon as no device tunnel is open.
    */
   private deadSocket = false;
+  /**
+   * The sockets known dead that set `deadSocket`. One that still closes (its peer answers late, or it breaks) takes its
+   * stuck write along, so it no longer needs the reset: once the last of them is gone, `deadSocket` is cleared.
+   */
+  private readonly deadSockets = new Set<WebSocket>();
   /** A reset for a dead socket is under way: a second one waits for it. */
   private shedding = false;
+  /** A tunnel closed while a reset was under way: the reset is tried again once that one ends (`shedDeadSocket`). */
+  private shedRetry = false;
   /** Card requests in flight, by stream id (in memory: a request in flight keeps the object awake). */
   private readonly cards = new Map<number, CardStream>();
   /** Every card not yet ended, its body's tail still unread included (`cards` lets go at the hub's Close). */
@@ -1132,6 +1142,8 @@ export class HubRelay extends DurableObject<Env> {
     this.closeWatchTimer = undefined;
     this.closingSockets.clear();
     this.deadSocket = false;
+    this.deadSockets.clear();
+    this.shedRetry = false;
     this.dirty.clear();
     this.flows.clear();
     this.heldFromDevices = 0;
@@ -1218,18 +1230,35 @@ export class HubRelay extends DurableObject<Env> {
       } else if (deadline <= now || deadline - now > this.cfg.closeConfirmMs) {
         // Past its time, or set by a clock that has since gone back: no close waits longer than closeConfirmMs.
         this.closingSockets.delete(ws);
+        this.markDead(ws);
         expired = true;
       }
     }
     this.armCloseWatch(now);
     if (!expired) return;
-    this.deadSocket = true;
     this.shedIfDrained("dead socket close timeout");
+  }
+
+  /** `ws` is known dead: its stuck write may keep the object awake, so the object owes a reset (`shedIfDrained`). */
+  private markDead(ws: WebSocket): void {
+    this.deadSocket = true;
+    this.deadSockets.add(ws);
+  }
+
+  /**
+   * `ws` ended (closed or broke): if it was a dead socket, its stuck write went with it. Once no dead socket is left,
+   * the reset is no longer owed. Run before the socket's teardown (`gone`), whose ending a tunnel would try the reset.
+   */
+  private deadSocketGone(ws: WebSocket): void {
+    if (this.deadSockets.delete(ws) && this.deadSockets.size === 0) this.deadSocket = false;
   }
 
   /** With a dead socket known and no device tunnel left open: the reset, out of the current event. */
   private shedIfDrained(reason = "deferred dead socket shed"): void {
-    if (this.deadSocket && !this.shedding && this.transfers() === 0) this.untilDone(this.shedDeadSocket(reason));
+    if (!this.deadSocket || this.transfers() > 0) return;
+    // A reset under way may still roll back (a tunnel opened while it awaited storage): it tries again when it ends.
+    if (this.shedding) this.shedRetry = true;
+    else this.untilDone(this.shedDeadSocket(reason));
   }
 
   /**
@@ -1250,6 +1279,8 @@ export class HubRelay extends DurableObject<Env> {
         // Reset not long ago: this socket is left to the runtime rather than reset again, and further closes do not
         // retry it until another dead socket is found.
         this.deadSocket = false;
+        this.deadSockets.clear();
+        this.shedRetry = false;
         return false;
       }
       if (this.transfers() > 0) return false;
@@ -1269,13 +1300,21 @@ export class HubRelay extends DurableObject<Env> {
         await this.syncStorage();
         return false;
       }
-      // Nothing is awaited from here: no tunnel can open before the abort.
+      // Nothing is awaited from here: no tunnel can open before the abort. The hub's offline point is queued, but
+      // the abort drops the event's pending work, so it may never be written (`hub_online` then outnumbers
+      // `hub_offline` by the resets: see the README's metrics).
       const current = this.hub();
       if (current && this.metrics) this.quietly(() => this.hubOffline(current.ws));
       this.clearMemory();
       return this.abortIfSupported(reason);
     } finally {
       this.shedding = false;
+      // A tunnel that closed while this attempt awaited (its rollback included) found it under way: tried again now,
+      // so a reset owed is never left waiting for some later close.
+      if (this.shedRetry) {
+        this.shedRetry = false;
+        this.shedIfDrained();
+      }
     }
   }
 
@@ -1735,15 +1774,19 @@ export class HubRelay extends DurableObject<Env> {
       safeClose(ws, CODE.IDLE_TIMEOUT, reason);
       return;
     }
-    this.deadSocket = true;
+    this.markDead(ws);
     if (this.transfers() > 0) {
       safeClose(ws, CODE.IDLE_TIMEOUT, reason);
       return;
     }
+    // Any way the reset does not happen (skipped, or its storage failed) the device gets its 4008 after all.
     this.untilDone(
-      this.shedDeadSocket(reason).then((aborted) => {
-        if (!aborted) safeClose(ws, CODE.IDLE_TIMEOUT, reason);
-      }),
+      this.shedDeadSocket(reason).then(
+        (aborted) => {
+          if (!aborted) safeClose(ws, CODE.IDLE_TIMEOUT, reason);
+        },
+        () => safeClose(ws, CODE.IDLE_TIMEOUT, reason),
+      ),
     );
   }
 
@@ -1851,9 +1894,9 @@ export class HubRelay extends DurableObject<Env> {
     }
   }
 
-  /** Whether `att`'s stream is established (`isEstablishedDevice`), counting what is in flight to it now. */
+  /** Whether `att`'s stream is established (`isEstablishedDevice`), counting the credit in flight to it now. */
   private established(att: DeviceAttachment): boolean {
-    return isEstablishedDevice(att, this.flows.get(att.id)?.inflightBytes ?? 0);
+    return isEstablishedDevice(att, this.flows.get(att.id)?.inflightCost ?? 0);
   }
 
   /** Every open device stream. */
@@ -1888,6 +1931,7 @@ export class HubRelay extends DurableObject<Env> {
     // runtime has answered it itself).
     safeClose(ws, isSendable(code) ? code : CODE.NORMAL, reason);
     this.closeAnswered(ws);
+    this.deadSocketGone(ws);
     this.gone(ws, code === 1006 ? null : code);
     this.shedIfDrained();
     this.flushIfIdle();
@@ -1896,6 +1940,7 @@ export class HubRelay extends DurableObject<Env> {
   override async webSocketError(ws: WebSocket, _error: unknown): Promise<void> {
     safeClose(ws, CODE.GOING_AWAY, "");
     this.closeAnswered(ws);
+    this.deadSocketGone(ws);
     this.gone(ws, null);
     this.shedIfDrained();
     this.flushIfIdle();
