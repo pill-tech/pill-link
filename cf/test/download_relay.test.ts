@@ -1,0 +1,607 @@
+// Downloads through the real HubRelay with a hand-driven hub socket:
+// `?downloads=1` recorded apart from cards, CardOpen with the Worker's `/d`
+// head, the hub's head filtered to a non-executable attachment, the body
+// streamed under the card window (a payload past a card's 64 MiB cap, one
+// window at a time), the download cap enforced on the declared length (502
+// before any byte) and on the streamed bytes (cut off, 4029), HEAD, the
+// 30-minute lifetime, and every way a download ends leaving nothing held.
+
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import { type TestContext, test } from "node:test";
+
+import { type Frame, decode, encode } from "../src/frame.ts";
+
+registerHooks({
+  resolve(specifier, context, next) {
+    if (specifier === "cloudflare:workers") {
+      const source = "export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }";
+      return { url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true };
+    }
+    return next(specifier, context);
+  },
+});
+
+class FakeSocket {
+  tags: string[];
+  readonly sent: (string | Uint8Array)[] = [];
+  closed: { code: number; reason: string } | null = null;
+  readonly bufferedAmount = 0;
+  private att: unknown = null;
+  constructor(tags: string[] = [], att: unknown = null) {
+    this.tags = tags;
+    this.att = att;
+  }
+  accept(): void {}
+  send(data: string | Uint8Array): void {
+    if (this.closed) throw new Error("closed");
+    // Only the frame kinds the tests read are kept whole: a big transfer's data never comes back this way.
+    this.sent.push(typeof data === "string" ? data : data.slice());
+  }
+  close(code: number, reason: string): void {
+    this.closed ??= { code, reason };
+  }
+  serializeAttachment(att: unknown): void {
+    this.att = structuredClone(att);
+  }
+  deserializeAttachment(): unknown {
+    return structuredClone(this.att);
+  }
+  frames(): Frame[] {
+    return this.sent.filter((m): m is Uint8Array => typeof m !== "string").map((m) => decode(m));
+  }
+}
+
+const NodeResponse = globalThis.Response;
+const upgraded = new WeakSet<object>();
+class UpgradeResponse extends NodeResponse {
+  constructor(body?: BodyInit | null, init?: ResponseInit & { webSocket?: unknown }) {
+    super(body, init?.status === 101 ? { ...init, status: 200 } : init);
+    if (init?.status === 101) upgraded.add(this);
+  }
+  override get status(): number {
+    return upgraded.has(this) ? 101 : super.status;
+  }
+}
+let lastServer: FakeSocket | null = null;
+Object.assign(globalThis, {
+  Response: UpgradeResponse,
+  WebSocketRequestResponsePair: class {
+    constructor(_request: string, _response: string) {}
+  },
+  WebSocketPair: class {
+    0 = new FakeSocket();
+    1 = (lastServer = new FakeSocket());
+  },
+});
+
+type Relay = {
+  fetch(request: Request): Promise<Response>;
+  webSocketMessage(ws: FakeSocket, message: string | ArrayBuffer): Promise<void>;
+  webSocketClose(ws: FakeSocket, code: number, reason: string, wasClean: boolean): Promise<void>;
+};
+const hubRelay = (await import(new URL("../src/hub_relay.ts", import.meta.url).href)) as {
+  HubRelay: new (ctx: unknown, env: Record<string, string>) => Relay;
+  CARD_WINDOW: number;
+  CARD_LIFETIME_MS: number;
+  CARD_DRAIN_TIMEOUT_MS: number;
+  HUB_BYTES_BURST: number;
+  HUB_BYTES_PER_SEC: number;
+  ByteBucket: new (burst: number, perSec: number, now: number) => { take(bytes: number, now: number): boolean };
+  config(env: Record<string, string>): { maxDownloadBytes: number; downloadLifetimeMs: number };
+};
+const { HubRelay, CARD_WINDOW } = hubRelay;
+const card = (await import(new URL("../src/card.ts", import.meta.url).href)) as typeof import("../src/card.ts");
+const download = (await import(new URL("../src/download.ts", import.meta.url).href)) as typeof import("../src/download.ts");
+
+const HUB = "a".repeat(32);
+const TOKEN = "Q2FyZHNBcmVQdWJsaWNMaW5r";
+const utf8 = new TextEncoder();
+/** The most one data frame may carry and still fit an empty card window. */
+const FULL_FRAME = CARD_WINDOW - 128;
+
+interface Options {
+  cards?: boolean;
+  downloads?: boolean;
+  maxStreams?: number;
+  maxDownloadBytes?: number;
+  downloadLifetimeSecs?: number;
+}
+
+function setup(t: TestContext, options: Options = {}) {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
+  const now = Date.now();
+  const hub = new FakeSocket(["hub"], {
+    r: "hub", s: "authed", id: HUB, o: "https://pill.link", ip: "ip", ch: "", at: now, sp: true, ns: 1, hd: now, pr: 0,
+    ...(options.cards ? { cd: true } : {}),
+    ...(options.downloads === false ? {} : { dn: 1 }),
+  });
+  const sockets: FakeSocket[] = [hub];
+  const stored = new Map<string, unknown>();
+  const ctx = {
+    getWebSockets: (tag: string) => sockets.filter((ws) => ws.tags.includes(tag)),
+    setWebSocketAutoResponse: () => {},
+    acceptWebSocket: (ws: FakeSocket, tags: string[]) => {
+      ws.tags = tags;
+      sockets.push(ws);
+    },
+    waitUntil: () => {},
+    storage: {
+      getAlarm: async () => null,
+      setAlarm: async () => {},
+      deleteAlarm: async () => {},
+      get: async (key: string) => stored.get(key),
+      put: async (key: string, value: unknown) => {
+        stored.set(key, value);
+      },
+      delete: async (key: string) => stored.delete(key),
+      list: async () => new Map(),
+    },
+    abort: () => {},
+  };
+  const env: Record<string, string> = { PILL_LINK_APP_URL: "https://app.pill.link" };
+  if (options.maxStreams !== undefined) env.PILL_LINK_MAX_STREAMS = String(options.maxStreams);
+  if (options.maxDownloadBytes !== undefined) env.PILL_LINK_MAX_DOWNLOAD_BYTES = String(options.maxDownloadBytes);
+  if (options.downloadLifetimeSecs !== undefined) env.PILL_LINK_DOWNLOAD_LIFETIME_SECS = String(options.downloadLifetimeSecs);
+  const relay = new HubRelay(ctx, env);
+
+  /** A download request as the Worker hands it over. */
+  const ask = (init: { method?: string; filename?: string | null; headers?: [string, string][] } = {}): Promise<Response> => {
+    const head = card.encodeRequestHead({
+      method: init.method ?? "GET",
+      token: TOKEN,
+      path: download.downloadSubpath(init.filename ?? null),
+      query: "",
+      origin: "https://pill.link",
+      headers: init.headers ?? [],
+    });
+    const body = card.encodeCardEnvelope(head, new Uint8Array());
+    return relay.fetch(new Request(`https://do/d/${HUB}`, { method: "POST", body }));
+  };
+  /** A card request as the Worker hands it over. */
+  const askCard = (): Promise<Response> => {
+    const head = card.encodeRequestHead({ method: "GET", token: TOKEN, path: "/", query: "", origin: "https://pill.link", headers: [] });
+    return relay.fetch(
+      new Request(`https://do/c/${HUB}`, {
+        method: "POST",
+        body: card.encodeCardEnvelope(head, new Uint8Array()),
+        headers: { [card.CARD_ORIGIN_HEADER]: "https://pill.link" },
+      }),
+    );
+  };
+  const send = (frame: Frame) => {
+    const bytes = encode(frame);
+    return relay.webSocketMessage(hub, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer);
+  };
+  const head = (stream: number, status: number, headers: [string, string][] = []) =>
+    send({ kind: "card-head", stream, status, head: utf8.encode(JSON.stringify({ headers })) });
+  const opens = () => hub.frames().filter((f) => f.kind === "card-open");
+  const closes = () => hub.frames().filter((f) => f.kind === "close");
+  /** What the object holds: bytes waiting for callers, and streams it still counts. */
+  const held = () => {
+    const r = relay as unknown as { heldToCards: number; heldToDevices: number; liveCards: Set<unknown>; cards: Map<number, unknown> };
+    return { toCards: r.heldToCards, toDevices: r.heldToDevices, live: r.liveCards.size, open: r.cards.size };
+  };
+  return { relay, hub, ask, askCard, send, head, opens, closes, held };
+}
+
+async function settle(rounds = 20): Promise<void> {
+  for (let i = 0; i < rounds; i++) await new Promise((resolve) => setImmediate(resolve));
+}
+
+/** A download asked for and answered with `headers`: its stream and the caller's answer. */
+async function opened(s: ReturnType<typeof setup>, headers: [string, string][] = [["content-type", "application/zip"]], method = "GET") {
+  const pending = s.ask({ method, filename: "app.zip" });
+  await settle();
+  const stream = s.opens().at(-1)!.stream;
+  await s.head(stream, 200, headers);
+  return { stream, answer: await pending };
+}
+
+function assertDownloadHeaders(answer: Response, what = ""): void {
+  assert.equal(answer.headers.get("content-security-policy"), download.DOWNLOAD_CSP, what);
+  assert.equal(answer.headers.get("x-content-type-options"), "nosniff", what);
+  assert.equal(answer.headers.get("referrer-policy"), "no-referrer", what);
+  assert.equal(answer.headers.get("x-robots-tag"), "noindex, nofollow", what);
+  assert.equal(answer.headers.get("cache-control"), "private, no-store", what);
+}
+
+const zeroHeld = { toCards: 0, toDevices: 0, live: 0, open: 0 };
+
+test("a hub that dials ?downloads=1 is recorded as taking downloads, apart from cards", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  for (const [query, cd, dn] of [
+    ["?downloads=1", undefined, 1],
+    ["?cards=1&downloads=1", true, 1],
+    ["?cards=1", true, undefined],
+    ["?downloads=0", undefined, undefined],
+    ["", undefined, undefined],
+  ] as const) {
+    const sockets: FakeSocket[] = [];
+    const ctx = {
+      getWebSockets: (tag: string) => sockets.filter((ws) => ws.tags.includes(tag)),
+      setWebSocketAutoResponse: () => {},
+      acceptWebSocket: (ws: FakeSocket, tags: string[]) => {
+        ws.tags = tags;
+        sockets.push(ws);
+      },
+      storage: { getAlarm: async () => null, setAlarm: async () => {}, deleteAlarm: async () => {}, get: async () => undefined, put: async () => {} },
+    };
+    const relay = new HubRelay(ctx, {});
+    lastServer = null;
+    await relay.fetch(new Request(`https://pill.link/v1/hub/connect/${HUB}${query}`, { headers: { Upgrade: "websocket" } }));
+    const server = lastServer as FakeSocket | null;
+    assert.ok(server);
+    const att = server.deserializeAttachment() as { cd?: boolean; dn?: number };
+    assert.equal(att.cd, cd, query || "no query");
+    assert.equal(att.dn, dn, query || "no query");
+  }
+});
+
+test("a hub that takes cards but not downloads is offline for downloads: 503 plain text, Retry-After 30, nothing sent", async (t) => {
+  const s = setup(t, { cards: true, downloads: false });
+  const answer = await s.ask();
+  assert.equal(answer.status, 503);
+  assert.equal(answer.headers.get("retry-after"), "30");
+  assert.equal(answer.headers.get("content-type"), "text/plain; charset=utf-8");
+  assertDownloadHeaders(answer);
+  assert.equal(s.hub.sent.length, 0);
+});
+
+test("a hub that takes downloads but not cards serves downloads, and is offline for cards", async (t) => {
+  const s = setup(t, { cards: false, downloads: true });
+  const offline = await s.askCard();
+  assert.equal(offline.status, 503);
+  assert.match(await offline.text(), /offline/);
+  assert.equal(s.opens().length, 0);
+  const { answer } = await opened(s);
+  assert.equal(answer.status, 200);
+});
+
+test("CardOpen carries the /d head; the hub's answer goes out as an attachment nothing can run", async (t) => {
+  const s = setup(t);
+  const pending = s.ask({ filename: "page.html", headers: [["range", "bytes=0-10"], ["if-range", '"v3"']] });
+  await settle();
+  const [open] = s.opens();
+  assert.ok(open && open.kind === "card-open");
+  assert.equal(open.window, download.DOWNLOAD_WINDOW, "a download's window is 1 MiB, a card's 256 KiB");
+  assert.equal(download.DOWNLOAD_WINDOW, 1024 * 1024);
+  assert.equal(open.body.length, 0, "no request body, ever");
+  assert.deepEqual(JSON.parse(new TextDecoder().decode(open.head)), {
+    method: "GET",
+    token: TOKEN,
+    path: "/d/page.html",
+    query: "",
+    origin: "https://pill.link",
+    headers: [["range", "bytes=0-10"], ["if-range", '"v3"']],
+  });
+  await s.head(open.stream, 206, [
+    ["content-type", "text/html"],
+    ["content-disposition", "inline"],
+    ["content-range", "bytes 0-10/100"],
+    ["content-length", "11"],
+    ["etag", '"v3"'],
+    ["accept-ranges", "bytes"],
+    ["set-cookie", "a=1; Path=/"],
+    ["location", "https://evil.example"],
+    ["link", "<https://evil.example>; rel=preload"],
+    ["cache-control", "public, max-age=60"],
+    ["content-encoding", "gzip"],
+    ["x-pill-card-private", "1"],
+    ["nel", "{}"],
+    ["content-security-policy", "default-src *"],
+  ]);
+  const answer = await pending;
+  assert.equal(answer.status, 206);
+  assert.equal(answer.headers.get("content-type"), "application/octet-stream");
+  assert.equal(answer.headers.get("content-disposition"), 'attachment; filename="page.html"');
+  assert.equal(answer.headers.get("content-range"), "bytes 0-10/100");
+  assert.equal(answer.headers.get("content-length"), "11");
+  assert.equal(answer.headers.get("etag"), '"v3"');
+  assert.equal(answer.headers.get("accept-ranges"), "bytes");
+  for (const stripped of ["set-cookie", "location", "link", "content-encoding", "x-pill-card-private", "nel"]) {
+    assert.equal(answer.headers.get(stripped), null, stripped);
+  }
+  assertDownloadHeaders(answer);
+  const body = answer.text();
+  await s.send({ kind: "data", stream: open.stream, payload: utf8.encode("hello world") });
+  await s.send({ kind: "close", stream: open.stream, code: 1000, reason: "" });
+  assert.equal(await body, "hello world");
+  assert.deepEqual(s.held(), zeroHeld);
+  assert.equal(s.hub.closed, null);
+});
+
+test("type and disposition rules: svg, scripts, xml and multi-types go opaque; inline goes attachment", async (t) => {
+  const s = setup(t);
+  for (const [type, disposition, wantType, wantDisposition] of [
+    ["image/svg+xml", null, "application/octet-stream", 'attachment; filename="app.zip"'],
+    ["text/javascript", "inline", "application/octet-stream", 'attachment; filename="app.zip"'],
+    ["application/xml", "attachment", "application/octet-stream", "attachment"],
+    ["text/plain, text/html", 'attachment; filename="x.txt"', "application/octet-stream", 'attachment; filename="x.txt"'],
+    ["application/vnd.android.package-archive", null, "application/vnd.android.package-archive", 'attachment; filename="app.zip"'],
+  ] as const) {
+    const headers: [string, string][] = [["content-type", type]];
+    if (disposition !== null) headers.push(["content-disposition", disposition]);
+    const { stream, answer } = await opened(s, headers);
+    assert.equal(answer.headers.get("content-type"), wantType, type);
+    assert.equal(answer.headers.get("content-disposition"), wantDisposition, type);
+    const body = answer.arrayBuffer();
+    await s.send({ kind: "close", stream, code: 1000, reason: "" });
+    await body;
+  }
+});
+
+test("a payload past a card's 64 MiB cap streams one window at a time, never held whole", async (t) => {
+  const s = setup(t);
+  const total = card.MAX_CARD_RESPONSE + 3 * FULL_FRAME + 17;
+  const { stream, answer } = await opened(s, [["content-type", "application/octet-stream"], ["content-length", String(total)]]);
+  assert.equal(answer.headers.get("content-length"), String(total));
+  const reader = answer.body!.getReader();
+  const frame = new Uint8Array(FULL_FRAME).fill(7);
+  let sent = 0;
+  let received = 0;
+  let peak = 0;
+  while (sent < total) {
+    const size = Math.min(FULL_FRAME, total - sent);
+    // A full frame takes the whole window: the hub may send the next only once the caller read this one.
+    await s.send({ kind: "data", stream, payload: size === FULL_FRAME ? frame : frame.subarray(0, size) });
+    sent += size;
+    peak = Math.max(peak, s.held().toCards);
+    const { value, done } = await reader.read();
+    assert.equal(done, false);
+    received += value!.length;
+  }
+  await s.send({ kind: "close", stream, code: 1000, reason: "" });
+  assert.equal((await reader.read()).done, true);
+  assert.equal(received, total);
+  assert.ok(peak <= download.DOWNLOAD_WINDOW, `at most one window held (${peak})`);
+  const granted = s.hub.frames().filter((f) => f.kind === "window").reduce((sum, f) => sum + (f.kind === "window" ? f.credit : 0), 0);
+  assert.ok(granted >= total, "every byte read was granted back to the hub");
+  assert.deepEqual(s.held(), zeroHeld);
+  assert.equal(s.hub.closed, null);
+});
+
+test("a hub that sends past the window before the caller reads is cut off (4000): backpressure is the hub's to keep", async (t) => {
+  const s = setup(t);
+  const { stream, answer } = await opened(s);
+  // A whole 1 MiB window may be in flight unread...
+  const quarter = download.DOWNLOAD_WINDOW / 4 - 128;
+  for (let i = 0; i < 4; i++) await s.send({ kind: "data", stream, payload: new Uint8Array(quarter) });
+  assert.equal(s.closes().length, 0);
+  assert.equal(s.held().toCards, download.DOWNLOAD_WINDOW);
+  // ...and not a byte more.
+  await s.send({ kind: "data", stream, payload: new Uint8Array(1) });
+  assert.deepEqual(s.closes().at(-1), { kind: "close", stream, code: 4000, reason: "data beyond the window" });
+  await assert.rejects(answer.arrayBuffer());
+  assert.deepEqual(s.held(), zeroHeld);
+});
+
+test("cards are still capped at 64 MiB on the same object", async (t) => {
+  const s = setup(t, { cards: true });
+  const pending = s.askCard();
+  await settle();
+  const stream = s.opens().at(-1)!.stream;
+  await s.head(stream, 200, [["content-type", "application/octet-stream"]]);
+  const reader = (await pending).body!.getReader();
+  const frame = new Uint8Array(FULL_FRAME);
+  let sent = 0;
+  while (sent + FULL_FRAME <= card.MAX_CARD_RESPONSE) {
+    await s.send({ kind: "data", stream, payload: frame });
+    sent += FULL_FRAME;
+    await reader.read();
+  }
+  await s.send({ kind: "data", stream, payload: frame });
+  assert.deepEqual(s.closes().at(-1), { kind: "close", stream, code: 4029, reason: "card body too large" });
+  await assert.rejects(reader.read());
+});
+
+test("a declared length past the download cap is a 502 before any byte, and the hub is told 4029", async (t) => {
+  const s = setup(t, { maxDownloadBytes: 1024 * 1024 });
+  const pending = s.ask({ filename: "big.bin" });
+  await settle();
+  const stream = s.opens()[0]!.stream;
+  await s.head(stream, 200, [["content-length", String(1024 * 1024 + 1)]]);
+  const answer = await pending;
+  assert.equal(answer.status, 502);
+  assert.equal(answer.headers.get("content-type"), "text/plain; charset=utf-8");
+  assert.match(await answer.text(), /too large/);
+  assertDownloadHeaders(answer);
+  assert.deepEqual(s.closes().at(-1), { kind: "close", stream, code: 4029, reason: "download body too large" });
+  assert.deepEqual(s.held(), zeroHeld);
+  // At the cap exactly: served.
+  const { answer: ok } = await opened(s, [["content-length", String(1024 * 1024)]]);
+  assert.equal(ok.status, 200);
+});
+
+test("streamed bytes past the download cap are cut off mid-stream (4029), whatever the hub declared", async (t) => {
+  const s = setup(t, { maxDownloadBytes: 1024 * 1024 });
+  const { stream, answer } = await opened(s, [["content-type", "application/octet-stream"]]);
+  const reader = answer.body!.getReader();
+  const frame = new Uint8Array(FULL_FRAME);
+  let sent = 0;
+  while (sent + FULL_FRAME <= 1024 * 1024) {
+    await s.send({ kind: "data", stream, payload: frame });
+    sent += FULL_FRAME;
+    await reader.read();
+  }
+  await s.send({ kind: "data", stream, payload: frame });
+  assert.deepEqual(s.closes().at(-1), { kind: "close", stream, code: 4029, reason: "download body too large" });
+  await assert.rejects(reader.read());
+  assert.deepEqual(s.held(), zeroHeld);
+});
+
+test("PILL_LINK_MAX_DOWNLOAD_BYTES: 1 MiB to 16 GiB, 2 GiB otherwise", () => {
+  const cap = (value?: string) => hubRelay.config(value === undefined ? {} : { PILL_LINK_MAX_DOWNLOAD_BYTES: value }).maxDownloadBytes;
+  assert.equal(cap(), 2 * 1024 * 1024 * 1024);
+  assert.equal(cap("1048576"), 1024 * 1024);
+  assert.equal(cap("17179869184"), 16 * 1024 * 1024 * 1024);
+  for (const bad of ["1048575", "17179869185", "0", "-1", "x", "1.5", ""]) assert.equal(cap(bad), 2 * 1024 * 1024 * 1024, bad);
+});
+
+test("a full 2 GiB download fits the hub's fair-use burst", () => {
+  const bucket = new hubRelay.ByteBucket(hubRelay.HUB_BYTES_BURST, hubRelay.HUB_BYTES_PER_SEC, 0);
+  const frame = 16 * 1024 * 1024;
+  for (let sent = 0; sent < download.MAX_DOWNLOAD_RESPONSE; sent += frame) assert.ok(bucket.take(frame, 0), `at ${sent}`);
+});
+
+test("HEAD: the head only, no body; the relay ends the stream itself (1000)", async (t) => {
+  const s = setup(t);
+  const { stream, answer } = await opened(s, [["content-type", "application/zip"], ["content-length", "5"]], "HEAD");
+  assert.equal(answer.status, 200);
+  assert.equal(answer.body, null);
+  assert.equal(answer.headers.get("content-length"), "5");
+  assertDownloadHeaders(answer);
+  assert.deepEqual(s.closes(), [{ kind: "close", stream, code: 1000, reason: "" }]);
+  await s.send({ kind: "data", stream, payload: utf8.encode("hello") });
+  assert.deepEqual(s.held(), zeroHeld);
+  assert.equal(s.hub.closed, null);
+});
+
+test("a GET answered 204, 205 or 304 claims no length; HEAD keeps the file's", async (t) => {
+  const s = setup(t);
+  for (const status of [204, 205, 304]) {
+    const pending = s.ask({ filename: "app.zip" });
+    await settle();
+    const stream = s.opens().at(-1)!.stream;
+    await s.head(stream, status, [["content-length", "123"], ["etag", '"v3"']]);
+    const answer = await pending;
+    assert.equal(answer.status, status);
+    assert.equal(answer.headers.get("content-length"), null, String(status));
+    assert.equal(answer.headers.get("etag"), '"v3"', String(status));
+    assertDownloadHeaders(answer, String(status));
+    assert.deepEqual(s.closes().at(-1), { kind: "close", stream, code: 1000, reason: "" });
+  }
+  const { answer } = await opened(s, [["content-length", "123"]], "HEAD");
+  assert.equal(answer.headers.get("content-length"), "123");
+  assert.deepEqual(s.held(), zeroHeld);
+});
+
+test("a download that is never read past the budget is cut off as a download (4029, download buffer full)", async (t) => {
+  const s = setup(t);
+  const quarter = download.DOWNLOAD_WINDOW / 4 - 128;
+  const streams: number[] = [];
+  // 8 MiB of card budget: eight unread downloads' full windows.
+  for (let i = 0; i < 8; i++) {
+    const { stream } = await opened(s);
+    streams.push(stream);
+    for (let j = 0; j < 4; j++) await s.send({ kind: "data", stream, payload: new Uint8Array(quarter) });
+  }
+  assert.equal(s.closes().length, 0);
+  const { stream } = await opened(s);
+  await s.send({ kind: "data", stream, payload: new Uint8Array(1) });
+  assert.deepEqual(s.closes().at(-1), { kind: "close", stream, code: 4029, reason: "download buffer full" });
+});
+
+test("PILL_LINK_DOWNLOAD_LIFETIME_SECS: 60 to 14,400 s, 1,800 otherwise; a download is cut off at it", async (t) => {
+  const life = (value?: string) => hubRelay.config(value === undefined ? {} : { PILL_LINK_DOWNLOAD_LIFETIME_SECS: value }).downloadLifetimeMs;
+  assert.equal(life(), 1_800_000);
+  assert.equal(life("60"), 60_000);
+  assert.equal(life("14400"), 14_400_000);
+  for (const bad of ["59", "14401", "0", "-1", "1.5", "x", ""]) assert.equal(life(bad), 1_800_000, bad);
+  const s = setup(t, { downloadLifetimeSecs: 60 });
+  const { stream, answer } = await opened(s);
+  const reader = answer.body!.getReader();
+  for (let at = 20_000; at < 60_000; at += 20_000) {
+    t.mock.timers.tick(20_000);
+    await s.send({ kind: "data", stream, payload: utf8.encode("x") });
+    assert.equal((await reader.read()).value?.length, 1);
+  }
+  t.mock.timers.tick(20_000);
+  await assert.rejects(reader.read());
+  assert.deepEqual(s.closes().at(-1), { kind: "close", stream, code: 4008, reason: "download lifetime" });
+  assert.deepEqual(s.held(), zeroHeld);
+});
+
+test("a caller that goes away mid-download: the hub is told 1001, and nothing stays held", async (t) => {
+  const s = setup(t);
+  const { stream, answer } = await opened(s);
+  const reader = answer.body!.getReader();
+  await s.send({ kind: "data", stream, payload: new Uint8Array(1000) });
+  await s.send({ kind: "data", stream, payload: new Uint8Array(1000) });
+  await reader.read();
+  await reader.cancel();
+  assert.deepEqual(s.closes().at(-1), { kind: "close", stream, code: 1001, reason: "caller gone" });
+  assert.deepEqual(s.held(), zeroHeld);
+});
+
+test("the hub going away fails a download waiting for its head (502) and cuts one in flight, leaving nothing held", async (t) => {
+  const s = setup(t);
+  const { stream, answer } = await opened(s);
+  await s.send({ kind: "data", stream, payload: new Uint8Array(1000) });
+  const waiting = s.ask();
+  await settle();
+  await s.relay.webSocketClose(s.hub, 1006, "", false);
+  const failed = await waiting;
+  assert.equal(failed.status, 502);
+  assertDownloadHeaders(failed);
+  await assert.rejects(answer.arrayBuffer());
+  assert.deepEqual(s.held(), zeroHeld);
+});
+
+test("no head within 30 s: 504 with the download headers, and the hub is told 4008", async (t) => {
+  const s = setup(t);
+  const pending = s.ask();
+  await settle();
+  const stream = s.opens()[0]!.stream;
+  t.mock.timers.tick(30_000);
+  const answer = await pending;
+  assert.equal(answer.status, 504);
+  assertDownloadHeaders(answer);
+  assert.deepEqual(s.closes().at(-1), { kind: "close", stream, code: 4008, reason: "no answer from the hub" });
+  assert.deepEqual(s.held(), zeroHeld);
+});
+
+test("a caller that stops reading is cut off after 30 s (4008), freeing what it held", async (t) => {
+  const s = setup(t);
+  const { stream } = await opened(s);
+  await s.send({ kind: "data", stream, payload: new Uint8Array(1000) });
+  assert.ok(s.held().toCards > 0);
+  // The hub keeps sending (its idle clock starts again); the caller's clock does not, as it reads nothing.
+  t.mock.timers.tick(15_000);
+  await s.send({ kind: "data", stream, payload: new Uint8Array(10) });
+  t.mock.timers.tick(hubRelay.CARD_DRAIN_TIMEOUT_MS - 15_000 - 1);
+  assert.equal(s.closes().length, 0);
+  t.mock.timers.tick(1);
+  assert.deepEqual(s.closes().at(-1), { kind: "close", stream, code: 4008, reason: "the caller is not reading" });
+  assert.deepEqual(s.held(), zeroHeld);
+});
+
+test("a download outlives a card's 300 s, and is cut off at 30 minutes", async (t) => {
+  const s = setup(t);
+  const { stream, answer } = await opened(s);
+  const reader = answer.body!.getReader();
+  let at = 0;
+  while (at + 20_000 < download.DOWNLOAD_LIFETIME_MS) {
+    t.mock.timers.tick(20_000);
+    at += 20_000;
+    await s.send({ kind: "data", stream, payload: utf8.encode("x") });
+    assert.equal((await reader.read()).value?.length, 1);
+  }
+  assert.ok(at > hubRelay.CARD_LIFETIME_MS, "well past a card's lifetime");
+  assert.equal(s.closes().length, 0);
+  t.mock.timers.tick(download.DOWNLOAD_LIFETIME_MS - at);
+  await assert.rejects(reader.read());
+  assert.deepEqual(s.closes().at(-1), { kind: "close", stream, code: 4008, reason: "download lifetime" });
+  assert.deepEqual(s.held(), zeroHeld);
+});
+
+test("downloads count against the hub's card cap: past it, 503 busy as plain text", async (t) => {
+  const s = setup(t, { maxStreams: 4 });
+  const { answer } = await opened(s);
+  void answer;
+  const busy = await s.ask();
+  assert.equal(busy.status, 503);
+  assert.equal(busy.headers.get("retry-after"), "30");
+  assert.match(await busy.text(), /busy/);
+  assertDownloadHeaders(busy);
+  assert.equal(s.opens().length, 1);
+});
+
+test("a head that is not a download's (a card subpath on the /d route) is refused without reaching the hub", async (t) => {
+  const s = setup(t);
+  const head = card.encodeRequestHead({ method: "GET", token: TOKEN, path: "/", query: "", origin: "https://pill.link", headers: [] });
+  const answer = await s.relay.fetch(new Request(`https://do/d/${HUB}`, { method: "POST", body: card.encodeCardEnvelope(head, new Uint8Array()) }));
+  assert.equal(answer.status, 400);
+  assertDownloadHeaders(answer);
+  assert.equal(s.hub.sent.length, 0);
+});

@@ -28,7 +28,7 @@ use pill_link_protocol::{Frame, HubId, close};
 use crate::http::client_ip;
 use crate::limit::{UnlockAttempt, UnlockOutcome};
 use crate::metrics::Metrics;
-use crate::relay::{DeviceOut, Grant, HubHandle, OpenError, Relay};
+use crate::relay::{DeviceOut, Grant, HubHandle, OpenError, Relay, StreamParts};
 
 /// The card CSP if the real one could not be a header value: nothing runs,
 /// loads or connects.
@@ -64,7 +64,7 @@ fn own(relay: &Relay, status: StatusCode, body: &'static str, html: bool) -> Res
     response
 }
 
-fn with_retry_after(mut response: Response, secs: u64) -> Response {
+pub(crate) fn with_retry_after(mut response: Response, secs: u64) -> Response {
     response
         .headers_mut()
         .insert(header::RETRY_AFTER, HeaderValue::from(secs.max(1)));
@@ -101,6 +101,11 @@ pub(crate) async fn cards_host_only(State(relay): State<Arc<Relay>>, request: Re
     if let Some(origin) = relay.config.cards_origin() {
         let path = request.uri().path();
         if host_is(&origin, request.headers()) && !path.starts_with("/c/") && path != "/healthz" {
+            // Downloads live on the relay's own origin only; their 404 here
+            // still carries their headers.
+            if pill_link_protocol::download::is_download_route(path) {
+                return crate::download::not_found(&relay);
+            }
             return (StatusCode::NOT_FOUND, "not found\n").into_response();
         }
     }
@@ -267,34 +272,21 @@ pub(crate) async fn card(
         Err(OpenError::Gone) => return offline(&relay),
     };
     Metrics::inc(&relay.metrics.cards_total);
-    let state = Arc::new(CardState {
-        relay: relay.clone(),
-        hub: hub.clone(),
-        id: opened.id,
-        rx: tokio::sync::Mutex::new(opened.to_device_rx),
-        unacked: opened.unacked,
-        activity: opened.activity,
-        grant: opened.grant,
-        done: AtomicBool::new(false),
-        cut: AtomicBool::new(false),
-        opened_at: relay.now_ms(),
-        polled_at: AtomicU64::new(relay.now_ms()),
-        sent: AtomicU64::new(0),
-        slot: std::sync::Mutex::new(Some(slot)),
-    });
+    let state = CardState::new(
+        &relay,
+        &hub,
+        opened,
+        slot,
+        relay.config.card_lifetime,
+        MAX_CARD_RESPONSE,
+        Stream::Card,
+    );
     // From here, dropping the request (the caller went away) ends the card.
     let body = CardBody(state.clone());
 
-    // The head first, within its timeout.
-    let head_wait = relay.config.card_head_timeout.min(relay.config.card_lifetime);
-    let first = {
-        let mut rx = state.rx.lock().await;
-        tokio::time::timeout(head_wait, rx.recv()).await
-    };
-    let (status, answer) = match first {
-        Err(_) => {
-            Metrics::inc(&relay.metrics.idle_closed_total);
-            state.end(close::IDLE_TIMEOUT, "no card head in time");
+    let (status, answer) = match state.first_head().await {
+        Ok(first) => first,
+        Err(HeadFailure::Timeout) => {
             return own(
                 &relay,
                 StatusCode::GATEWAY_TIMEOUT,
@@ -302,23 +294,8 @@ pub(crate) async fn card(
                 false,
             );
         }
-        Ok(Some(DeviceOut::CardHead(status, json))) => match serde_json::from_slice::<CardResponseHead>(&json) {
-            Ok(answer) if (200..=599).contains(&status) => (status, answer),
-            _ => {
-                Metrics::inc(&relay.metrics.protocol_errors_total);
-                state.end(close::PROTOCOL, "bad card head");
-                return own(&relay, StatusCode::BAD_GATEWAY, "bad answer from the hub\n", false);
-            }
-        },
-        Ok(Some(DeviceOut::Data(..))) => {
-            Metrics::inc(&relay.metrics.protocol_errors_total);
-            state.end(close::PROTOCOL, "card data before its head");
-            return own(&relay, StatusCode::BAD_GATEWAY, "bad answer from the hub\n", false);
-        }
-        Ok(Some(DeviceOut::Close(..)) | None) => {
-            state.finish();
-            return own(&relay, StatusCode::BAD_GATEWAY, "the hub did not answer\n", false);
-        }
+        Err(HeadFailure::Bad) => return own(&relay, StatusCode::BAD_GATEWAY, "bad answer from the hub\n", false),
+        Err(HeadFailure::Gone) => return own(&relay, StatusCode::BAD_GATEWAY, "the hub did not answer\n", false),
     };
     if unlock && post {
         charged.settle(match card_auth(&answer) {
@@ -379,14 +356,7 @@ pub(crate) async fn card(
         state.end(close::NORMAL, "");
         return response;
     }
-    // The caller's drain clock starts with its body, not with the head's wait.
-    state.polled_at.store(relay.now_ms(), Ordering::SeqCst);
-    tokio::spawn(watch(state));
-    let body = futures_util::stream::unfold(body, |body| async move {
-        let chunk = body.0.next_chunk().await?;
-        Some((chunk, body))
-    });
-    *response.body_mut() = Body::from_stream(body);
+    *response.body_mut() = body.stream();
     response
 }
 
@@ -421,10 +391,10 @@ fn forwarded_headers(headers: &HeaderMap) -> Vec<(String, String)> {
 /// back when the card's state goes.
 ///
 /// [`Config::max_cards_per_hub`]: crate::Config::max_cards_per_hub
-struct CardSlot(Arc<HubHandle>);
+pub(crate) struct CardSlot(Arc<HubHandle>);
 
 impl CardSlot {
-    fn take(hub: &Arc<HubHandle>, max: usize) -> Option<Self> {
+    pub(crate) fn take(hub: &Arc<HubHandle>, max: usize) -> Option<Self> {
         let open: &AtomicUsize = &hub.cards_open;
         open.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < max).then_some(n + 1))
             .ok()
@@ -438,9 +408,36 @@ impl Drop for CardSlot {
     }
 }
 
+/// What a card stream carries: a card (`/c/…`) or a download (`/d/…`), for
+/// what it is called when it is cut off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stream {
+    Card,
+    Download,
+}
+
+impl Stream {
+    fn name(self) -> &'static str {
+        match self {
+            Stream::Card => "card",
+            Stream::Download => "download",
+        }
+    }
+}
+
+/// Why a card stream's head never came.
+pub(crate) enum HeadFailure {
+    /// Not within the head timeout (the hub is told 4008).
+    Timeout,
+    /// Out of order or malformed (the hub is told 4000).
+    Bad,
+    /// The hub ended the stream, or went away, first.
+    Gone,
+}
+
 /// A card's stream while it is open, shared by the body the caller reads
 /// and the watch on it ([`watch`]).
-struct CardState {
+pub(crate) struct CardState {
     relay: Arc<Relay>,
     hub: Arc<HubHandle>,
     id: u32,
@@ -459,6 +456,10 @@ struct CardState {
     polled_at: AtomicU64,
     /// Body bytes passed on so far.
     sent: AtomicU64,
+    /// How long it may be open in all, and the most its body may carry.
+    lifetime: Duration,
+    max_body: u64,
+    kind: Stream,
     /// Its place among the hub's open cards, given back as soon as the card
     /// ends: hyper may hold the body (and so this state) for as long as a
     /// caller that stopped reading keeps its socket open.
@@ -466,15 +467,92 @@ struct CardState {
 }
 
 impl CardState {
+    /// The state of a stream just opened to `hub`, holding `slot`.
+    pub(crate) fn new(
+        relay: &Arc<Relay>,
+        hub: &Arc<HubHandle>,
+        opened: StreamParts,
+        slot: CardSlot,
+        lifetime: Duration,
+        max_body: u64,
+        kind: Stream,
+    ) -> Arc<Self> {
+        Arc::new(CardState {
+            relay: relay.clone(),
+            hub: hub.clone(),
+            id: opened.id,
+            rx: tokio::sync::Mutex::new(opened.to_device_rx),
+            unacked: opened.unacked,
+            activity: opened.activity,
+            grant: opened.grant,
+            done: AtomicBool::new(false),
+            cut: AtomicBool::new(false),
+            opened_at: relay.now_ms(),
+            polled_at: AtomicU64::new(relay.now_ms()),
+            sent: AtomicU64::new(0),
+            slot: std::sync::Mutex::new(Some(slot)),
+            lifetime,
+            max_body,
+            kind,
+        })
+    }
+
+    /// Waits for the hub's head (within the head timeout and the stream's
+    /// lifetime): its status (200 to 599) and headers. On a failure the
+    /// stream has ended.
+    pub(crate) async fn first_head(&self) -> Result<(u16, CardResponseHead), HeadFailure> {
+        let relay = &self.relay;
+        let head_wait = relay.config.card_head_timeout.min(self.lifetime);
+        let first = {
+            let mut rx = self.rx.lock().await;
+            tokio::time::timeout(head_wait, rx.recv()).await
+        };
+        match first {
+            Err(_) => {
+                Metrics::inc(&relay.metrics.idle_closed_total);
+                self.end(close::IDLE_TIMEOUT, &format!("no {} head in time", self.kind.name()));
+                Err(HeadFailure::Timeout)
+            }
+            Ok(Some(DeviceOut::CardHead(status, json))) => match serde_json::from_slice::<CardResponseHead>(&json) {
+                Ok(answer) if (200..=599).contains(&status) => Ok((status, answer)),
+                _ => {
+                    Metrics::inc(&relay.metrics.protocol_errors_total);
+                    self.end(close::PROTOCOL, &format!("bad {} head", self.kind.name()));
+                    Err(HeadFailure::Bad)
+                }
+            },
+            Ok(Some(DeviceOut::Data(..))) => {
+                Metrics::inc(&relay.metrics.protocol_errors_total);
+                self.end(close::PROTOCOL, &format!("{} data before its head", self.kind.name()));
+                Err(HeadFailure::Bad)
+            }
+            Ok(Some(DeviceOut::Close(..)) | None) => {
+                self.finish();
+                Err(HeadFailure::Gone)
+            }
+        }
+    }
+
     /// Marks the card ended and gives its slot back. Whether it already was.
     fn finish(&self) -> bool {
         let was = self.done.swap(true, Ordering::SeqCst);
         self.slot.lock().expect("card slot lock").take();
+        self.drain();
         was
     }
 
+    /// Throws away what waits for the caller, giving its budget back at
+    /// once: an ended stream's body is never read again, and the watch may
+    /// keep this state (and so the receiver) until its next tick. A no-op
+    /// while the body holds the receiver (it ends itself as it reads on).
+    fn drain(&self) {
+        if let Ok(mut rx) = self.rx.try_lock() {
+            while rx.try_recv().is_ok() {}
+        }
+    }
+
     /// Ends the stream at the hub, if it is still open there.
-    fn end(&self, code: u16, reason: &str) {
+    pub(crate) fn end(&self, code: u16, reason: &str) {
         if self.finish() {
             return;
         }
@@ -485,11 +563,13 @@ impl CardState {
                 reason: reason.to_owned(),
             });
         }
+        // Anything that arrived before the stream left the hub's table.
+        self.drain();
     }
 
     fn lifetime_left(&self) -> Duration {
         let age = self.relay.now_ms().saturating_sub(self.opened_at);
-        let lifetime = u64::try_from(self.relay.config.card_lifetime.as_millis()).unwrap_or(u64::MAX);
+        let lifetime = u64::try_from(self.lifetime.as_millis()).unwrap_or(u64::MAX);
         Duration::from_millis(lifetime.saturating_sub(age))
     }
 
@@ -497,8 +577,9 @@ impl CardState {
     /// error to cut the body off.
     async fn next_chunk(&self) -> Option<Result<Bytes, std::io::Error>> {
         let cut = |why: &str| Some(Err(std::io::Error::other(why.to_owned())));
+        let name = self.kind.name();
         if self.cut.load(Ordering::SeqCst) {
-            return cut("the card was cut off");
+            return cut(&format!("the {name} was cut off"));
         }
         if self.done.load(Ordering::SeqCst) {
             return None;
@@ -511,25 +592,26 @@ impl CardState {
         drop(rx);
         self.polled_at.store(self.relay.now_ms(), Ordering::SeqCst);
         if self.cut.load(Ordering::SeqCst) {
-            return cut("the card was cut off");
+            return cut(&format!("the {name} was cut off"));
         }
         match next {
             Err(_) => {
                 Metrics::inc(&self.relay.metrics.idle_closed_total);
                 let why = if self.lifetime_left().is_zero() {
-                    "card lifetime"
+                    format!("{name} lifetime")
                 } else {
-                    "card body idle"
+                    format!("{name} body idle")
                 };
-                self.end(close::IDLE_TIMEOUT, why);
-                cut(why)
+                self.end(close::IDLE_TIMEOUT, &why);
+                cut(&why)
             }
             Ok(Some(DeviceOut::Data(bytes, charge))) => {
                 let cost = data_cost(bytes.len());
                 let sent = self.sent.fetch_add(bytes.len() as u64, Ordering::SeqCst) + bytes.len() as u64;
-                if sent > MAX_CARD_RESPONSE {
-                    self.end(close::LIMIT, "card body too large");
-                    return cut("card body too large");
+                if sent > self.max_body {
+                    let why = format!("{name} body too large");
+                    self.end(close::LIMIT, &why);
+                    return cut(&why);
                 }
                 // Handed on: the budget goes back, and the hub may send as
                 // much again.
@@ -544,12 +626,12 @@ impl CardState {
                 if code == close::NORMAL {
                     None
                 } else {
-                    cut("the hub cut the card off")
+                    cut(&format!("the hub cut the {name} off"))
                 }
             }
             Ok(Some(DeviceOut::CardHead(..))) => {
                 Metrics::inc(&self.relay.metrics.protocol_errors_total);
-                self.end(close::PROTOCOL, "a second card head");
+                self.end(close::PROTOCOL, &format!("a second {name} head"));
                 cut("bad answer from the hub")
             }
             Ok(None) => {
@@ -574,7 +656,25 @@ impl CardState {
 
 /// The body a caller reads. Dropped before the hub finished (the caller
 /// went away): the hub is told (1001).
-struct CardBody(Arc<CardState>);
+pub(crate) struct CardBody(pub(crate) Arc<CardState>);
+
+impl CardBody {
+    /// The body the caller is answered with: the hub's `Data` frames, each
+    /// granted back to the hub as the caller reads it (so what waits at the
+    /// relay is never more than the stream's window), watched for a caller
+    /// that stops reading and for the stream's lifetime ([`watch`]).
+    pub(crate) fn stream(self) -> Body {
+        let state = &self.0;
+        // The caller's drain clock starts with its body, not with the head's wait.
+        state.polled_at.store(state.relay.now_ms(), Ordering::SeqCst);
+        tokio::spawn(watch(state.clone()));
+        let body = futures_util::stream::unfold(self, |body| async move {
+            let chunk = body.0.next_chunk().await?;
+            Some((chunk, body))
+        });
+        Body::from_stream(body)
+    }
+}
 
 impl Drop for CardBody {
     fn drop(&mut self) {
@@ -589,7 +689,7 @@ impl Drop for CardBody {
 /// the card, and what it holds, for as long as its socket stays open.
 async fn watch(state: Arc<CardState>) {
     let config = &state.relay.config;
-    let tick = (config.card_drain_timeout.min(config.card_lifetime) / 4).max(Duration::from_millis(20));
+    let tick = (config.card_drain_timeout.min(state.lifetime) / 4).max(Duration::from_millis(20));
     let drain = u64::try_from(config.card_drain_timeout.as_millis()).unwrap_or(u64::MAX);
     loop {
         tokio::time::sleep(tick).await;
@@ -600,7 +700,7 @@ async fn watch(state: Arc<CardState>) {
             // The body, if it waits for the hub, sees the cut once its own
             // wait (bounded by the lifetime) ends.
             let mut rx = state.rx.try_lock().ok();
-            state.cut_off(rx.as_deref_mut(), "card lifetime");
+            state.cut_off(rx.as_deref_mut(), &format!("{} lifetime", state.kind.name()));
             return;
         }
         // The body holds the receiver only while it waits for the hub: free,

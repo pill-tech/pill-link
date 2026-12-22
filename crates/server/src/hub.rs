@@ -55,12 +55,25 @@ pub(crate) async fn connect(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    upgrade(relay, peer, &headers, ws, None, takes_cards(query.as_deref()))
+    upgrade(relay, peer, &headers, ws, None, Takes::from_query(query.as_deref()))
 }
 
-/// Whether a hub's connect query opts in to cards (`cards=1`).
-fn takes_cards(query: Option<&str>) -> bool {
-    query.is_some_and(|q| q.split('&').any(|pair| pair == pill_link_protocol::card::CARDS_QUERY))
+/// What a hub's connect query opts in to: cards (`cards=1`) and downloads
+/// (`downloads=1`), each on its own.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Takes {
+    cards: bool,
+    downloads: bool,
+}
+
+impl Takes {
+    fn from_query(query: Option<&str>) -> Self {
+        let has = |flag: &str| query.is_some_and(|q| q.split('&').any(|pair| pair == flag));
+        Self {
+            cards: has(pill_link_protocol::card::CARDS_QUERY),
+            downloads: has(pill_link_protocol::download::DOWNLOADS_QUERY),
+        }
+    }
 }
 
 /// `/v1/hub/connect/{hub_id}`: the hub names its id up front (so a relay
@@ -77,7 +90,14 @@ pub(crate) async fn connect_as(
     let Ok(hub_id) = HubId::parse(&raw) else {
         return (StatusCode::BAD_REQUEST, "bad hub id").into_response();
     };
-    upgrade(relay, peer, &headers, ws, Some(hub_id), takes_cards(query.as_deref()))
+    upgrade(
+        relay,
+        peer,
+        &headers,
+        ws,
+        Some(hub_id),
+        Takes::from_query(query.as_deref()),
+    )
 }
 
 fn upgrade(
@@ -86,7 +106,7 @@ fn upgrade(
     headers: &HeaderMap,
     ws: WebSocketUpgrade,
     expected: Option<HubId>,
-    cards: bool,
+    takes: Takes,
 ) -> Response {
     let ip = client_ip(&relay.config, headers, peer);
     if !relay.rate_hub_connect.check(&ip) {
@@ -109,7 +129,7 @@ fn upgrade(
     tune(ws, relay.config.max_frame as usize, MAX_CARD_OPEN_FRAME)
         .max_message_size(max)
         .max_frame_size(max)
-        .on_upgrade(move |socket| run(relay, socket, ip, pending, expected, cards))
+        .on_upgrade(move |socket| run(relay, socket, ip, pending, expected, takes))
 }
 
 async fn bye(socket: &mut WebSocket, limit: Duration, code: u16, reason: &str) {
@@ -166,7 +186,7 @@ async fn run(
     ip: IpAddr,
     pending: PendingAuthGuard,
     expected: Option<HubId>,
-    cards: bool,
+    takes: Takes,
 ) {
     let _connection = relay.connection_guard();
     let limit = relay.config.write_timeout;
@@ -224,7 +244,8 @@ async fn run(
         relay.config.max_buffer_per_hub,
         relay.config.card_buffer_per_hub,
     );
-    handle.cards.store(cards, Ordering::SeqCst);
+    handle.cards.store(takes.cards, Ordering::SeqCst);
+    handle.downloads.store(takes.downloads, Ordering::SeqCst);
     let replaced = match relay.register(handle.clone()) {
         Ok(replaced) => replaced,
         Err(RegisterError::Full) => {
@@ -457,14 +478,13 @@ fn stream_violation(relay: &Relay, handle: &HubHandle, stream: u32, code: u16, w
 }
 
 fn on_frame(relay: &Arc<Relay>, handle: &Arc<HubHandle>, frame: Frame) -> Result<(), &'static str> {
-    let window = u64::from(relay.config.window);
     match frame {
         Frame::Data { stream, payload } => {
             if payload.len() > relay.config.max_frame as usize {
                 Metrics::inc(&relay.metrics.oversized_frames_total);
                 return Err("frame larger than max_frame");
             }
-            data_to_device(relay, handle, stream, payload, window);
+            data_to_device(relay, handle, stream, payload);
             Ok(())
         }
         Frame::Close { stream, code, reason } => {
@@ -478,7 +498,7 @@ fn on_frame(relay: &Arc<Relay>, handle: &Arc<HubHandle>, frame: Frame) -> Result
             let Some(slot) = streams.get(&stream) else {
                 return Ok(());
             };
-            if slot.credit.available_permits() as u64 + u64::from(credit) > window {
+            if slot.credit.available_permits() as u64 + u64::from(credit) > slot.window {
                 drop(streams);
                 stream_violation(relay, handle, stream, close::PROTOCOL, "credit beyond the window");
                 return Ok(());
@@ -518,12 +538,14 @@ fn on_frame(relay: &Arc<Relay>, handle: &Arc<HubHandle>, frame: Frame) -> Result
     }
 }
 
-fn data_to_device(relay: &Relay, handle: &HubHandle, stream: u32, payload: Bytes, window: u64) {
+/// Data from the hub on `stream`, within that stream's own window (a
+/// download's is larger than the relay's `window`).
+fn data_to_device(relay: &Relay, handle: &HubHandle, stream: u32, payload: Bytes) {
     let streams = handle.streams.lock().expect("streams lock");
     let Some(slot) = streams.get(&stream) else { return };
     let cost = data_cost(payload.len());
     let unacked = slot.unacked.fetch_add(cost, Ordering::SeqCst) + cost;
-    if unacked > window {
+    if unacked > slot.window {
         drop(streams);
         stream_violation(relay, handle, stream, close::PROTOCOL, "data beyond the window");
         return;
@@ -570,11 +592,49 @@ mod tests {
 
     #[test]
     fn hubs_opt_in_to_cards_by_query() {
-        assert!(takes_cards(Some("cards=1")));
-        assert!(takes_cards(Some("x=2&cards=1")));
-        assert!(!takes_cards(Some("cards=0")));
-        assert!(!takes_cards(Some("cards=10")));
-        assert!(!takes_cards(None));
+        let cards = |q: Option<&str>| Takes::from_query(q).cards;
+        assert!(cards(Some("cards=1")));
+        assert!(cards(Some("x=2&cards=1")));
+        assert!(!cards(Some("cards=0")));
+        assert!(!cards(Some("cards=10")));
+        assert!(!cards(None));
+    }
+
+    #[test]
+    fn hubs_opt_in_to_downloads_apart_from_cards() {
+        let takes = |q: Option<&str>| Takes::from_query(q);
+        assert_eq!(
+            takes(Some("downloads=1")),
+            Takes {
+                cards: false,
+                downloads: true
+            }
+        );
+        assert_eq!(
+            takes(Some("cards=1&downloads=1")),
+            Takes {
+                cards: true,
+                downloads: true
+            }
+        );
+        assert_eq!(
+            takes(Some("downloads=1&cards=1")),
+            Takes {
+                cards: true,
+                downloads: true
+            }
+        );
+        assert_eq!(
+            takes(Some("cards=1")),
+            Takes {
+                cards: true,
+                downloads: false
+            }
+        );
+        for off in ["downloads=0", "downloads=10", "downloads", "xdownloads=1", ""] {
+            assert!(!takes(Some(off)).downloads, "{off}");
+        }
+        assert_eq!(takes(None), Takes::default());
     }
     use crate::config::{Config, Rate};
     use pill_link_protocol::HubId;
@@ -590,7 +650,6 @@ mod tests {
             ..Config::default()
         };
         let relay = Relay::new(config);
-        let window = u64::from(relay.config.window);
         let (hub, _out) = HubHandle::new(
             HubId::parse(&"c".repeat(32)).unwrap(),
             1,
@@ -608,7 +667,7 @@ mod tests {
         let payload = Bytes::from(vec![1u8; 20_000]);
         for parts in &streams {
             for _ in 0..2 {
-                data_to_device(&relay, &hub, parts.id, payload.clone(), window);
+                data_to_device(&relay, &hub, parts.id, payload.clone());
                 assert!(relay.buffered_bytes() <= 100_000);
             }
         }
@@ -664,7 +723,7 @@ mod tests {
         };
         let fits = window / data_cost(1);
         for _ in 0..fits + 1 {
-            data_to_device(&relay, &hub, parts.id, Bytes::from_static(b"x"), window);
+            data_to_device(&relay, &hub, parts.id, Bytes::from_static(b"x"));
         }
         let mut frames = 0u64;
         let mut closed = None;
@@ -677,6 +736,46 @@ mod tests {
         }
         assert_eq!(frames, fits);
         assert_eq!(closed, Some(close::PROTOCOL));
+    }
+
+    #[test]
+    fn a_stream_is_held_to_its_own_window_not_the_relays() {
+        // A download's window is larger than the relay's: the hub may fill
+        // it, and not a byte more.
+        let config = Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            ..Config::default()
+        };
+        let relay = Relay::new(config);
+        let wide = 4 * relay.config.window;
+        let (hub, _out) = HubHandle::new(
+            HubId::parse(&"w".repeat(32)).unwrap(),
+            1,
+            16,
+            Rate::UNLIMITED,
+            1 << 20,
+            2 << 20,
+        );
+        let charge = relay.try_charge_card(&hub, 1).expect("room for a tiny request");
+        let Ok(mut parts) = hub.open_card(16, wide, 0, Bytes::new(), Bytes::new(), charge) else {
+            panic!("card opens")
+        };
+        let payload = Bytes::from(vec![1u8; 16_000]);
+        let fits = u64::from(wide) / data_cost(payload.len());
+        assert!(fits * data_cost(payload.len()) > u64::from(relay.config.window));
+        for _ in 0..fits {
+            data_to_device(&relay, &hub, parts.id, payload.clone());
+        }
+        let (frames, closed) = take(&mut parts);
+        assert_eq!(
+            (frames.len() as u64, closed),
+            (fits, None),
+            "past the relay's window, within its own"
+        );
+        drop(frames);
+        data_to_device(&relay, &hub, parts.id, payload.clone());
+        let (_, closed) = take(&mut parts);
+        assert_eq!(closed, Some(close::PROTOCOL), "past its own window");
     }
 
     /// Takes whatever is queued to a device, keeping the frames (and their
@@ -720,7 +819,7 @@ mod tests {
         let per_window = window / data_cost(1);
         for parts in &attack {
             for _ in 0..per_window {
-                data_to_device(&relay, &attacker, parts.id, Bytes::from_static(b"x"), window);
+                data_to_device(&relay, &attacker, parts.id, Bytes::from_static(b"x"));
                 // Never more than its share, however tiny the frames.
                 assert!(relay.buffered_bytes() <= share);
             }
@@ -745,7 +844,7 @@ mod tests {
         let payload = Bytes::from(vec![9u8; 1000]);
         let fits = window / data_cost(1000);
         for _ in 0..fits {
-            data_to_device(&relay, &victim, parts.id, payload.clone(), window);
+            data_to_device(&relay, &victim, parts.id, payload.clone());
         }
         let (frames, closed) = take(&mut parts);
         assert_eq!((frames.len() as u64, closed), (fits, None));
@@ -767,7 +866,6 @@ mod tests {
             ..Config::default()
         };
         let relay = Relay::new(config);
-        let window = u64::from(relay.config.window);
         let card_share = 100_000;
         let (hub, _out) = HubHandle::new(
             HubId::parse(&"h".repeat(32)).unwrap(),
@@ -788,7 +886,7 @@ mod tests {
             .collect();
         let payload = Bytes::from(vec![1u8; 30_000]);
         for parts in &cards {
-            data_to_device(&relay, &hub, parts.id, payload.clone(), window);
+            data_to_device(&relay, &hub, parts.id, payload.clone());
             assert!(relay.card_buffered_bytes() <= card_share);
         }
         assert_eq!(relay.buffered_bytes(), 0, "the relay-wide tunnel budget");

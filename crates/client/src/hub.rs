@@ -15,6 +15,7 @@ use pill_link_crypto::{
 };
 use pill_link_protocol::auth::decode_challenge;
 use pill_link_protocol::card::{CARDS_QUERY, CardRequestHead};
+use pill_link_protocol::download::DOWNLOADS_QUERY;
 use pill_link_protocol::frame::data_cost;
 use pill_link_protocol::{Frame, HubId, HubMessage, Limits, PROTOCOL_VERSION, RelayMessage, close, unix_ms};
 use rand_core::{OsRng, RngCore};
@@ -87,7 +88,15 @@ pub struct HubOptions {
     /// ([`HubConnection::accept_card`], or [`serve_with_cards`]). Off by
     /// default.
     pub cards: bool,
-    /// Card requests passed on but not yet accepted; more are turned away.
+    /// Whether the hub takes download requests
+    /// (`/d/{hub_id}/{token}[/{filename}]`), apart from cards: it dials with
+    /// `?downloads=1`. Downloads arrive on the same queue as cards
+    /// ([`HubConnection::accept_card`], [`serve_with_cards`]), told apart by
+    /// [`CardRequestHead::is_download`] and
+    /// [`CardRequestHead::download_filename`]. Off by default.
+    pub downloads: bool,
+    /// Card (and download) requests passed on but not yet accepted; more
+    /// are turned away.
     pub card_backlog: usize,
 }
 
@@ -105,6 +114,7 @@ impl Default for HubOptions {
             replaced_backoff: Duration::from_secs(15),
             user_agent: None,
             cards: false,
+            downloads: false,
             card_backlog: 64,
         }
     }
@@ -278,8 +288,8 @@ impl HubConnection {
     ) -> Result<Self, ClientError> {
         tls_init();
         let mut url = hub_connect_url(relay, &identity.hub_id())?;
-        if options.cards {
-            url = format!("{url}?{CARDS_QUERY}");
+        if let Some(query) = connect_query(&options) {
+            url = format!("{url}?{query}");
         }
         let request = hub_request(url, options.user_agent.as_deref())?;
         let config = WebSocketConfig::default()
@@ -375,7 +385,7 @@ impl HubConnection {
             ended: ended_tx.clone(),
         });
         let (incoming_tx, incoming) = mpsc::channel(options.accept_backlog.max(1));
-        let (cards_tx, cards) = if options.cards {
+        let (cards_tx, cards) = if options.cards || options.downloads {
             let (tx, rx) = mpsc::channel(options.card_backlog.max(1));
             (Some(tx), Some(rx))
         } else {
@@ -434,14 +444,16 @@ impl HubConnection {
         self.incoming.recv().await
     }
 
-    /// The next card request, or `None` once the connection ended (or at
-    /// once, when the hub did not opt in with [`HubOptions::cards`]).
+    /// The next card (or download) request, or `None` once the connection
+    /// ended (or at once, when the hub opted in to neither
+    /// [`HubOptions::cards`] nor [`HubOptions::downloads`]).
     pub async fn accept_card(&mut self) -> Option<CardRequest> {
         self.cards.as_mut()?.recv().await
     }
 
-    /// The next stream or card request, whichever comes first (cards only
-    /// while `cards`). `None` once the connection ended.
+    /// The next stream or card (or download) request, whichever comes first
+    /// (cards and downloads only while `cards`). `None` once the connection
+    /// ended.
     async fn next_any(&mut self, cards: bool) -> Option<Accepted> {
         let incoming = &mut self.incoming;
         match (self.cards.as_mut(), cards) {
@@ -807,6 +819,24 @@ impl Reader {
             reply.abort("bad card request head");
             return Ok(());
         };
+        // Only what this hub opted in to: a relay never sends the other.
+        let wanted = if head.is_download() {
+            self.options.downloads
+        } else {
+            self.options.cards
+        };
+        if !wanted {
+            handle.close_now(
+                close::PROTOCOL,
+                if head.is_download() {
+                    "this hub takes no downloads"
+                } else {
+                    "this hub takes no cards"
+                },
+            );
+            drop(reply);
+            return Ok(());
+        }
         let request = CardRequest {
             head,
             body: Bytes::copy_from_slice(&body),
@@ -981,13 +1011,25 @@ where
     F: Fn(SecureStream) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    // No card handler here: a hub that dialed ?cards=1 would leave every
-    // card to time out (504). Cards take serve_with_cards.
+    // No card handler here: a hub that dialed ?cards=1 (or ?downloads=1)
+    // would leave every request to time out (504). Cards and downloads
+    // take serve_with_cards.
     let options = HubOptions {
         cards: false,
+        downloads: false,
         ..options
     };
     serve_inner(relay, identity, options, shutdown, Arc::new(handler), None).await
+}
+
+/// The query a hub dials its relay with: what it opts in to (`cards=1`,
+/// `downloads=1`), or `None`.
+fn connect_query(options: &HubOptions) -> Option<String> {
+    let flags: Vec<&str> = [(options.cards, CARDS_QUERY), (options.downloads, DOWNLOADS_QUERY)]
+        .into_iter()
+        .filter_map(|(on, flag)| on.then_some(flag))
+        .collect();
+    (!flags.is_empty()).then(|| flags.join("&"))
 }
 
 /// What [`HubConnection::next_any`] took.
@@ -1004,6 +1046,12 @@ type CardHandler = Arc<dyn Fn(CardRequest) -> Pin<Box<dyn Future<Output = ()> + 
 /// [`serve`], also taking card requests (`/c/{hub_id}/{token}`, with
 /// [`HubOptions::cards`] turned on): `cards` runs on each, and must answer
 /// it through [`CardRequest::reply`].
+///
+/// With [`HubOptions::downloads`] on, downloads
+/// (`/d/{hub_id}/{token}[/{filename}]`) come to `cards` too
+/// ([`CardRequestHead::is_download`]), and [`HubOptions::cards`] is taken as
+/// given: a hub that serves downloads only leaves it off. Without
+/// downloads, cards are always turned on.
 pub async fn serve_with_cards<F, Fut, C, CFut>(
     relay: &str,
     identity: Arc<HubIdentity>,
@@ -1018,7 +1066,9 @@ where
     C: Fn(CardRequest) -> CFut + Send + Sync + 'static,
     CFut: Future<Output = ()> + Send + 'static,
 {
-    options.cards = true;
+    if !options.downloads {
+        options.cards = true;
+    }
     let cards: CardHandler = Arc::new(move |request| Box::pin(cards(request)));
     serve_inner(relay, identity, options, shutdown, Arc::new(handler), Some(cards)).await
 }
@@ -1053,7 +1103,7 @@ where
                 let since = Instant::now();
                 tracing::info!(hub = connection.welcome().hub_id.short(), "hub connected to the relay");
                 // Cards are waited for only while their queue may still yield.
-                let mut taking_cards = cards.is_some() && options.cards;
+                let mut taking_cards = cards.is_some() && (options.cards || options.downloads);
                 loop {
                     tokio::select! {
                         next = connection.next_any(taking_cards) => match next {
@@ -1204,6 +1254,22 @@ mod tests {
             "one queued at a time: it takes what is owed when written"
         );
         assert_eq!(grant.owed.load(Ordering::SeqCst), 6100);
+    }
+
+    #[test]
+    fn hubs_dial_with_what_they_opt_in_to() {
+        let query = |cards, downloads| {
+            connect_query(&HubOptions {
+                cards,
+                downloads,
+                ..HubOptions::default()
+            })
+        };
+        assert_eq!(query(false, false), None);
+        assert_eq!(query(true, false).as_deref(), Some("cards=1"));
+        assert_eq!(query(false, true).as_deref(), Some("downloads=1"));
+        assert_eq!(query(true, true).as_deref(), Some("cards=1&downloads=1"));
+        assert!(!HubOptions::default().downloads);
     }
 
     #[test]

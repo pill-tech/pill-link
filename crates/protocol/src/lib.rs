@@ -15,6 +15,9 @@
 //! - [`close`]: close codes shared by the relay, hubs and devices.
 //! - [`card`]: a card's plain HTTP request and answer, which a hub that
 //!   opted in answers through its connection (`/c/{hub_id}/{token}`).
+//! - [`download`]: a one-shot file link (`/d/{hub_id}/{token}[/{filename}]`),
+//!   streamed from a hub that opted in over a card stream, always as an
+//!   attachment nothing can run.
 //! - [`origin`]: a relay's canonical origin, which a hub's proof is bound to.
 //! - [`push`]: a hub's signed request to wake a device through APNs or FCM
 //!   (`POST /v1/push/send`), carrying only an end-to-end encrypted envelope.
@@ -28,6 +31,7 @@ pub mod auth;
 pub mod card;
 pub mod close;
 pub mod control;
+pub mod download;
 pub mod frame;
 pub mod ids;
 pub mod origin;

@@ -47,6 +47,8 @@ counters! {
     cards_total: "Card requests passed to a hub.",
     cards_refused_total: "Card requests answered by the relay itself (hub offline or busy, bad request, timeouts).",
     card_unlocks_held_total: "Card unlocks held back by brute-force protection (429).",
+    downloads_total: "Download requests passed to a hub.",
+    downloads_refused_total: "Download requests answered by the relay itself (hub offline or busy, bad request, too large, timeouts).",
 }
 
 impl Metrics {

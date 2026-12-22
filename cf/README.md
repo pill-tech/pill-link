@@ -196,6 +196,31 @@ app's counts as unset; it is never compared with the origin a request came in on
 
 Cards are not end to end encrypted: the relay reads them, as any HTTPS proxy would.
 
+## Downloads
+
+`/d/{hub_id}/{token}[/{filename}]` (`GET` and `HEAD`) is a one-shot download link a hub hands out
+(docs/protocol.md, "Downloads"). **Always on, on the relay's own origin only:** it needs neither
+`PILL_LINK_CARDS_ORIGIN` nor `PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN`, is never redirected to the
+cards origin, and the cards origin's host answers it 404. The Worker limits it per address with
+cards (`CARD_LIMITER`, before the hub id is read; no binding of its own), refuses anything else
+(405 with `Allow: GET, HEAD`, 404 for any other path shape, 414 past 2,048 bytes of query, which
+is otherwise dropped) without waking the hub, and hands the hub's object a `/d` head with only
+`range` and `if-range`. Only hubs that dialed with `?downloads=1` are asked (apart from
+`?cards=1`); any other, or none, gets a plain-text 503 with `Retry-After: 30`.
+
+The file streams over a card stream within a 1 MiB window (`DOWNLOAD_WINDOW`; cards get 256 KiB),
+so a download moves about `window / RTT` (1 MiB at 100 ms: ~10 MiB/s), from the same 8 MiB budget
+and per-hub card cap, for at most `PILL_LINK_DOWNLOAD_LIFETIME_SECS` (60 to 14,400; 1,800 by
+default), up to `PILL_LINK_MAX_DOWNLOAD_BYTES` (1 MiB to 16 GiB, 2 GiB by default); both are
+`[vars]` settings, unset in `wrangler.toml`. The cards origin's host answers `/d/…` 404 with the
+download headers. A larger declared `content-length` is a 502 before any byte; a
+larger stream is cut off (4029). Every answer carries
+`Content-Security-Policy: sandbox; default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+`nosniff`, `Cache-Control: private, no-store`, `X-Robots-Tag: noindex, nofollow` and no
+cookies, redirects or links; an active or malformed `Content-Type` (HTML, XML, SVG, scripts,
+`multipart/*`, several types) goes out as `application/octet-stream`, and anything but an
+`attachment` disposition as `attachment` (with the link's filename). Nothing is stored.
+
 ## Differences from the Rust relay
 
 The wire protocol and close codes are the Rust relay's. Its limits are larger (protocol v1 lets a relay announce

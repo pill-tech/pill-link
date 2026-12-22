@@ -70,6 +70,22 @@ import {
   offlinePage,
   tooManyAttempts,
 } from "./card.ts";
+import {
+  DOWNLOAD_LIFETIME_MS,
+  DOWNLOAD_WINDOW,
+  MAX_DOWNLOAD_LIFETIME_SECS,
+  MAX_DOWNLOAD_LIMIT,
+  MIN_DOWNLOAD_LIFETIME_SECS,
+  MAX_DOWNLOAD_RESPONSE,
+  MIN_DOWNLOAD_LIMIT,
+  downloadAnswer,
+  downloadAnswerHeaders,
+  downloadBusy,
+  downloadError,
+  downloadFilename,
+  downloadOffline,
+  takesDownloads,
+} from "./download.ts";
 import { relayOrigin, requestAddressTiers } from "./http.ts";
 import { type Frame, FrameError, HEADER_LEN, dataCost, decode, encode, isSendable, sanitizeReason, sendable } from "./frame.ts";
 import {
@@ -101,6 +117,10 @@ export interface Env {
   /** Optional fair-use bound on the bytes one hub moves (both ways): its burst, and its sustained rate per second. */
   PILL_LINK_HUB_BYTES_BURST?: string;
   PILL_LINK_HUB_BYTES_PER_SEC?: string;
+  /** The most a download's body (`/d/…`) may carry: 1 MiB to 16 GiB, 2 GiB by default (src/download.ts). */
+  PILL_LINK_MAX_DOWNLOAD_BYTES?: string;
+  /** How long a download may be open in all, in seconds: 60 to 14,400, 1,800 by default. */
+  PILL_LINK_DOWNLOAD_LIFETIME_SECS?: string;
   /** Optional per-address limits (Workers rate limiting bindings). */
   HUB_CONNECT_LIMITER?: RateLimit;
   TUNNEL_LIMITER?: RateLimit;
@@ -192,6 +212,10 @@ export interface Config {
   /** Fair use: the bytes one hub may move at once, and per second after (both ways, data payloads). */
   hubBytesBurst: number;
   hubBytesPerSec: number;
+  /** The most a download's body may carry before it is cut off (4029). */
+  maxDownloadBytes: number;
+  /** How long a download may be open in all before it is cut off (4008). */
+  downloadLifetimeMs: number;
 }
 
 /**
@@ -215,6 +239,10 @@ export function config(env: Env): Config {
     closeConfirmMs: setting(env.PILL_LINK_CLOSE_CONFIRM_MS, CLOSE_CONFIRM_MS, 100, 60_000),
     hubBytesBurst: setting(env.PILL_LINK_HUB_BYTES_BURST, HUB_BYTES_BURST, 1024 * 1024, 2 ** 40),
     hubBytesPerSec: setting(env.PILL_LINK_HUB_BYTES_PER_SEC, HUB_BYTES_PER_SEC, 64 * 1024, 2 ** 40),
+    maxDownloadBytes: setting(env.PILL_LINK_MAX_DOWNLOAD_BYTES, MAX_DOWNLOAD_RESPONSE, MIN_DOWNLOAD_LIMIT, MAX_DOWNLOAD_LIMIT),
+    downloadLifetimeMs:
+      setting(env.PILL_LINK_DOWNLOAD_LIFETIME_SECS, DOWNLOAD_LIFETIME_MS / 1000, MIN_DOWNLOAD_LIFETIME_SECS, MAX_DOWNLOAD_LIFETIME_SECS) *
+      1000,
   };
 }
 
@@ -406,6 +434,8 @@ type HubAttachment = {
   ns: number;
   /** The hub dialed with `?cards=1`: it answers CardOpen. Absent: never sent one. */
   cd?: boolean;
+  /** The hub dialed with `?downloads=1`: it answers CardOpen for `/d` (apart from cards). Absent: never sent one. */
+  dn?: 1;
   /** When the hub was last heard (any message), and when a probe Ping was sent (0: none). */
   hd: number;
   pr: number;
@@ -544,10 +574,21 @@ export const GUARD_SWEEP_AGAIN_MS = 5_000;
  */
 type PendingGuard = { record: GuardRecord; stored: boolean; mem: boolean; inflight: number; dirty: boolean };
 
+/** What a card stream is called in the reasons it is ended with: `card`, or `download`. */
+function cardName(card: { download: unknown }): string {
+  return card.download ? "download" : "card";
+}
+
 /** A card request in flight: in memory only (the caller's request keeps the object awake while it lasts). */
 type CardStream = {
   stream: number;
   facts: CardRequestFacts;
+  /** A download (`/d/…`): its filename segment from the link (null: none). Null: a card. */
+  download: { filename: string | null } | null;
+  /** The most its body may carry: MAX_CARD_RESPONSE, or the download cap. */
+  maxBody: number;
+  /** The hub's credit toward the relay on it (CardOpen's window): CARD_WINDOW, or DOWNLOAD_WINDOW for a download. */
+  window: number;
   /** The caller's answer, until the hub's head (null after). */
   answer: ((response: Response) => void) | null;
   headTimer: ReturnType<typeof setTimeout> | undefined;
@@ -787,7 +828,8 @@ export class HubRelay extends DurableObject<Env> {
     const parts = path.split("/");
     // /v1/hub/connect/{id}, /v1/tunnel/{id}, /v1/hub/{id}/status (checked by the Worker).
     if (path.startsWith("/v1/hub/connect/")) return await this.hubConnect(request, parts[4] ?? "");
-    if (path.startsWith("/c/")) return await this.card(request);
+    if (path.startsWith("/c/")) return await this.card(request, false);
+    if (path.startsWith("/d/")) return await this.card(request, true);
     if (path.startsWith("/v1/tunnel/")) {
       const answer = await this.tunnel(request);
       this.maybeHeartbeat();
@@ -834,6 +876,7 @@ export class HubRelay extends DurableObject<Env> {
       pr: 0,
     };
     if (new URL(request.url).searchParams.get("cards") === "1") att.cd = true;
+    if (takesDownloads(new URL(request.url).search)) att.dn = 1;
     if (this.metrics) {
       this.hubId = hubId;
       att.cc = cleanCountry(request.headers.get(COUNTRY_HEADER));
@@ -1933,22 +1976,30 @@ export class HubRelay extends DurableObject<Env> {
   // caller. Unlocks pass the brute-force guard first. Nothing of it outlives
   // the request but the guard's record.
 
-  private async card(request: Request): Promise<Response> {
+  private async card(request: Request, isDownload: boolean): Promise<Response> {
     const env = this.env;
     const envelope = decodeCardEnvelope(new Uint8Array(await request.arrayBuffer()));
     const head = envelope ? decodeRequestHead(new TextDecoder().decode(envelope.head)) : null;
-    if (!envelope || !head) return cardError(env, 400, "bad card request");
+    // A download's head names `/d` or `/d/<filename>` (the Worker built it), never a card's subpath.
+    const filename = head && isDownload ? downloadFilename(head.path) : null;
+    if (!envelope || !head || (isDownload && filename === null)) {
+      return isDownload ? downloadError(400, "bad download request") : cardError(env, 400, "bad card request");
+    }
     const facts: CardRequestFacts = {
       method: head.method,
       subpath: head.path,
       cookie: head.headers.some(([name]) => name === "cookie"),
     };
+    // Cards and downloads are opted in to apart: a hub that takes one is never sent the other.
+    const takes = (att: HubAttachment) => (isDownload ? att.dn === 1 : att.cd === true);
+    const offline = () => (isDownload ? downloadOffline() : offlinePage(env));
+    const busy = () => (isDownload ? downloadBusy() : busyPage(env));
     const first = this.hub();
-    if (!first || first.att.cd !== true) return offlinePage(env);
-    if (this.cardsFull()) return busyPage(env);
+    if (!first || !takes(first.att)) return offline();
+    if (this.cardsFull()) return busy();
 
     let guard: CardStream["guard"] = null;
-    if (head.method === "POST" && head.path === "/unlock") {
+    if (!isDownload && head.method === "POST" && head.path === "/unlock") {
       const tiers = requestAddressTiers(request);
       const key = await guardKey(first.att.id, head.token);
       const charged = await this.guarded(async () => {
@@ -1971,14 +2022,17 @@ export class HubRelay extends DurableObject<Env> {
 
     // The hub may have gone, or filled up, while the guard was read.
     const hub = this.hub();
-    if (!hub || hub.att.cd !== true || this.cardsFull()) {
+    if (!hub || !takes(hub.att) || this.cardsFull()) {
       if (guard) this.settleGuard(guard, null);
-      return hub && hub.att.cd === true ? busyPage(env) : offlinePage(env);
+      return hub && takes(hub.att) ? busy() : offline();
     }
     const stream = this.nextStreamId(hub.ws, hub.att);
     const card: CardStream = {
       stream,
       facts,
+      download: isDownload ? { filename: filename || null } : null,
+      maxBody: isDownload ? this.cfg.maxDownloadBytes : MAX_CARD_RESPONSE,
+      window: isDownload ? DOWNLOAD_WINDOW : CARD_WINDOW,
       answer: null,
       headTimer: undefined,
       idleTimer: undefined,
@@ -2005,8 +2059,11 @@ export class HubRelay extends DurableObject<Env> {
     this.liveCards.add(card);
     card.headTimer = setTimeout(() => this.cardAbort(card, 504, CODE.IDLE_TIMEOUT, "no answer from the hub"), CARD_HEAD_TIMEOUT_MS);
     // However steadily the hub trickles, a card never keeps the object awake (or a dead socket's reset waiting) longer.
-    card.lifeTimer = setTimeout(() => this.cardAbort(card, 504, CODE.IDLE_TIMEOUT, "card lifetime"), CARD_LIFETIME_MS);
-    safeSend(hub.ws, encode({ kind: "card-open", stream, window: CARD_WINDOW, head: envelope.head, body: envelope.body }));
+    card.lifeTimer = setTimeout(
+      () => this.cardAbort(card, 504, CODE.IDLE_TIMEOUT, `${cardName(card)} lifetime`),
+      isDownload ? this.cfg.downloadLifetimeMs : CARD_LIFETIME_MS,
+    );
+    safeSend(hub.ws, encode({ kind: "card-open", stream, window: card.window, head: envelope.head, body: envelope.body }));
     // A hub that went quiet may be gone without a close: ask it (its streams, this one too, end if it is).
     await this.probeIfQuiet(hub.ws, hub.att);
     return answer;
@@ -2194,7 +2251,7 @@ export class HubRelay extends DurableObject<Env> {
         return this.cardData(card, frame.payload);
       case "close":
         if (frame.code === CODE.NORMAL && card.answer === null) return this.cardComplete(card);
-        return this.cardAbort(card, 502, null, "the hub ended the card");
+        return this.cardAbort(card, 502, null, `the hub ended the ${cardName(card)}`);
       case "window":
         // The request body went whole in CardOpen: nothing waits for credit toward the hub.
         return;
@@ -2208,17 +2265,30 @@ export class HubRelay extends DurableObject<Env> {
   }
 
   private cardHead(card: CardStream, status: number, headBytes: Uint8Array): void {
-    if (card.answer === null) return this.cardAbort(card, 502, CODE.PROTOCOL, "a second card head");
+    if (card.answer === null) return this.cardAbort(card, 502, CODE.PROTOCOL, `a second ${cardName(card)} head`);
     const pairs = decodeAnswerHead(headBytes);
-    if (pairs === null || !isCardStatus(status)) return this.cardAbort(card, 502, CODE.PROTOCOL, "bad card head");
-    const filtered = filterAnswerHeaders(pairs, card.cookieBase);
-    if (card.guard) {
-      this.settleGuard(card.guard, filtered.auth);
-      card.guard = null;
+    if (pairs === null || !isCardStatus(status)) return this.cardAbort(card, 502, CODE.PROTOCOL, `bad ${cardName(card)} head`);
+    let headers: Headers;
+    if (card.download) {
+      // Only what a file transfer needs, always an attachment nothing can run; a declared length past the cap is
+      // refused before any of the body.
+      const filtered = downloadAnswerHeaders(pairs, card.maxBody, card.download.filename);
+      if (filtered === "too-large") {
+        return this.cardAbort(card, 502, CODE.LIMIT, "download body too large", "the file is too large for this relay");
+      }
+      headers = downloadAnswer(filtered);
+      // A GET answered 204, 205 or 304 carries no body: no length is claimed for one. HEAD keeps the file's length.
+      if (isBodyless(card.facts.method, status) && card.facts.method !== "HEAD") headers.delete("content-length");
+    } else {
+      const filtered = filterAnswerHeaders(pairs, card.cookieBase);
+      if (card.guard) {
+        this.settleGuard(card.guard, filtered.auth);
+        card.guard = null;
+      }
+      headers = cardAnswerHeaders(this.env, card.facts, status, filtered, card.servedAt, card.cookieBase);
     }
     if (card.headTimer !== undefined) clearTimeout(card.headTimer);
     card.headTimer = undefined;
-    const headers = cardAnswerHeaders(this.env, card.facts, status, filtered, card.servedAt, card.cookieBase);
     const answer = card.answer;
     card.answer = null;
     if (isBodyless(card.facts.method, status)) {
@@ -2245,9 +2315,9 @@ export class HubRelay extends DurableObject<Env> {
 
   /** Hub → caller: a body frame waits until the caller reads it; its credit goes back as it is read. */
   private cardData(card: CardStream, payload: Uint8Array): void {
-    if (card.answer !== null) return this.cardAbort(card, 502, CODE.PROTOCOL, "card data before its head");
+    if (card.answer !== null) return this.cardAbort(card, 502, CODE.PROTOCOL, `${cardName(card)} data before its head`);
     const cost = dataCost(payload.length);
-    if (card.owed + cost > CARD_WINDOW) return this.cardAbort(card, 502, CODE.PROTOCOL, "data beyond the window");
+    if (card.owed + cost > card.window) return this.cardAbort(card, 502, CODE.PROTOCOL, "data beyond the window");
     card.owed += cost;
     if (card.bodyless) {
       // Nobody reads it: its credit goes straight back.
@@ -2257,10 +2327,10 @@ export class HubRelay extends DurableObject<Env> {
     }
     const now = Date.now();
     // Its own budget, never the tunnels': a caller that stops reading cuts off its own card, nothing else.
-    if (this.heldToCards + cost > MAX_HELD_TO_CARDS) return this.cardAbort(card, 502, CODE.LIMIT, "card buffer full");
+    if (this.heldToCards + cost > MAX_HELD_TO_CARDS) return this.cardAbort(card, 502, CODE.LIMIT, `${cardName(card)} buffer full`);
     if (!this.fairUse(payload.length, now)) return this.cardAbort(card, 502, CODE.LIMIT, HUB_RATE_LIMIT);
     card.total += payload.length;
-    if (card.total > MAX_CARD_RESPONSE) return this.cardAbort(card, 502, CODE.LIMIT, "card body too large");
+    if (card.total > card.maxBody) return this.cardAbort(card, 502, CODE.LIMIT, `${cardName(card)} body too large`);
     // A view into the hub's message: copied, since it waits for the caller.
     card.queue.push(payload.slice());
     card.queuedCost += cost;
@@ -2311,7 +2381,7 @@ export class HubRelay extends DurableObject<Env> {
   /** Grants the hub what the caller took, once a quarter of the window is owed (or at once). */
   private cardGrant(card: CardStream, now: boolean): void {
     if (card.drained === 0 || card.ended || card.complete) return;
-    if (!now && card.drained < CARD_WINDOW / 4) return;
+    if (!now && card.drained < card.window / 4) return;
     const hub = this.hub();
     if (hub) safeSend(hub.ws, encode({ kind: "window", stream: card.stream, credit: card.drained }));
     card.owed -= card.drained;
@@ -2346,19 +2416,20 @@ export class HubRelay extends DurableObject<Env> {
   /** (Re)starts the body's idle clock: 30 s with nothing from the hub cuts it off (4008). */
   private cardIdle(card: CardStream): void {
     if (card.idleTimer !== undefined) clearTimeout(card.idleTimer);
-    card.idleTimer = setTimeout(() => this.cardAbort(card, 504, CODE.IDLE_TIMEOUT, "card body idle"), CARD_IDLE_TIMEOUT_MS);
+    card.idleTimer = setTimeout(() => this.cardAbort(card, 504, CODE.IDLE_TIMEOUT, `${cardName(card)} body idle`), CARD_IDLE_TIMEOUT_MS);
   }
 
   /**
    * Ends a card that failed: a caller still waiting for its head gets `status` (502, 504), one already reading has its
    * body cut off. The hub is told (`hubCode`) unless it ended the stream itself (null).
    */
-  private cardAbort(card: CardStream, status: number, hubCode: number | null, reason: string): void {
+  private cardAbort(card: CardStream, status: number, hubCode: number | null, reason: string, message?: string): void {
     if (card.ended) return;
     if (card.answer !== null) {
       const answer = card.answer;
       card.answer = null;
-      answer(cardError(this.env, status, status === 504 ? "the hub did not answer in time" : "bad answer from the hub"));
+      const said = message ?? (status === 504 ? "the hub did not answer in time" : "bad answer from the hub");
+      answer(card.download ? downloadError(status, said) : cardError(this.env, status, said));
     } else {
       try {
         card.controller?.error(new Error(reason));

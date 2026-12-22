@@ -669,6 +669,133 @@ records, so only a hub can fill its own object.
 address (`CARD_LIMITER` on Cloudflare, `PILL_LINK_RATE_CARD` on the Rust
 relay), before its hub id is even read: 429.
 
+## Downloads (`/d/{hub_id}/{token}[/{filename}]`)
+
+A hub can hand out a **one-shot download link** for a file it holds, so a
+program or a browser with no cookies and no Pill (`curl -O`, `wget`, a
+cloud simulator fetching an `.ipa`) can fetch it:
+
+```text
+https://<relay>/d/<hub_id>/<token>
+https://<relay>/d/<hub_id>/<token>/<filename>
+```
+
+The optional last segment only names the file (so `curl -O` and browsers
+save `app.ipa`, `build.zip`, `clip.mp4`); the token alone is the
+capability, and the hub decides what it serves, when the link expires and
+whether it is spent. Like cards, **downloads are not end to end
+encrypted**: the relay streams the bytes in the clear, as any HTTPS proxy
+would.
+
+### Who gets download requests
+
+A hub opts in by dialing with `?downloads=1`, apart from cards
+(`?cards=1&downloads=1` for both; `pill-link-client`: `HubOptions {
+downloads: true, .. }`). A relay sends a hub a download only if it opted
+in to downloads, and a card only if it opted in to cards; a hub that is
+not connected, or did not opt in, gets `503` (`text/plain`,
+`Retry-After: 30`).
+
+### Requests
+
+| | |
+| --- | --- |
+| Methods | `GET`, `HEAD`. Any other method on any path under `/d` → `405` with `Allow: GET, HEAD` |
+| Path | exactly `/d/<hub_id>/<token>` or `/d/<hub_id>/<token>/<filename>`: `hub_id` a hub id, `token` 16 to 128 of `A-Z a-z 0-9 - _`, `filename` one segment as an asset segment under cards (1 to 128 of `A-Z a-z 0-9 . _ ~ @ + , = -` or `%XX`, never `%2f`, `%5c`, `%00`, `.` or `..`, also percent-encoded). A trailing `/`, another segment, or anything else → `404`, and the hub is never asked |
+| Query | at most 2,048 bytes (else `414`), then ignored: never passed on (`query` is `""`), so a link's secret never rides in a query and a cache-buster never changes what is served |
+| Headers passed on | `range` and `if-range` only (each at most 4,096 bytes; repeated lines joined with `, `), in that order. Never `cookie`, `authorization`, `referer`, `origin` or any other |
+| Body | none |
+| Origin | the relay's own origin only (`https://pill.link`), always on: never gated on `PILL_LINK_CARDS_ORIGIN` or `PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN`, never redirected to the cards origin. The cards origin's host answers `404` to `/d` and `/d/…`, with the download headers below |
+| Rate | the card allowance (`CARD_LIMITER` on Cloudflare, `PILL_LINK_RATE_CARD` on the Rust relay), counted before the hub id is read: `429`, `Retry-After: 60` |
+
+The order: the rate first, then the method, the path, the query, the hub.
+
+### On the wire
+
+A download is a card stream: the same `CardOpen`, `CardHead`, `Data`,
+`Window` and `Close` frames, budget and per-hub cap, with a larger window:
+`DOWNLOAD_WINDOW`, 1 MiB (cards: `CARD_WINDOW`, 256 KiB on Cloudflare, the
+relay's `window` on the Rust relay). Either way a hub's card memory
+holds eight slow callers' full windows: Cloudflare gives 1 MiB (eight in
+its 8 MiB), and the Rust relay `min(1 MiB, card_buffer_per_hub / 8)`,
+never below its `window` (256 KiB at the default 2 MiB per-hub share,
+1 MiB from an 8 MiB share). A stream moves at most a
+window per round trip between the relay and the hub, so a download's
+throughput is about `window / RTT`: 1 MiB at 100 ms is about 10 MiB/s, at
+20 ms about 50 MiB/s. The request head's `path` is `/d` (no filename) or `/d/<filename>`
+(the raw segment), disjoint from every card subpath (`/`, `/og.png`,
+`/unlock`, `/action`, `/assets/…`), so a hub tells them apart by the path
+(`CardRequestHead::is_download`, `download_filename` in
+`pill-link-protocol`):
+
+```json
+{"method":"GET","token":"RG93bmxvYWRMaW5rVG9rZW4","path":"/d/app.ipa","query":"","origin":"https://pill.link","headers":[["range","bytes=0-"]]}
+```
+
+The hub answers a `CardHead` and streams the file as `Data` frames within
+its credit, then `Close` 1000. A file of gigabytes holds no more than one
+window at the relay at a time: the relay grants credit back only as the
+caller reads.
+
+### Limits
+
+| | |
+| --- | --- |
+| Largest body | `PILL_LINK_MAX_DOWNLOAD_BYTES`: 2 GiB (2,147,483,648 bytes) by default, 1 MiB to 16 GiB, on both relays. A `content-length` past it is refused before any byte (`502`, and `Close` 4029 to the hub); a body that streams past it is cut off (4029, "download body too large") |
+| Lifetime | `PILL_LINK_DOWNLOAD_LIFETIME_SECS`: 30 minutes in all by default (cards: 5), 60 s to 14,400 s (4 h), on both relays; then cut off (4008, "download lifetime") |
+| Window | credit in flight per download (throughput about `window / RTT`): Cloudflare `DOWNLOAD_WINDOW`, 1 MiB; Rust `min(1 MiB, card_buffer_per_hub / 8)`, never below `window` (256 KiB at the default 2 MiB share) |
+| Head | within 30 s (`504`, 4008) |
+| Idle | 30 s with nothing from the hub (4008) |
+| Unread | 30 s with a waiting body the caller does not read (4008) |
+| Per hub | downloads count as cards: at most 64 open, never more than a quarter of the hub's stream cap; past it `503` busy |
+| Memory | the card budgets (Rust: 2 MiB per hub, 16 MiB relay-wide; Cloudflare: 8 MiB), never the tunnels'; eight slow callers' full windows fit a hub's share on either relay |
+
+On Cloudflare a full 2 GiB download fits the hub's fair-use burst
+(`PILL_LINK_HUB_BYTES_BURST`, 2 GiB, refilled at 100 MiB/s), which still
+counts its bytes.
+
+### Answers
+
+Every answer under `/d`, the hub's and the relay's own, carries:
+
+```text
+Content-Security-Policy: sandbox; default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+X-Content-Type-Options: nosniff
+Referrer-Policy: no-referrer
+X-Robots-Tag: noindex, nofollow
+Cache-Control: private, no-store
+X-Frame-Options: DENY
+```
+
+and HSTS over HTTPS, as every route. Of the hub's head only these pass,
+the first of each, values of visible ASCII, spaces and tabs only:
+
+- `content-length`: plain digits, at most the download cap (past it: the
+  `502` above);
+- `content-range`, `accept-ranges`, `etag`: as written;
+- `content-type`: only one well-formed media type
+  (`type/subtype *(OWS ";" OWS token "=" (token / quoted-string))`, no `,`
+  anywhere) that is not active: anything whose essence names `html`,
+  `xml`, `xsl`, `svg` or `script`, or is `multipart/*`, goes out as
+  `application/octet-stream`, as does a missing or malformed type;
+- `content-disposition`: only one whose type is exactly `attachment`
+  (any case), followed only by spaces or tabs and then `;` or the end
+  (`^attachment[ \t]*(?:;|$)`): `attachment inline` is not one. Anything else, or none, goes
+  out as `attachment`, with the link's filename when it has one:
+  `attachment; filename="app.ipa"`, or, for a percent-encoded name,
+  `attachment; filename*=UTF-8''Pill%20Build%402x.ipa` (`@`, `,`, `=`
+  encoded too).
+
+Nothing else passes: no `set-cookie`, `location`, `link`,
+`cache-control`, `content-encoding`, `x-pill-*`, `nel`, `report-to` or
+any other. The relay's own answers (`404`, `405`, `414`, `429`, `431`,
+`502`, `503`, `504`) are `text/plain; charset=utf-8`. `HEAD`, `204`, `205`
+and `304` end the stream once the head is passed on; a `GET` answered
+`204`, `205` or `304` goes out without the hub's `content-length` (a
+`HEAD` keeps it: the file's length). Downloads write
+nothing to storage (there is no `/unlock`), and the relay logs neither
+tokens nor filenames.
+
 ## Pairing links
 
 ```text
@@ -711,6 +838,7 @@ https://<relay>/pair/<hub_id>#k=<hub_key>&t=<token>
 | `GET /pair/{hub_id}` | redirect or page, as above |
 | `GET /secret/{hub_id}` | redirect or script-free page, as above; `no-store`, `Content-Security-Policy: default-src 'none'; …`, rate-limited per address |
 | `GET`/`HEAD`/`POST /c/{hub_id}/{token}[/…]` | a card, answered by the hub ([above](#cards-chub_idtoken)); rate-limited per address |
+| `GET`/`HEAD /d/{hub_id}/{token}[/{filename}]` | a one-shot download, streamed from the hub as a non-executable attachment ([above](#downloads-dhub_idtokenfilename)); on the relay's own origin only; rate-limited per address with cards |
 | `GET /metrics` | Prometheus text, only with `Authorization: Bearer $PILL_LINK_METRICS_TOKEN`; 404 when no token is configured |
 
 Every answer carries `X-Content-Type-Options: nosniff`,
@@ -767,6 +895,7 @@ All configurable (see the README). The defaults:
 | card requests | 60 a minute per address, bursts of 60 |
 | card unlocks | per card and address: locked 60 s at 5 failures, 15 min at 10, 1 h at 15, 24 h from 20; per card: a 15 min cooldown after 30 failures in 15 min |
 | card answers | head within 30 s, body idle at most 30 s, at most 64 MiB |
+| downloads | as card answers, but a larger window (1 MiB on Cloudflare; `min(1 MiB, card share / 8)` on Rust), at most `PILL_LINK_MAX_DOWNLOAD_BYTES` (2 GiB; 1 MiB to 16 GiB) and open at most `PILL_LINK_DOWNLOAD_LIFETIME_SECS` (30 min; 1 min to 4 h) |
 | new streams | 600 a minute per address per hub, bursts of 120; ten times that per hub from every address |
 | pings | 10 at once per connection, then one a second |
 

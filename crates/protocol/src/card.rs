@@ -171,8 +171,9 @@ pub fn is_card_token(token: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// Whether `segment` may be one segment of an asset path.
-fn is_asset_segment(segment: &str) -> bool {
+/// Whether `segment` may be one segment of an asset path (or a download's
+/// filename).
+pub(crate) fn is_asset_segment(segment: &str) -> bool {
     if segment.is_empty() || segment.len() > MAX_ASSET_SEGMENT {
         return false;
     }

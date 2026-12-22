@@ -9,7 +9,7 @@
     "node": ">=22.18"
   },
   "scripts": {
-    "test": "node --experimental-strip-types --no-warnings --test test/frame.test.ts test/auth.test.ts test/http.test.ts test/buffered.test.ts test/config.test.ts test/deploy.test.ts test/probe.test.ts test/address.test.ts test/pending.test.ts test/metrics.test.ts test/streams.test.ts test/held.test.ts test/window.test.ts test/index.test.ts test/push.test.ts test/well_known.test.ts test/secret.test.ts test/dead.test.ts test/hot_path.test.ts test/card.test.ts test/card_worker.test.ts test/card_relay.test.ts",
+    "test": "node --experimental-strip-types --no-warnings --test test/frame.test.ts test/auth.test.ts test/http.test.ts test/buffered.test.ts test/config.test.ts test/deploy.test.ts test/probe.test.ts test/address.test.ts test/pending.test.ts test/metrics.test.ts test/streams.test.ts test/held.test.ts test/window.test.ts test/index.test.ts test/push.test.ts test/well_known.test.ts test/secret.test.ts test/dead.test.ts test/hot_path.test.ts test/card.test.ts test/card_worker.test.ts test/card_relay.test.ts test/download.test.ts test/download_relay.test.ts test/download_worker.test.ts",
     "typecheck": "tsc -p . && tsc -p tsconfig.test.json",
     "dev": "wrangler dev",
     "build": "wrangler deploy --dry-run --outdir dist",

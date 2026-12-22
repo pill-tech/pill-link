@@ -126,6 +126,9 @@ pub(crate) struct StreamSlot {
     pub activity: Arc<AtomicU64>,
     /// A card's stream (answered with `CardHead`), not a device tunnel.
     pub card: bool,
+    /// The credit each side may have in flight on it: the relay's `window`,
+    /// or a download's larger one.
+    pub window: u64,
 }
 
 /// A connected hub.
@@ -147,6 +150,9 @@ pub(crate) struct HubHandle {
     pub overflowed: AtomicBool,
     /// Whether the hub dialed with `?cards=1`: only then is it sent cards.
     pub cards: AtomicBool,
+    /// Whether the hub dialed with `?downloads=1`: only then is it sent
+    /// downloads (on card streams, apart from `cards`).
+    pub downloads: AtomicBool,
     /// This hub's cards' share of the card budget, apart from `budget`.
     pub card_budget: Arc<Semaphore>,
     /// Cards open to this hub now.
@@ -200,6 +206,7 @@ impl HubHandle {
             open_rate: RateLimiter::new(hub_open_ceiling(stream_rate), 1),
             overflowed: AtomicBool::new(false),
             cards: AtomicBool::new(false),
+            downloads: AtomicBool::new(false),
             card_budget: Arc::new(Semaphore::new(max_card_buffer)),
             cards_open: AtomicUsize::new(0),
         });
@@ -315,6 +322,7 @@ impl HubHandle {
                 unacked: parts.unacked.clone(),
                 activity: parts.activity.clone(),
                 card: card.is_some(),
+                window: u64::from(window),
             },
         );
         match card {

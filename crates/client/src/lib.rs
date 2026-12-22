@@ -13,6 +13,11 @@
 //!   ([`HubConnection::accept_card`], [`serve_with_cards`]). Cards are not
 //!   end-to-end encrypted: they are for whoever holds the link.
 //!
+//! - A hub that opts in ([`HubOptions::downloads`], apart from cards) also
+//!   streams **one-shot downloads**: `https://<relay>/d/<hub_id>/<token>[/<filename>]`,
+//!   on the same queue as cards, told apart by
+//!   [`CardRequestHead::is_download`].
+//!
 //! - A hub wakes a paired phone with a signed push ([`send_push`]): an
 //!   end-to-end encrypted envelope the relay hands to APNs or FCM unread.
 //!

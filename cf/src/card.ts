@@ -88,16 +88,21 @@ const SEGMENT = /^(?:[A-Za-z0-9._~@+,=-]|%[0-9A-Fa-f]{2})+$/;
 const MAX_SEGMENT = 128;
 const MAX_ASSET_SEGMENTS = 16;
 
+/** Whether `token` is a well-formed card (or download) token. */
+export function isCardToken(token: string): boolean {
+  return TOKEN.test(token);
+}
+
 /** Whether `path` is under `/c/` (a card route, valid or not). */
 export function isCardPath(path: string): boolean {
   return path === "/c" || path.startsWith(CARD_PREFIX);
 }
 
 /**
- * An `/assets/` segment: allowed characters, at most 128, never `.` or `..` (also percent-encoded), and never an
+ * An `/assets/` segment (or a download's filename): allowed characters, at most 128, never `.` or `..` (also percent-encoded), and never an
  * encoded separator or NUL (`%2f`, `%5c`, `%00`, any case): a hub that decodes the subpath must never see one appear.
  */
-function isAssetSegment(segment: string): boolean {
+export function isAssetSegment(segment: string): boolean {
   if (segment.length === 0 || segment.length > MAX_SEGMENT || !SEGMENT.test(segment)) return false;
   if (/%(?:2f|5c|00)/i.test(segment)) return false;
   const dots = segment.replace(/%2e/gi, ".");

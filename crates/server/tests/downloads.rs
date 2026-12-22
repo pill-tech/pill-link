@@ -1,0 +1,725 @@
+//! Downloads end to end: plain HTTP for `/d/{hub_id}/{token}[/{filename}]`,
+//! passed to a hub that dialed with `?downloads=1` over a card stream and
+//! streamed back (`docs/protocol.md`, "Downloads"), in parity with the
+//! Cloudflare relay (cf/test/download*.test.ts): routing and refusals that
+//! never wake the hub, the opt-in apart from cards, the relay's own origin
+//! (never the cards origin), the non-executable attachment headers, a body
+//! past a card's 64 MiB cap streamed under the window, the download cap on
+//! declared and streamed bytes, HEAD, the lifetime, and cleanup.
+
+mod common;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use common::*;
+use pill_link_client::{CardRequest, CardResponseHead, HubIdentity, HubOptions, serve_with_cards};
+use pill_link_protocol::card::MAX_CARD_RESPONSE;
+use pill_link_server::{Config, Rate, RunningRelay};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+const TOKEN: &str = "RG93bmxvYWRMaW5rVG9rZW4";
+const CSP: &str =
+    "content-security-policy: sandbox; default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+/// Past a card's cap: a download is not held to it.
+const HUGE: u64 = MAX_CARD_RESPONSE + 1024 * 1024 + 7;
+const MIB: u64 = 1024 * 1024;
+
+fn download_config() -> Config {
+    Config {
+        rate_card: Rate::UNLIMITED,
+        ..config()
+    }
+}
+
+/// Sends one HTTP/1.1 request; the open socket, to read the answer from.
+async fn send(addr: SocketAddr, method: &str, path: &str, headers: &[(&str, &str)]) -> TcpStream {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let mut request = format!("{method} {path} HTTP/1.1\r\nConnection: close\r\n");
+    if !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("host")) {
+        request.push_str(&format!("Host: {addr}\r\n"));
+    }
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream
+}
+
+/// One exchange read whole: the status, the head (lower case) and the raw
+/// body (still chunked, if it was).
+async fn http(addr: SocketAddr, method: &str, path: &str, headers: &[(&str, &str)]) -> (u16, String, Vec<u8>) {
+    let mut stream = send(addr, method, path, headers).await;
+    let mut raw = Vec::new();
+    // A body cut off may end in a reset: what came before it is the answer.
+    let _ = tokio::time::timeout(Duration::from_secs(20), stream.read_to_end(&mut raw))
+        .await
+        .expect("an answer in time");
+    split(&raw)
+}
+
+fn split(raw: &[u8]) -> (u16, String, Vec<u8>) {
+    let at = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("a head");
+    let head = String::from_utf8_lossy(&raw[..at]).to_ascii_lowercase();
+    let status = head.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    (status, head, raw[at + 4..].to_vec())
+}
+
+/// A whole chunked body, de-chunked; `None` when it never ended (cut off).
+fn dechunk(mut rest: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let line = rest.windows(2).position(|w| w == b"\r\n")?;
+        let size = usize::from_str_radix(std::str::from_utf8(&rest[..line]).ok()?.trim(), 16).ok()?;
+        if size == 0 {
+            return Some(out);
+        }
+        out.extend_from_slice(rest.get(line + 2..line + 2 + size)?);
+        rest = rest.get(line + 2 + size + 2..)?;
+    }
+}
+
+fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().find_map(|line| line.strip_prefix(&format!("{name}: ")))
+}
+
+fn assert_download_headers(head: &str) {
+    assert!(head.contains(CSP), "{head}");
+    assert_eq!(head.matches("content-security-policy:").count(), 1, "{head}");
+    assert_eq!(header(head, "x-content-type-options"), Some("nosniff"), "{head}");
+    assert_eq!(header(head, "referrer-policy"), Some("no-referrer"), "{head}");
+    assert_eq!(header(head, "x-robots-tag"), Some("noindex, nofollow"), "{head}");
+    assert_eq!(header(head, "cache-control"), Some("private, no-store"), "{head}");
+    assert_eq!(head.matches("cache-control:").count(), 1, "{head}");
+    assert_eq!(header(head, "x-frame-options"), Some("deny"), "{head}");
+    for stripped in [
+        "set-cookie:",
+        "location:",
+        "link:",
+        "content-encoding:",
+        "x-pill-",
+        "nel:",
+        "report-to:",
+    ] {
+        assert!(!head.contains(stripped), "{stripped} in {head}");
+    }
+}
+
+/// What the test hub saw.
+#[derive(Default)]
+struct Seen {
+    requests: AtomicUsize,
+    cards: AtomicUsize,
+    /// Bodies the relay cut off (the hub's send failed).
+    cut: AtomicUsize,
+    /// Body bytes the hub got out before it was cut off, or in all.
+    sent: AtomicU64,
+}
+
+fn answer_head(pairs: &[(&str, &str)]) -> CardResponseHead {
+    CardResponseHead {
+        headers: pairs.iter().map(|(n, v)| ((*n).to_owned(), (*v).to_owned())).collect(),
+    }
+}
+
+/// Streams `total` bytes (`i % 251`) in 64 KiB pieces; counts a cut.
+async fn stream_bytes(mut reply: pill_link_client::CardReply, head: CardResponseHead, total: u64, seen: &Seen) {
+    if reply.head(200, &head).await.is_err() {
+        seen.cut.fetch_add(1, Ordering::SeqCst);
+        return;
+    }
+    let piece: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
+    let mut sent = 0u64;
+    while sent < total {
+        let n = (total - sent).min(piece.len() as u64) as usize;
+        if reply.body(&piece[..n]).await.is_err() {
+            seen.cut.fetch_add(1, Ordering::SeqCst);
+            return;
+        }
+        sent += n as u64;
+        seen.sent.store(sent, Ordering::SeqCst);
+    }
+    reply.finish();
+}
+
+/// The test hub: cards answer `card`, downloads by filename.
+async fn answer(request: CardRequest, seen: Arc<Seen>) {
+    seen.requests.fetch_add(1, Ordering::SeqCst);
+    let CardRequest { head, body, reply } = request;
+    let Some(filename) = head.download_filename() else {
+        seen.cards.fetch_add(1, Ordering::SeqCst);
+        let _ = reply
+            .respond(200, &answer_head(&[("content-type", "text/plain")]), b"card")
+            .await;
+        return;
+    };
+    assert!(head.is_download() && body.is_empty());
+    match filename {
+        Some("page.html") => {
+            let head = answer_head(&[
+                ("content-type", "text/html; charset=utf-8"),
+                ("content-disposition", "inline"),
+                ("set-cookie", "sid=1; Path=/"),
+                ("location", "https://evil.example"),
+                ("link", "<https://evil.example>; rel=preload"),
+                ("cache-control", "public, max-age=31536000"),
+                ("content-encoding", "identity"),
+                ("content-security-policy", "default-src *"),
+                ("x-pill-card-private", "1"),
+                ("nel", "{}"),
+                ("etag", "\"v3\""),
+                ("accept-ranges", "bytes"),
+            ]);
+            let _ = reply.respond(200, &head, b"<script>alert(1)</script>").await;
+        }
+        // A bodyless answer that still claims a length.
+        Some(name @ ("s204.bin" | "s205.bin" | "s304.bin")) => {
+            let status: u16 = name[1..4].parse().unwrap();
+            let head = answer_head(&[("content-length", "123"), ("etag", "\"v3\"")]);
+            let _ = reply.respond(status, &head, b"").await;
+        }
+        Some("image.svg") => {
+            let head = answer_head(&[("content-type", "image/svg+xml"), ("content-length", "6")]);
+            let _ = reply.respond(200, &head, b"<svg/>").await;
+        }
+        Some("huge.bin") => {
+            let length = HUGE.to_string();
+            let head = answer_head(&[
+                ("content-type", "application/octet-stream"),
+                ("content-length", &length),
+            ]);
+            stream_bytes(reply, head, HUGE, &seen).await;
+        }
+        Some("declared.bin") => {
+            let length = (MIB + 1).to_string();
+            let head = answer_head(&[("content-length", &length)]);
+            stream_bytes(reply, head, MIB + 1, &seen).await;
+        }
+        Some("over.bin") => {
+            // Declares nothing, then sends past the cap.
+            stream_bytes(reply, CardResponseHead::default(), 2 * MIB, &seen).await;
+        }
+        Some("trickle.bin") => {
+            let mut reply = reply;
+            if reply.head(200, &CardResponseHead::default()).await.is_ok() {
+                while reply.body(b".").await.is_ok() {
+                    seen.sent.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                seen.cut.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        _ => {
+            let range = head.headers.iter().find(|(n, _)| n == "range").map(|(_, v)| v.as_str());
+            let names: Vec<&str> = head.headers.iter().map(|(n, _)| n.as_str()).collect();
+            let page = format!(
+                "method={} path={} query={:?} origin={} range={} headers={}",
+                head.method,
+                head.path,
+                head.query,
+                head.origin,
+                range.unwrap_or("-"),
+                names.join(",")
+            );
+            let head = answer_head(&[
+                ("content-type", "application/zip"),
+                ("content-length", &page.len().to_string()),
+            ]);
+            let _ = reply.respond(200, &head, page.as_bytes()).await;
+        }
+    }
+}
+
+/// A hub that takes what `cards` and `downloads` say, answering with
+/// [`answer`]. Stops when the sender is dropped.
+async fn hub(
+    relay: &RunningRelay,
+    identity: &Arc<HubIdentity>,
+    cards: bool,
+    downloads: bool,
+) -> (Arc<Seen>, tokio::sync::watch::Sender<bool>) {
+    let seen = Arc::new(Seen::default());
+    let counted = seen.clone();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let url = relay.url();
+    let identity = identity.clone();
+    let options = HubOptions {
+        cards,
+        downloads,
+        ..HubOptions::default()
+    };
+    tokio::spawn(async move {
+        serve_with_cards(
+            &url,
+            identity,
+            options,
+            stopped,
+            |stream| echo(stream, b"echo:"),
+            move |request| answer(request, counted.clone()),
+        )
+        .await;
+    });
+    eventually("hub online", || relay.relay().hubs_online() == 1).await;
+    (seen, stop)
+}
+
+fn link(identity: &HubIdentity, rest: &str) -> String {
+    format!("/d/{}/{TOKEN}{rest}", identity.hub_id())
+}
+
+fn card(identity: &HubIdentity) -> String {
+    format!("/c/{}/{TOKEN}", identity.hub_id())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_downloads_only_hub_serves_downloads_and_no_cards() {
+    let relay = relay(download_config()).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let (seen, _hub) = hub(&relay, &identity, false, true).await;
+
+    let headers = [
+        ("Range", "bytes=0-99"),
+        ("If-Range", "\"v3\""),
+        ("Cookie", "sid=1"),
+        ("Authorization", "Bearer nope"),
+        ("Referer", "https://evil.example/"),
+        ("Origin", "https://evil.example"),
+        ("User-Agent", "curl/8"),
+    ];
+    let (status, head, body) = http(relay.addr(), "GET", &link(&identity, "/app.zip?cb=1&t=x"), &headers).await;
+    assert_eq!(status, 200, "{head}");
+    assert_eq!(
+        String::from_utf8(body).unwrap(),
+        format!(
+            "method=GET path=/d/app.zip query=\"\" origin={} range=bytes=0-99 headers=range,if-range",
+            relay.url()
+        )
+    );
+    assert_eq!(header(&head, "content-type"), Some("application/zip"));
+    assert_eq!(
+        header(&head, "content-disposition"),
+        Some("attachment; filename=\"app.zip\"")
+    );
+    assert_download_headers(&head);
+
+    // A bare link: /d, a bare attachment.
+    let (status, head, body) = http(relay.addr(), "GET", &link(&identity, ""), &[]).await;
+    assert_eq!(status, 200);
+    assert!(String::from_utf8_lossy(&body).contains("path=/d "), "{head}");
+    assert_eq!(header(&head, "content-disposition"), Some("attachment"));
+
+    // Cards are opted in to apart: this hub is offline to them.
+    let (status, _, body) = http(relay.addr(), "GET", &card(&identity), &[]).await;
+    assert_eq!(status, 503);
+    assert!(String::from_utf8_lossy(&body).contains("offline"));
+    assert_eq!(seen.cards.load(Ordering::SeqCst), 0);
+    assert_eq!(seen.requests.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hub_without_downloads_is_offline_to_them() {
+    let relay = relay(download_config()).await;
+    let identity = Arc::new(HubIdentity::generate());
+    // Not connected at all.
+    let (status, head, body) = http(relay.addr(), "GET", &link(&identity, "/app.zip"), &[]).await;
+    assert_eq!(status, 503);
+    assert_eq!(header(&head, "retry-after"), Some("30"));
+    assert_eq!(header(&head, "content-type"), Some("text/plain; charset=utf-8"));
+    assert!(String::from_utf8_lossy(&body).contains("offline"));
+    assert_download_headers(&head);
+
+    // Connected, taking cards only.
+    let (seen, _hub) = hub(&relay, &identity, true, false).await;
+    let (status, head, _) = http(relay.addr(), "GET", &link(&identity, "/app.zip"), &[]).await;
+    assert_eq!(status, 503);
+    assert_download_headers(&head);
+    assert_eq!(seen.requests.load(Ordering::SeqCst), 0);
+    // Its cards still work.
+    let (status, _, raw) = http(relay.addr(), "GET", &card(&identity), &[]).await;
+    assert_eq!((status, dechunk(&raw).as_deref()), (200, Some(&b"card"[..])));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bad_download_requests_never_reach_the_hub() {
+    let relay = relay(download_config()).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let (seen, _hub) = hub(&relay, &identity, true, true).await;
+    let hub = identity.hub_id();
+    for path in [
+        "/d".to_owned(),
+        "/d/".to_owned(),
+        format!("/d/{hub}"),
+        format!("/d/{hub}/"),
+        format!("/d/{hub}/{TOKEN}/"),
+        format!("/d/{hub}/{TOKEN}/a/b"),
+        format!("/d/{hub}/short"),
+        format!("/d/NOTAHUB/{TOKEN}"),
+        format!("/d/{hub}/{TOKEN}/..%2fsecret"),
+        format!("/d/{hub}/{TOKEN}/%2e%2e"),
+        format!("/d/{hub}/{TOKEN}/a%5cb"),
+        format!("/d/{hub}/{TOKEN}/a%00"),
+    ] {
+        let (status, head, _) = http(relay.addr(), "GET", &path, &[]).await;
+        assert_eq!(status, 404, "{path}");
+        assert_eq!(
+            header(&head, "content-type"),
+            Some("text/plain; charset=utf-8"),
+            "{path}"
+        );
+        assert_download_headers(&head);
+    }
+    for method in ["POST", "PUT", "DELETE", "OPTIONS", "PATCH"] {
+        for path in [link(&identity, ""), "/d/x".to_owned(), "/d".to_owned()] {
+            let (status, head, _) = http(relay.addr(), method, &path, &[("Content-Length", "0")]).await;
+            assert_eq!(status, 405, "{method} {path}");
+            assert_eq!(header(&head, "allow"), Some("get, head"), "{method} {path}");
+            assert_download_headers(&head);
+        }
+    }
+    let (status, _, _) = http(
+        relay.addr(),
+        "GET",
+        &link(&identity, &format!("?{}", "q".repeat(2049))),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 414);
+    assert_eq!(seen.requests.load(Ordering::SeqCst), 0);
+    let (status, _, _) = http(
+        relay.addr(),
+        "GET",
+        &link(&identity, &format!("?{}", "q".repeat(2048))),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn downloads_stay_on_the_relays_own_origin_with_a_cards_origin_set() {
+    let mut config = download_config();
+    config.cards_origin = Some("https://cards.pill.link".into());
+    let relay = relay(config).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let (seen, _hub) = hub(&relay, &identity, true, true).await;
+
+    // Never a 308 to the cards origin: served where it was asked, with the relay's origin.
+    let (status, head, body) = http(relay.addr(), "GET", &link(&identity, "/app.zip"), &[]).await;
+    assert_eq!(status, 200, "{head}");
+    assert_eq!(header(&head, "location"), None);
+    assert!(String::from_utf8_lossy(&body).contains(&format!("origin={}", relay.url())));
+
+    // The cards host answers no downloads.
+    let host = [("Host", "cards.pill.link")];
+    for path in [
+        link(&identity, "/app.zip"),
+        link(&identity, ""),
+        link(&identity, "/"),
+        "/d".to_owned(),
+        "/d/".to_owned(),
+    ] {
+        let (status, head, _) = http(relay.addr(), "GET", &path, &host).await;
+        assert_eq!(status, 404, "{path}");
+        assert_eq!(header(&head, "location"), None, "{path}");
+        assert_eq!(
+            header(&head, "content-type"),
+            Some("text/plain; charset=utf-8"),
+            "{path}"
+        );
+        assert_download_headers(&head);
+    }
+    // Its other refusals stay as they were.
+    let (status, head, _) = http(relay.addr(), "GET", "/", &host).await;
+    assert_eq!(status, 404);
+    assert!(!head.contains("form-action 'none'"), "{head}");
+    assert_eq!(seen.requests.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_hubs_headers_become_an_attachment_nothing_can_run() {
+    let relay = relay(download_config()).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let (_seen, _hub) = hub(&relay, &identity, false, true).await;
+
+    let (status, head, raw) = http(relay.addr(), "GET", &link(&identity, "/page.html"), &[]).await;
+    assert_eq!(status, 200, "{head}");
+    assert_eq!(header(&head, "content-type"), Some("application/octet-stream"));
+    assert_eq!(
+        header(&head, "content-disposition"),
+        Some("attachment; filename=\"page.html\"")
+    );
+    assert_eq!(header(&head, "etag"), Some("\"v3\""));
+    assert_eq!(header(&head, "accept-ranges"), Some("bytes"));
+    assert!(!head.contains("default-src *"), "{head}");
+    assert!(!head.contains("max-age=31536000"), "{head}");
+    assert_download_headers(&head);
+    assert_eq!(dechunk(&raw).unwrap(), b"<script>alert(1)</script>");
+
+    let (status, head, body) = http(relay.addr(), "GET", &link(&identity, "/image.svg"), &[]).await;
+    assert_eq!((status, body.as_slice()), (200, &b"<svg/>"[..]));
+    assert_eq!(header(&head, "content-type"), Some("application/octet-stream"));
+    assert_eq!(header(&head, "content-length"), Some("6"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_body_past_a_cards_cap_streams_through_one_window_at_a_time() {
+    let relay = relay(download_config()).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let (seen, _hub) = hub(&relay, &identity, false, true).await;
+    let mut stream = send(relay.addr(), "GET", &link(&identity, "/huge.bin"), &[]).await;
+    let mut raw = Vec::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut head_end = None;
+    let mut body = 0u64;
+    let mut peak = 0usize;
+    let mut mismatch = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(240);
+    loop {
+        let n = tokio::time::timeout_at(deadline, stream.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        if n == 0 {
+            break;
+        }
+        peak = peak.max(relay.relay().card_buffered_bytes());
+        if head_end.is_some() {
+            for (i, b) in buf[..n].iter().enumerate() {
+                if mismatch.is_none() && *b != ((body + i as u64) % (64 * 1024) % 251) as u8 {
+                    mismatch = Some(body + i as u64);
+                }
+            }
+            body += n as u64;
+        } else {
+            raw.extend_from_slice(&buf[..n]);
+            if let Some(at) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                head_end = Some(at + 4);
+                let rest = &raw[at + 4..];
+                for (i, b) in rest.iter().enumerate() {
+                    if mismatch.is_none() && *b != ((i as u64) % (64 * 1024) % 251) as u8 {
+                        mismatch = Some(i as u64);
+                    }
+                }
+                body = rest.len() as u64;
+                raw.truncate(at + 4);
+            }
+        }
+    }
+    let (status, head, _) = split(&raw);
+    assert_eq!(status, 200, "{head}");
+    assert_eq!(header(&head, "content-length"), Some(HUGE.to_string().as_str()));
+    assert_eq!(body, HUGE, "every byte, past a card's {MAX_CARD_RESPONSE}-byte cap");
+    assert_eq!(mismatch, None, "in order");
+    assert_eq!(seen.cut.load(Ordering::SeqCst), 0);
+    assert_eq!(seen.sent.load(Ordering::SeqCst), HUGE);
+    // Never more held at the relay than one hub's card share.
+    assert!(peak <= download_config().card_buffer_per_hub, "{peak}");
+    eventually("its slot is free", || relay.relay().cards_open() == 0).await;
+    eventually("nothing held", || relay.relay().card_buffered_bytes() == 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_declared_length_past_the_cap_is_a_502_before_any_byte() {
+    let mut config = download_config();
+    config.max_download_bytes = MIB;
+    let relay = relay(config).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let (seen, _hub) = hub(&relay, &identity, false, true).await;
+    let (status, head, body) = http(relay.addr(), "GET", &link(&identity, "/declared.bin"), &[]).await;
+    assert_eq!(status, 502, "{head}");
+    assert!(String::from_utf8_lossy(&body).contains("too large"));
+    assert_download_headers(&head);
+    eventually("the hub was told", || seen.cut.load(Ordering::SeqCst) == 1).await;
+    assert!(seen.sent.load(Ordering::SeqCst) <= MIB);
+    eventually("its slot is free", || relay.relay().cards_open() == 0).await;
+    eventually("nothing held", || relay.relay().card_buffered_bytes() == 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn streamed_bytes_past_the_cap_are_cut_off() {
+    let mut config = download_config();
+    config.max_download_bytes = MIB;
+    let relay = relay(config).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let (seen, _hub) = hub(&relay, &identity, false, true).await;
+    let (status, head, raw) = http(relay.addr(), "GET", &link(&identity, "/over.bin"), &[]).await;
+    assert_eq!(status, 200, "{head}");
+    assert!(dechunk(&raw).is_none(), "never reads as whole");
+    assert!(raw.len() as u64 <= MIB + 64 * 1024, "{} bytes", raw.len());
+    eventually("the hub was told", || seen.cut.load(Ordering::SeqCst) == 1).await;
+    eventually("its slot is free", || relay.relay().cards_open() == 0).await;
+    eventually("nothing held", || relay.relay().card_buffered_bytes() == 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_get_answered_without_a_body_claims_no_length() {
+    let relay = relay(download_config()).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let (_seen, _hub) = hub(&relay, &identity, false, true).await;
+    for status in [204u16, 205, 304] {
+        let path = link(&identity, &format!("/s{status}.bin"));
+        let (got, head, body) = http(relay.addr(), "GET", &path, &[]).await;
+        assert_eq!((got, body.len()), (status, 0), "{head}");
+        // hyper may add its own `content-length: 0` to a 205: never the hub's.
+        assert_ne!(header(&head, "content-length"), Some("123"), "{head}");
+        if status != 205 {
+            assert_eq!(header(&head, "content-length"), None, "{head}");
+        }
+        assert_eq!(header(&head, "etag"), Some("\"v3\""), "{head}");
+        assert_download_headers(&head);
+    }
+    eventually("slots given back", || relay.relay().cards_open() == 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn head_answers_the_head_alone() {
+    let relay = relay(download_config()).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let (seen, _hub) = hub(&relay, &identity, false, true).await;
+    let (status, head, body) = http(relay.addr(), "HEAD", &link(&identity, "/image.svg"), &[]).await;
+    assert_eq!((status, body.len()), (200, 0), "{head}");
+    assert_eq!(header(&head, "content-length"), Some("6"));
+    assert_download_headers(&head);
+    assert_eq!(seen.requests.load(Ordering::SeqCst), 1);
+    eventually("its slot is free", || relay.relay().cards_open() == 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_caller_that_goes_away_frees_everything() {
+    let relay = relay(download_config()).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let (seen, _hub) = hub(&relay, &identity, false, true).await;
+    let mut stream = send(relay.addr(), "GET", &link(&identity, "/trickle.bin"), &[]).await;
+    let mut buf = [0u8; 1024];
+    let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200"));
+    eventually("streaming", || seen.sent.load(Ordering::SeqCst) >= 3).await;
+    drop(stream);
+    eventually("the hub was told", || seen.cut.load(Ordering::SeqCst) == 1).await;
+    eventually("its slot is free", || relay.relay().cards_open() == 0).await;
+    eventually("nothing held", || relay.relay().card_buffered_bytes() == 0).await;
+    assert_eq!(
+        relay.relay().buffered_bytes(),
+        0,
+        "the tunnels' share was never touched"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_download_outlives_a_cards_lifetime_and_ends_at_its_own() {
+    let mut config = download_config();
+    config.card_lifetime = Duration::from_millis(300);
+    config.download_lifetime = Duration::from_millis(1500);
+    let relay = relay(config).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let (seen, _hub) = hub(&relay, &identity, false, true).await;
+    let started = std::time::Instant::now();
+    let (status, head, raw) = http(relay.addr(), "GET", &link(&identity, "/trickle.bin"), &[]).await;
+    let took = started.elapsed();
+    assert_eq!(status, 200, "{head}");
+    assert!(
+        took >= Duration::from_millis(1200),
+        "lived past a card's lifetime: {took:?}"
+    );
+    assert!(took < Duration::from_secs(10), "cut off at its own: {took:?}");
+    assert!(dechunk(&raw).is_none(), "never reads as whole");
+    eventually("the hub was told", || seen.cut.load(Ordering::SeqCst) == 1).await;
+    eventually("its slot is free", || relay.relay().cards_open() == 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn downloads_are_rate_limited_with_cards_before_the_hub_id_is_read() {
+    let mut config = download_config();
+    config.rate_card = Rate::new(1, 2);
+    let relay = relay(config).await;
+    assert_eq!(http(relay.addr(), "GET", "/d/garbage/x", &[]).await.0, 404);
+    assert_eq!(http(relay.addr(), "GET", "/c/garbage/x", &[]).await.0, 404);
+    let (status, head, _) = http(relay.addr(), "GET", "/d/garbage/x", &[]).await;
+    assert_eq!(status, 429);
+    assert_eq!(header(&head, "retry-after"), Some("60"));
+    assert_download_headers(&head);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_downloads_never_crowd_out_the_hubs_other_cards() {
+    // Three callers that read nothing each hold a full download window at
+    // the relay; at an eighth of the hub's card share apiece they never cut
+    // each other off (4029), and a card on the same hub is still served.
+    let mut config = download_config();
+    config.card_drain_timeout = Duration::from_secs(120);
+    let relay = relay(config).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let (seen, _hub) = hub(&relay, &identity, true, true).await;
+    let mut slow = Vec::new();
+    for _ in 0..3 {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        // A small receive buffer: the relay's side fills sooner.
+        socket.set_recv_buffer_size(4096).unwrap();
+        let mut stream = socket.connect(relay.addr()).await.unwrap();
+        let request = format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            link(&identity, "/huge.bin"),
+            relay.addr()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        slow.push(stream);
+    }
+    let share = download_config().card_buffer_per_hub;
+    let window = share / 8;
+    // Each caller's socket buffers fill, then its window waits at the relay.
+    let mut held = 0;
+    for _ in 0..600 {
+        held = relay.relay().card_buffered_bytes();
+        if held >= 3 * window * 3 / 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(held >= 3 * window * 3 / 4, "three windows held: {held}");
+    assert!(held <= share, "within the hub's card share: {held}");
+    assert_eq!(relay.relay().cards_open(), 3);
+    assert_eq!(seen.cut.load(Ordering::SeqCst), 0, "no download cut off another");
+    // The hub's other cards still go through.
+    let (status, head, raw) = http(relay.addr(), "GET", &card(&identity), &[]).await;
+    assert_eq!((status, dechunk(&raw).as_deref()), (200, Some(&b"card"[..])), "{head}");
+    assert_eq!(seen.cut.load(Ordering::SeqCst), 0);
+    drop(slow);
+    eventually("the hub was told", || seen.cut.load(Ordering::SeqCst) == 3).await;
+    eventually("slots given back", || relay.relay().cards_open() == 0).await;
+    eventually("nothing held", || relay.relay().card_buffered_bytes() == 0).await;
+    assert_eq!(
+        relay.relay().buffered_bytes(),
+        0,
+        "the tunnels' share was never touched"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn downloads_count_against_the_hubs_card_cap() {
+    let mut config = download_config();
+    config.max_cards_per_hub = 1;
+    let relay = relay(config).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let (_seen, _hub) = hub(&relay, &identity, true, true).await;
+    let mut held = send(relay.addr(), "GET", &link(&identity, "/trickle.bin"), &[]).await;
+    let mut buf = [0u8; 256];
+    let _ = tokio::time::timeout(Duration::from_secs(10), held.read(&mut buf))
+        .await
+        .unwrap();
+    eventually("one open", || relay.relay().cards_open() == 1).await;
+    let (status, head, body) = http(relay.addr(), "GET", &link(&identity, "/app.zip"), &[]).await;
+    assert_eq!(status, 503, "{head}");
+    assert!(String::from_utf8_lossy(&body).contains("busy"));
+    assert_eq!(header(&head, "retry-after"), Some("30"));
+    let (status, _, _) = http(relay.addr(), "GET", &card(&identity), &[]).await;
+    assert_eq!(status, 503, "cards share the cap");
+    drop(held);
+    eventually("slot given back", || relay.relay().cards_open() == 0).await;
+}

@@ -249,7 +249,9 @@ All settings come from environment variables; `pill-link --help` lists them, and
 | `PILL_LINK_RATE_HUB_TAKEOVER` | `12/6` | reconnects per minute per hub |
 | `PILL_LINK_RATE_STATUS` | `60/20` | status lookups per minute per address |
 | `PILL_LINK_RATE_SECRET` | `60/20` | secret links opened per minute per address |
-| `PILL_LINK_RATE_CARD` | `60/60` | card requests (`/c/…`) per minute per address, counted before the hub id is read |
+| `PILL_LINK_RATE_CARD` | `60/60` | card and download requests (`/c/…`, `/d/…`) per minute per address, counted before the hub id is read |
+| `PILL_LINK_MAX_DOWNLOAD_BYTES` | `2147483648` | the largest download body (`/d/{hub_id}/{token}`), in bytes (1 MiB to 16 GiB): a longer declared length is a 502, a longer stream is cut off. Streamed through a window of `min(1 MiB, card share / 8)` (256 KiB at the default 2 MiB per-hub card share), never held whole: about `window / RTT` of throughput per download |
+| `PILL_LINK_DOWNLOAD_LIFETIME_SECS` | `1800` | the longest a download may be open, in whole seconds (60 to 14400), however steadily it moves |
 | `PILL_LINK_RATE_STREAM_OPEN` | `600/120` | new streams per minute per address per hub; a hub takes ten times that from all addresses |
 | `PILL_LINK_HSTS_INCLUDE_SUBDOMAINS` | `0` | `1` adds `includeSubDomains` to `Strict-Transport-Security` |
 | `PILL_LINK_SHUTDOWN_GRACE_SECS` | `10` | time connections get to close on SIGTERM |
@@ -264,6 +266,7 @@ All settings come from environment variables; `pill-link --help` lists them, and
 | `GET /pair/{hub_id}` | where pairing links land (the `#k=…&t=…` fragment never reaches the relay) |
 | `GET /secret/{hub_id}` | where secret-intake links land: 303 to the secret form, no-store, strict CSP, rate-limited (the fragment never reaches the relay; never claimed by the mobile apps) |
 | `GET`/`HEAD`/`POST /c/{hub_id}/{token}[/…]` | cards: plain HTTP a hub that opted in answers through its connection (not end-to-end encrypted: cards are public links), sandboxed CSP, brute-force protection on `/unlock`, a static 503 when the hub is offline ([`docs/protocol.md`](docs/protocol.md#cards-chub_idtoken)) |
+| `GET`/`HEAD /d/{hub_id}/{token}[/{filename}]` | one-shot downloads: a hub that dialed `?downloads=1` streams a file through its connection, always as an attachment nothing can run (sandboxed CSP, `nosniff`, `private, no-store`), on the relay's own origin only, up to `PILL_LINK_MAX_DOWNLOAD_BYTES` ([`docs/protocol.md`](docs/protocol.md#downloads-dhub_idtokenfilename)) |
 | `GET /metrics` | Prometheus text, with the bearer token only |
 | `WS /v1/hub/connect/{hub_id}` | hubs (the legacy `/v1/hub/connect` still works here, for older hubs) |
 | `WS /v1/tunnel/{hub_id}` | screens and nodes |

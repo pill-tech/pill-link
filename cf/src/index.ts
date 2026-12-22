@@ -31,12 +31,26 @@
 //                                  offline; 429 + Retry-After for unlocks the brute-force
 //                                  guard holds back. Every card answer carries the card
 //                                  CSP (sandboxed, framed only by the Pill app).
+//   GET|HEAD /d/{hub_id}/{token}[/{filename}]
+//                                  a one-shot download (src/download.ts, docs/protocol.md
+//                                  "Downloads"): streamed from a hub that dialed
+//                                  ?downloads=1 over a card stream, on the relay's own
+//                                  origin only (always on: never gated on, or 308'd to,
+//                                  PILL_LINK_CARDS_ORIGIN, whose host answers it 404).
+//                                  429 past CARD_LIMITER (per address, before the id is
+//                                  read); 405 (Allow: GET, HEAD) for other methods; 404
+//                                  for any other shape, without waking the hub; 414 past
+//                                  2,048 bytes of query (otherwise ignored, never passed
+//                                  on); 503 + Retry-After 30 when the hub is offline or
+//                                  takes no downloads. Every answer is an attachment
+//                                  nothing can run (sandbox CSP, nosniff, private,
+//                                  no-store), at most PILL_LINK_MAX_DOWNLOAD_BYTES.
 //   GET /.well-known/apple-app-site-association
 //   GET /.well-known/assetlinks.json
 //                                  the mobile apps' claim on /pair/* (src/well_known.ts):
 //                                  JSON, public, max-age=3600, never a redirect
 // Every other route answers GET and HEAD only. On PILL_LINK_CARDS_ORIGIN's host
-// only /c/… and /healthz answer (404 otherwise).
+// only /c/… and /healthz answer (404 otherwise, /d/… included).
 // The legacy /v1/hub/connect (no id) is refused with 400: a relay that
 // routes by id before reading a byte needs the id up front.
 
@@ -44,6 +58,7 @@ import { canonicalOrigin, isHubId } from "./auth.ts";
 import {
   CARD_PREFIX,
   MAX_CARD_HEAD_JSON,
+  MAX_CARD_HEADER_VALUE,
   MAX_CARD_QUERY,
   MAX_CARD_REQUEST_BODY,
   allowedMethods,
@@ -59,6 +74,16 @@ import {
   isCardPath,
   parseCardPath,
 } from "./card.ts";
+import {
+  DOWNLOAD_ALLOW,
+  DOWNLOAD_PREFIX,
+  downloadError,
+  downloadMethodAllowed,
+  downloadRequestHeaders,
+  downloadSubpath,
+  isDownloadRoute,
+  parseDownloadPath,
+} from "./download.ts";
 import {
   addressKey,
   escapeHtml,
@@ -260,6 +285,42 @@ async function card(request: Request, env: WorkerEnv, url: URL): Promise<Respons
   return stub(env, target.hubId).fetch(forward);
 }
 
+/**
+ * `/d/{hub_id}/{token}[/{filename}]`: limited per address before anything is read (CARD_LIMITER, as cards), checked
+ * against the protocol's methods, paths and query size (all without waking the hub), then handed to the hub's object as
+ * a fresh request: the head it builds (`range` and `if-range` only, no query, no body) and the caller's address. Always
+ * on the relay's own origin: no cards gate, no redirect.
+ */
+async function download(request: Request, env: WorkerEnv, url: URL): Promise<Response> {
+  if (!(await allowed(env.CARD_LIMITER, request))) {
+    return downloadError(429, "too many requests", { "Retry-After": String(CARD_LIMITER_RETRY_AFTER_S) });
+  }
+  if (!downloadMethodAllowed(request.method)) return downloadError(405, "method not allowed", { Allow: DOWNLOAD_ALLOW });
+  const target = parseDownloadPath(url.pathname);
+  if (!target) return downloadError(404, "not found");
+  // Bounded, then never passed on: a link's secret is its path, and a cache-buster must not change what the hub serves.
+  const query = url.search.startsWith("?") ? url.search.slice(1) : url.search;
+  if (new TextEncoder().encode(query).length > MAX_CARD_QUERY) return downloadError(414, "query too long");
+  const head = encodeRequestHead({
+    method: request.method,
+    token: target.token,
+    path: downloadSubpath(target.filename),
+    query: "",
+    origin: relayOrigin(env, request),
+    headers: downloadRequestHeaders(request.headers, MAX_CARD_HEADER_VALUE),
+  });
+  if (new TextEncoder().encode(head).length > MAX_CARD_HEAD_JSON) return downloadError(431, "request headers too large");
+  const headers = new Headers({ "Content-Type": "application/octet-stream" });
+  const address = request.headers.get("CF-Connecting-IP");
+  if (address) headers.set("CF-Connecting-IP", address);
+  const forward = new Request(`https://do${DOWNLOAD_PREFIX}${target.hubId}`, {
+    method: "POST",
+    headers,
+    body: encodeCardEnvelope(head, new Uint8Array()),
+  });
+  return stub(env, target.hubId).fetch(forward);
+}
+
 function stub(env: Env, hubId: string): DurableObjectStub<HubRelay> {
   return env.HUB_RELAY.get(env.HUB_RELAY.idFromName(hubId));
 }
@@ -271,10 +332,13 @@ async function route(request: Request, env: WorkerEnv, ctx: ExecutionContext): P
   // The cards origin answers cards and health only: never pairing, secrets, hubs or tunnels.
   const cards = cardsOrigin(env);
   if (cards && url.host === new URL(cards).host && !isCardPath(path) && path !== "/healthz") {
-    return text("not found\n", 404);
+    // Downloads live on the relay's own origin only; their 404 here still carries their headers.
+    return isDownloadRoute(path) ? downloadError(404, "not found") : text("not found\n", 404);
   }
   // Cards take POST on some subpaths, and answer 405 themselves.
   if (isCardPath(path)) return await card(request, env, url);
+  // Downloads answer 405 themselves (with their own headers), on the relay's origin whatever the cards settings.
+  if (isDownloadRoute(path)) return await download(request, env, url);
   // The one route that takes a body: it answers 405 to anything but POST itself.
   if (path === PUSH_PATH) return await handlePush(request, env, ctx);
   if (request.method !== "GET" && request.method !== "HEAD") return text("method not allowed\n", 405);

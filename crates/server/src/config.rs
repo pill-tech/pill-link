@@ -127,6 +127,14 @@ pub struct Config {
     pub card_drain_timeout: Duration,
     /// How long a card may be open in all.
     pub card_lifetime: Duration,
+    /// The most a download's body (`/d/{hub_id}/{token}`) may carry before
+    /// the relay cuts it (`PILL_LINK_MAX_DOWNLOAD_BYTES`, 1 MiB to 16 GiB;
+    /// 2 GiB by default). Streamed through a card's window: never held.
+    pub max_download_bytes: u64,
+    /// How long a download may be open in all
+    /// (`PILL_LINK_DOWNLOAD_LIFETIME_SECS`, whole seconds from 60 to 14,400;
+    /// 30 minutes by default). Set directly, any duration a setting takes.
+    pub download_lifetime: Duration,
     /// Pushes (`POST /v1/push/send`) per address, and the same again per
     /// hub.
     pub rate_push: Rate,
@@ -208,6 +216,8 @@ impl Default for Config {
             card_idle_timeout: Duration::from_millis(pill_link_protocol::card::CARD_IDLE_TIMEOUT_MS),
             card_drain_timeout: Duration::from_millis(pill_link_protocol::card::CARD_DRAIN_TIMEOUT_MS),
             card_lifetime: Duration::from_millis(pill_link_protocol::card::CARD_LIFETIME_MS),
+            max_download_bytes: pill_link_protocol::download::MAX_DOWNLOAD_RESPONSE,
+            download_lifetime: Duration::from_millis(pill_link_protocol::download::DOWNLOAD_LIFETIME_MS),
             push_topics: vec![DEFAULT_APNS_TOPIC.to_owned()],
             push: None,
             client_ip_header: None,
@@ -250,6 +260,7 @@ impl fmt::Debug for Config {
             .field("secrets_url", &self.secrets_url)
             .field("cards_origin", &self.cards_origin)
             .field("rate_card", &self.rate_card)
+            .field("max_download_bytes", &self.max_download_bytes)
             .field("public_url", &self.public_url)
             .field("hsts_include_subdomains", &self.hsts_include_subdomains)
             .field("rate_push", &self.rate_push)
@@ -432,6 +443,24 @@ impl Config {
         )?;
         rate("PILL_LINK_RATE_PUSH", get("PILL_LINK_RATE_PUSH"), &mut c.rate_push)?;
         rate("PILL_LINK_RATE_CARD", get("PILL_LINK_RATE_CARD"), &mut c.rate_card)?;
+        num(
+            "PILL_LINK_MAX_DOWNLOAD_BYTES",
+            get("PILL_LINK_MAX_DOWNLOAD_BYTES"),
+            &mut c.max_download_bytes,
+        )?;
+        if let Some(value) = get("PILL_LINK_DOWNLOAD_LIFETIME_SECS") {
+            use pill_link_protocol::download::{MAX_DOWNLOAD_LIFETIME_SECS, MIN_DOWNLOAD_LIFETIME_SECS};
+            let secs: u64 = value
+                .parse()
+                .ok()
+                .filter(|n| (MIN_DOWNLOAD_LIFETIME_SECS..=MAX_DOWNLOAD_LIFETIME_SECS).contains(n))
+                .ok_or_else(|| {
+                    format!(
+                        "PILL_LINK_DOWNLOAD_LIFETIME_SECS: whole seconds from {MIN_DOWNLOAD_LIFETIME_SECS} to {MAX_DOWNLOAD_LIFETIME_SECS}, got {value:?}"
+                    )
+                })?;
+            c.download_lifetime = Duration::from_secs(secs);
+        }
         if let Some(topics) = get("PILL_LINK_PUSH_TOPICS") {
             c.push_topics = topics
                 .split(',')
@@ -519,6 +548,7 @@ impl Config {
             ("card_idle_timeout", self.card_idle_timeout),
             ("card_drain_timeout", self.card_drain_timeout),
             ("card_lifetime", self.card_lifetime),
+            ("download_lifetime", self.download_lifetime),
         ] {
             if value < Duration::from_millis(10) || value > MAX_DURATION {
                 return Err(format!("{name} must be between 10 ms and {} s", MAX_DURATION.as_secs()));
@@ -572,6 +602,15 @@ impl Config {
         if (self.card_buffer_per_hub as u64) < card_min || self.card_buffer_per_hub > self.card_buffer_budget {
             return Err(format!(
                 "card_buffer_per_hub must be between {card_min} and card_buffer_budget"
+            ));
+        }
+        let downloads =
+            pill_link_protocol::download::MIN_DOWNLOAD_LIMIT..=pill_link_protocol::download::MAX_DOWNLOAD_LIMIT;
+        if !downloads.contains(&self.max_download_bytes) {
+            return Err(format!(
+                "PILL_LINK_MAX_DOWNLOAD_BYTES must be between {} (1 MiB) and {} (16 GiB)",
+                downloads.start(),
+                downloads.end()
             ));
         }
         if self.max_cards_per_hub == 0 {
@@ -711,9 +750,15 @@ mod tests {
             ("PILL_LINK_RATE_SECRET", "7/3"),
             ("PILL_LINK_RATE_CARD", "9/4"),
             ("PILL_LINK_CARDS_ORIGIN", "https://Cards.Example.com/"),
+            ("PILL_LINK_MAX_DOWNLOAD_BYTES", "1048576"),
+            ("PILL_LINK_DOWNLOAD_LIFETIME_SECS", "3600"),
         ])
         .unwrap();
         assert_eq!(c.rate_card, Rate::new(9, 4));
+        assert_eq!(c.max_download_bytes, 1_048_576);
+        assert_eq!(c.download_lifetime, Duration::from_secs(3600));
+        assert_eq!(Config::default().max_download_bytes, 2_147_483_648);
+        assert_eq!(Config::default().download_lifetime, Duration::from_secs(1800));
         // At the default stream cap, 64 cards; a lower cap takes a quarter.
         assert_eq!(Config::default().cards_per_hub(), 64);
         let low = Config {
@@ -818,6 +863,21 @@ mod tests {
             .is_err()
         );
         assert!(local(("PILL_LINK_RATE_CARD", "99999999")).is_err());
+        // The download cap: 1 MiB to 16 GiB.
+        for bad in ["1048575", "17179869185", "0", "-1", "x", "1e9"] {
+            assert!(local(("PILL_LINK_MAX_DOWNLOAD_BYTES", bad)).is_err(), "{bad}");
+        }
+        for good in ["1048576", "17179869184", "4294967296"] {
+            assert!(local(("PILL_LINK_MAX_DOWNLOAD_BYTES", good)).is_ok(), "{good}");
+        }
+        // The download lifetime: whole seconds, 1 minute to 4 hours.
+        for bad in ["59", "14401", "0", "-1", "1.5", "x", "1e3"] {
+            assert!(local(("PILL_LINK_DOWNLOAD_LIFETIME_SECS", bad)).is_err(), "{bad}");
+        }
+        for (good, secs) in [("60", 60), ("1800", 1800), ("14400", 14_400)] {
+            let c = local(("PILL_LINK_DOWNLOAD_LIFETIME_SECS", good)).unwrap();
+            assert_eq!(c.download_lifetime, Duration::from_secs(secs), "{good}");
+        }
         assert!(from(&[("PILL_LINK_MAX_FRAME", "100")]).is_err());
         assert!(from(&[("PILL_LINK_MAX_FRAME", "x")]).is_err());
         assert!(from(&[("PILL_LINK_WINDOW", "20000")]).is_err());

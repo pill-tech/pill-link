@@ -28,6 +28,8 @@ type Config = {
   closeConfirmMs: number;
   hubBytesBurst: number;
   hubBytesPerSec: number;
+  maxDownloadBytes: number;
+  downloadLifetimeMs: number;
 };
 const { config, limits } = (await import(new URL("../src/hub_relay.ts", import.meta.url).href)) as {
   config: (env: Record<string, string | undefined>) => Config;
@@ -43,6 +45,9 @@ const FAIR_USE = ["PILL_LINK_HUB_BYTES_BURST", "PILL_LINK_HUB_BYTES_PER_SEC"];
 /** How long a socket the relay closed has to answer its close: unset in every wrangler file too. */
 const CLOSE_CONFIRM = ["PILL_LINK_CLOSE_CONFIRM_MS"];
 
+/** The download cap and lifetime (src/download.ts): unset in every wrangler file, so downloads run at 2 GiB and 30 min. */
+const DOWNLOAD_CAP = ["PILL_LINK_MAX_DOWNLOAD_BYTES", "PILL_LINK_DOWNLOAD_LIFETIME_SECS"];
+
 const DEFAULTS: Config = {
   pingIntervalMs: 20_000,
   idleTimeoutMs: 300_000,
@@ -51,6 +56,8 @@ const DEFAULTS: Config = {
   closeConfirmMs: 10_000,
   hubBytesBurst: 2 * 1024 * 1024 * 1024,
   hubBytesPerSec: 100 * 1024 * 1024,
+  maxDownloadBytes: 2 * 1024 * 1024 * 1024,
+  downloadLifetimeMs: 1_800_000,
 };
 
 /** Which config() field each tuning setting sets. */
@@ -102,7 +109,7 @@ test("wrangler.toml sets no tuning, so production runs on the defaults", () => {
   assert.deepEqual(tuningIn(wrangler("wrangler.test.toml")), TUNING);
   // Fair use is never tuned in a wrangler file: production and the live suites run on the defaults.
   for (const file of ["wrangler.toml", "wrangler.test.toml"]) {
-    assert.deepEqual([...FAIR_USE, ...CLOSE_CONFIRM].filter((name) => wrangler(file).includes(name)), [], file);
+    assert.deepEqual([...FAIR_USE, ...CLOSE_CONFIRM, ...DOWNLOAD_CAP].filter((name) => wrangler(file).includes(name)), [], file);
   }
 });
 
@@ -129,7 +136,7 @@ test("config() reads exactly the tuning settings, each into its own field", () =
     },
   });
   assert.deepEqual(config(env), DEFAULTS);
-  assert.deepEqual([...new Set(read)].sort(), [...TUNING, ...FAIR_USE, ...CLOSE_CONFIRM].sort());
+  assert.deepEqual([...new Set(read)].sort(), [...TUNING, ...FAIR_USE, ...CLOSE_CONFIRM, ...DOWNLOAD_CAP].sort());
   assert.deepEqual(FIELDS.map(([name]) => name), TUNING);
   for (const [name, field] of FIELDS) {
     assert.deepEqual(config({ [name]: "4000" }), { ...DEFAULTS, [field]: 4000 }, name);
