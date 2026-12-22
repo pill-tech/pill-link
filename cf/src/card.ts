@@ -12,7 +12,7 @@
 
 import type { AddressTier } from "./address.ts";
 import { canonicalOrigin, isHubId } from "./auth.ts";
-import { redirectBase } from "./http.ts";
+import { redirectBase, relayOrigin } from "./http.ts";
 
 /** Every card path starts with this. */
 export const CARD_PREFIX = "/c/";
@@ -239,14 +239,15 @@ export function cardsOrigin(env: {
 export const CARD_ORIGIN_HEADER = "X-Pill-Card-Origin";
 
 /**
- * The origin a card request is served at: the cards origin when one is set, else (cards on the relay's own origin,
- * opted in) the request URL's own `http:`/`https:` origin, canonical; null otherwise.
+ * The origin a card request is served at, as the Rust relay's: the cards origin when one is set, else the relay's own
+ * (`PILL_LINK_PUBLIC_URL`, canonical; only with neither set, the request URL's own origin). One value for both the
+ * head's `origin` (the hub's absolute URLs) and the card's CSP, so they never disagree.
  */
-export function cardServedOrigin(env: Parameters<typeof cardsOrigin>[0], url: URL): string | null {
-  const cards = cardsOrigin(env);
-  if (cards) return canonicalOrigin(cards, false);
-  if (url.protocol !== "http:" && url.protocol !== "https:") return null;
-  return canonicalOrigin(url.origin, false);
+export function cardServedOrigin(
+  env: { PILL_LINK_CARDS_ORIGIN?: string; PILL_LINK_PUBLIC_URL?: string; PILL_LINK_APP_URL?: string },
+  request: Request,
+): string {
+  return cardsOrigin(env) ?? relayOrigin(env, request);
 }
 
 /** What decides whether this relay serves cards at all. */
@@ -314,9 +315,14 @@ function isCspOrigin(origin: string): boolean {
 /**
  * Where one card's own scripts may `fetch`: `{origin}/c/<hub_id>/<token>/`, the origin the card is served at and the
  * card's path, or null when either is not exactly that shape (nothing from outside the grammar ever reaches a header).
- * A sandboxed card (no `allow-same-origin`) runs in an opaque origin, which `'self'` never matches in WebKit, so the
- * card's own URL is named; the trailing `/` keeps it to this card (`/action`, `/unlock`, `/assets/…`), never another
- * card on a shared cards origin. As `CardScope` in crates/protocol/src/card.rs.
+ * A sandboxed card (no `allow-same-origin`) runs in an opaque origin, which `'self'` never matches for `fetch` in
+ * WebKit, so the card's own URL is named. The trailing `/` keeps a card's direct fetches to this card (`/action`,
+ * `/unlock`, `/assets/…`), never another card on a shared cards origin. As `CardScope` in
+ * crates/protocol/src/card.rs.
+ *
+ * It constrains direct fetches only: CSP ignores a source's path once a request has been redirected, and
+ * `allow-forms` (with no `form-action`) still lets a card's forms navigate anywhere, `POST` included. The path is
+ * defence in depth, not a boundary between cards.
  */
 export function cardScope(origin: string | null | undefined, base: string | null | undefined): string | null {
   if (typeof origin !== "string" || typeof base !== "string" || !isCspOrigin(origin)) return null;
@@ -326,19 +332,17 @@ export function cardScope(origin: string | null | undefined, base: string | null
 }
 
 /**
- * The card CSP: scripts run sandboxed in an opaque origin (no
- * `allow-same-origin`), so a card can never read the relay's or the app's
- * storage, wherever it is served; only the relay itself and the Pill app may
- * frame it. A hub's answer names its card's {@link cardScope} (the card's
- * origin and path) in `connect-src` (WebKit matches `'self'` for a sandboxed card's subresources, never for its
- * `fetch`); the relay's own pages
- * (no scripts), and anything without a well-formed origin and card path,
- * get `connect-src 'none'`.
+ * The card CSP: scripts run sandboxed in an opaque origin (no `allow-same-origin`), so a card can never read the
+ * relay's or the app's storage, wherever it is served; only the relay itself and the Pill app may frame it. A hub's
+ * answer names its card's {@link cardScope} (the card's origin and path) in `connect-src`, with `data:` and `blob:` as
+ * `default-src` allows them (WebKit matches `'self'` for a sandboxed card's subresources, never for its `fetch`). The
+ * relay's own pages (no scripts), and anything without a well-formed origin and card path, get `connect-src 'none'`.
  */
 export function cardCsp(appUrl: string | undefined, cardOrigin: string | null = null, cardBase: string | null = null): string {
   const app = appOrigin(appUrl);
   const ancestors = app ? `'self' ${app}` : "'self'";
-  const connect = cardScope(cardOrigin, cardBase) ?? "'none'";
+  const scope = cardScope(cardOrigin, cardBase);
+  const connect = scope ? `${scope} data: blob:` : "'none'";
   return `sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src ${connect}; frame-ancestors ${ancestors}; base-uri 'none'`;
 }
 

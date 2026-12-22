@@ -3,8 +3,10 @@
 # card_page_hub example, starts the relay twice (cards on its own origin;
 # cards on a separate cards origin, http://localhost:<port>), and runs
 # scripts/card-csp-browser.mjs (Playwright) against both. Needs Node 22+;
-# installs Playwright and its browsers into a scratch directory (with
-# --with-deps when run as root), never into the repository.
+# installs Playwright (pinned: PLAYWRIGHT_VERSION, default 1.66.1, i.e.
+# Chromium 161.0.8219.4 and WebKit 27.2) and its browsers into a scratch
+# directory, never into the repository. INSTALL_DEPS=1 also installs the
+# browsers' system libraries (as root, or with passwordless sudo).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 repo="$PWD"
@@ -16,7 +18,7 @@ work="$(mktemp -d)"
 pw="${PILL_LINK_PLAYWRIGHT_DIR:-$work/pw}"
 pids=()
 cleanup() {
-  for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+  for pid in "${pids[@]:-}"; do [ -n "$pid" ] && kill "$pid" 2>/dev/null || true; done
   wait 2>/dev/null || true
   rm -rf "$work"
 }
@@ -28,14 +30,17 @@ mkdir -p "$pw"
 (
   cd "$pw"
   [ -f package.json ] || npm init -y >/dev/null
-  npm install --no-audit --no-fund --silent "playwright@${PLAYWRIGHT_VERSION:-latest}"
+  npm install --no-audit --no-fund --silent "playwright@${PLAYWRIGHT_VERSION:-1.66.1}"
+  npx playwright --version
   npx playwright install chromium webkit
-  # The browsers' system libraries (WebKit needs several): as root, or with
-  # passwordless sudo; otherwise they must already be there.
-  if [ "$(id -u)" = 0 ]; then
-    npx playwright install-deps chromium webkit
-  elif sudo -n true 2>/dev/null; then
-    sudo -n env "PATH=$PATH" npx playwright install-deps chromium webkit
+  # The browsers' system libraries (WebKit needs several), only when asked:
+  # otherwise they must already be there.
+  if [ "${INSTALL_DEPS:-0}" = 1 ]; then
+    if [ "$(id -u)" = 0 ]; then
+      npx playwright install-deps chromium webkit
+    else
+      sudo -n env "PATH=$PATH" npx playwright install-deps chromium webkit
+    fi
   fi
 )
 cp scripts/card-csp-browser.mjs "$pw/"

@@ -336,9 +336,14 @@ pub fn is_plain_length(value: &str) -> bool {
 /// Where one card's own scripts may `fetch`: `{origin}/c/<hub_id>/<token>/`,
 /// the origin the card is served at and the card's path. A sandboxed card
 /// (no `allow-same-origin`) runs in an opaque origin, which `'self'` never
-/// matches in WebKit, so the card's own URL is named; the trailing `/`
-/// keeps it to this card (`/action`, `/unlock`, `/assets/…`), never another
-/// card on a shared cards origin.
+/// matches for `fetch` in WebKit, so the card's own URL is named. The
+/// trailing `/` keeps a card's direct fetches to this card (`/action`,
+/// `/unlock`, `/assets/…`), never another card on a shared cards origin.
+///
+/// It constrains direct fetches only: CSP ignores a source's path once a
+/// request has been redirected, and `allow-forms` (with no `form-action`)
+/// still lets a card's forms navigate anywhere, `POST` included. The path
+/// is defence in depth, not a boundary between cards.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CardScope(String);
 
@@ -418,16 +423,20 @@ fn is_card_base(base: &str) -> bool {
 
 /// The `Content-Security-Policy` on every card answer. `app_origin`, the
 /// origin of the relay's Pill app URL, may frame cards; nothing else may.
-/// `scope` is where the card's scripts may connect ([`CardScope`]): the
-/// hub's answers carry it, the relay's own pages (no scripts) `'none'`.
-/// The card's own subresources (`assets/…`) load under `default-src
-/// 'self'`, which WebKit does match for them (only `fetch` it refuses).
+/// `scope` is where the card's scripts may connect ([`CardScope`]), with
+/// `data:` and `blob:` as `default-src` allows them: the hub's answers
+/// carry it, the relay's own pages (no scripts) `connect-src 'none'`. The
+/// card's own subresources (`assets/…`) load under `default-src 'self'`,
+/// which WebKit does match for them (only `fetch` it refuses).
 pub fn card_csp(app_origin: Option<&str>, scope: Option<&CardScope>) -> String {
     let ancestors = match app_origin {
         Some(origin) => format!("'self' {origin}"),
         None => "'self'".to_owned(),
     };
-    let connect = scope.map_or("'none'", CardScope::as_str);
+    let connect = scope.map_or_else(
+        || "'none'".to_owned(),
+        |scope| format!("{} data: blob:", scope.as_str()),
+    );
     format!(
         "sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src {connect}; frame-ancestors {ancestors}; base-uri 'none'"
     )
@@ -638,7 +647,7 @@ mod tests {
         assert_eq!(
             card_csp(Some("https://app.pill.link"), Some(&scope)),
             format!(
-                "sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src https://cards.pill.link{base}/; frame-ancestors 'self' https://app.pill.link; base-uri 'none'"
+                "sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src https://cards.pill.link{base}/ data: blob:; frame-ancestors 'self' https://app.pill.link; base-uri 'none'"
             )
         );
         assert_eq!(

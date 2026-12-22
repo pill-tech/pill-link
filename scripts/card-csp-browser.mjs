@@ -4,8 +4,9 @@
 // its document's origin is opaque ("null"); its inline and external
 // scripts, stylesheets and images must still load, and
 // fetch('{base}/action', { mode: 'no-cors', method: 'POST', … }) must reach
-// the hub, with no CSP violation but the one expected: another card's
-// action on the same origin is refused.
+// the hub, and fetch() of a data: and a blob: URL must work, with no CSP
+// violation but the one expected: another card's action on the same origin
+// is refused.
 //
 // Env: CARD_URLS (space-separated `mode=url` pairs, each a card page ending
 // in `/`), STATS_URL (the hub's per-token action counts, fetched directly),
@@ -65,7 +66,9 @@ for (const [name, launcher] of Object.entries(browsers)) {
     for (const key of ["inline", "relJs", "absJs", "relCss", "absCss", "relImg", "absImg"]) {
       check(result[key] === true, `${what}: ${key} loaded`);
     }
-    for (const key of ["action", "actionQuery", "relAction"]) check(result[key] === "ok", `${what}: ${key} fetch ${result[key]}`);
+    for (const key of ["action", "actionQuery", "relAction", "dataFetch", "blobFetch"]) {
+      check(result[key] === "ok", `${what}: ${key} fetch ${result[key]}`);
+    }
     check(after - before === 3, `${what}: 3 actions reached the hub (got ${after - before})`);
     check(result.otherCard.startsWith("blocked"), `${what}: another card's action is refused (${result.otherCard})`);
     const unexpected = result.violations.filter((v) => !String(v.uri).includes("AnotherCardsToken"));
@@ -85,8 +88,8 @@ if (probeRelay && cardUrls.length > 0) {
     "old (default-src 'self' only)": () => "sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; base-uri 'none'",
     "connect-src origin only": (origin) =>
       `sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src ${origin}; base-uri 'none'`,
-    "connect-src card path, default-src 'self' only": (origin, base) =>
-      `sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src ${origin}${base}/; base-uri 'none'`,
+    "connect-src card path data: blob: (shipped)": (origin, base) =>
+      `sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src ${origin}${base}/ data: blob:; base-uri 'none'`,
   };
   let variant = null;
   const relay = new URL(probeRelay);
@@ -124,7 +127,7 @@ if (probeRelay && cardUrls.length > 0) {
       const { result } = await visit(browser, url);
       const loaded = ["inline", "relJs", "absJs", "relCss", "absCss", "relImg", "absImg"].filter((k) => result[k]).length;
       rows.push(
-        `${name.padEnd(8)} | ${key.padEnd(46)} | assets ${loaded}/7 | action ${result.action.slice(0, 7).padEnd(7)} | ?t= ${result.actionQuery.slice(0, 7).padEnd(7)} | relative ${result.relAction.slice(0, 7).padEnd(7)} | other card ${result.otherCard.slice(0, 7).padEnd(7)} | violations ${result.violations.length}`,
+        `${name.padEnd(8)} | ${key.padEnd(44)} | assets ${loaded}/7 | action ${result.action.slice(0, 7).padEnd(7)} | ?t= ${result.actionQuery.slice(0, 7).padEnd(7)} | relative ${result.relAction.slice(0, 7).padEnd(7)} | data: ${result.dataFetch.slice(0, 7).padEnd(7)} | blob: ${result.blobFetch.slice(0, 7).padEnd(7)} | other card ${result.otherCard.slice(0, 7).padEnd(7)} | violations ${result.violations.length}`,
       );
     }
     await browser.close();

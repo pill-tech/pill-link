@@ -237,7 +237,7 @@ const SCOPE = `https://pill.link/c/${HUB}/${TOKEN}/`;
 function assertCardHeaders(answer: Response, scope: string | null = null): void {
   assert.equal(
     answer.headers.get("content-security-policy"),
-    `sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src ${scope ?? "'none'"}; frame-ancestors 'self' ${APP}; base-uri 'none'`,
+    `sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src ${scope ? `${scope} data: blob:` : "'none'"}; frame-ancestors 'self' ${APP}; base-uri 'none'`,
   );
   assert.equal(answer.headers.get("referrer-policy"), "no-referrer");
   assert.equal(answer.headers.get("x-robots-tag"), "noindex, nofollow");

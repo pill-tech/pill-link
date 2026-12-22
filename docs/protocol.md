@@ -501,37 +501,47 @@ hub sends bodies unencoded and the relay (or Cloudflare's edge) encodes
 them for the caller. Every card answer, the relay's own included, carries:
 
 ```text
-Content-Security-Policy: sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src <scope>; frame-ancestors 'self' https://app.pill.link; base-uri 'none'
+Content-Security-Policy: sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src <scope> data: blob:; frame-ancestors 'self' https://app.pill.link; base-uri 'none'
 Referrer-Policy: no-referrer
 X-Robots-Tag: noindex, nofollow
 X-Content-Type-Options: nosniff
 ```
 
 `<scope>` is the card's own URL, `<origin>/c/<hub_id>/<token>/`: the
-origin the relay serves the card at (its cards origin, else its own
-canonical origin; on Cloudflare, the request URL's own `http(s)` origin)
-and the card's path, with a trailing `/`. For example, on
-`https://cards.pill.link`:
+origin the relay serves the card at and the card's path, with a trailing
+`/`. The origin is the one the hub is sent in the request head (`origin`,
+above): the cards origin, else the relay's own (`PILL_LINK_PUBLIC_URL`,
+canonical; only with neither set, the origin the relay answers on). For
+example, on `https://cards.pill.link`:
 
 ```text
-connect-src https://cards.pill.link/c/<hub_id>/<token>/
+connect-src https://cards.pill.link/c/<hub_id>/<token>/ data: blob:
 ```
 
 A sandboxed card runs in an opaque origin (`window.origin` is `"null"`),
 and WebKit (Safari) never matches `'self'` against it for `fetch`: without
 its own URL named, a card's `fetch('<base>/action', …)` would be refused
-there. (WebKit does match `'self'` for a card's scripts, stylesheets and
-images under `default-src`, so `assets/…` need nothing more.) The trailing `/` scopes it to this card alone (`/action`,
-`/action?…`, `/unlock`, `/assets/…`): a card's scripts can never `POST` to
-another card on a shared cards origin. The origin is never read from the
-request's headers (`Host`, `Forwarded`, `X-Forwarded-*`, `Origin`), and
-both the origin (`http(s)://host[:port]`: lowercase, no path, no
-whitespace, `;`, `'`, `*` or control characters) and the path are checked
-against their grammar before they reach the header. The relay's own card
-pages (404, 405, the offline, busy and too-many-attempts pages; they carry
-no scripts), and any answer without a well-formed origin and path, carry
-`connect-src 'none'` instead. `scripts/card-csp-browser.sh` checks this in real Chromium and
-WebKit.
+there. WebKit does match `'self'` for a card's scripts, stylesheets and
+images under `default-src`, so `assets/…` need nothing more. `data:` and
+`blob:` are in `connect-src` as they are in `default-src`, so a card may
+still `fetch` what it made itself.
+
+The trailing `/` keeps a card's direct fetches to this card (`/action`,
+`/action?…`, `/unlock`, `/assets/…`): a card's scripts cannot `fetch`
+another card's URLs on a shared cards origin. It constrains direct
+fetches only. CSP ignores a source's path once a request has been
+redirected, and `allow-forms` with no `form-action` still lets a card's
+forms navigate anywhere, `POST` included. The path is defence in depth,
+not a boundary between cards.
+
+The origin is never read from the request's headers (`Host`, `Forwarded`,
+`X-Forwarded-*`, `Origin`). Both the origin (`http(s)://host[:port]`:
+lowercase, no path, no whitespace, `;`, `'`, `*` or control characters)
+and the path are checked against their grammar before they reach the
+header. The relay's own card pages (404, 405, the offline, busy and
+too-many-attempts pages; they carry no scripts), and any answer without a
+well-formed origin and path, carry `connect-src 'none'` instead.
+`scripts/card-csp-browser.sh` checks this in real Chromium and WebKit.
 
 `frame-ancestors` names the origin of the relay's Pill app URL
 (`PILL_LINK_APP_URL`), or only `'self'` when none is set, and no

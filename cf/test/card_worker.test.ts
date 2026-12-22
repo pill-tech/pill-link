@@ -201,17 +201,24 @@ test("PILL_LINK_CARDS_ORIGIN: cards elsewhere are a 308 there; the cards host an
   assert.equal((await worker.fetch(new Request("https://pill.link/"), env, ctx)).status, 200);
 });
 
-test("with cards on the relay's own origin, the served origin is the request URL's, whatever the public URL says", async () => {
-  for (const [url, want] of [
-    [`https://pill.link${CARD}`, "https://pill.link"],
-    [`http://127.0.0.1:8787${CARD}/action`, "http://127.0.0.1:8787"],
-    [`https://relay.example:8443${CARD}`, "https://relay.example:8443"],
-  ] as const) {
-    const env = base();
+test("the CSP's served origin is the head's origin, as on the Rust relay: cards origin, else public URL, else the request's", async () => {
+  const cases: [Record<string, unknown>, string, string][] = [
+    // Cards on the relay's own origin, with a public URL: that, whatever host the request came in on.
+    [{}, `https://pill.link${CARD}`, "https://pill.link"],
+    [{}, `https://relay.example:8443${CARD}/action`, "https://pill.link"],
+    // No public URL: the request's own origin.
+    [{ PILL_LINK_PUBLIC_URL: undefined }, `http://127.0.0.1:8787${CARD}/action`, "http://127.0.0.1:8787"],
+    // A cards origin: always that.
+    [{ PILL_LINK_CARDS_ORIGIN: "https://cards.pill.link" }, `https://cards.pill.link${CARD}`, "https://cards.pill.link"],
+  ];
+  for (const [extra, url, want] of cases) {
+    const env = base(extra);
     const post = url.endsWith("/action");
     await worker.fetch(new Request(url, post ? { method: "POST", body: "{}" } : {}), env, ctx);
     const forwarded = (env.HUB_RELAY as ReturnType<typeof relay>).seen[0]!.request;
     assert.equal(forwarded.headers.get("x-pill-card-origin"), want, url);
+    const head = decodeRequestHead(new TextDecoder().decode(decodeCardEnvelope(new Uint8Array(await forwarded.arrayBuffer()))!.head));
+    assert.equal(head?.origin, want, `${url}: the head and the CSP name one origin`);
   }
 });
 

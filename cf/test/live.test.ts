@@ -137,7 +137,7 @@ test("cards through the relay to the Rust echo hub: headers, Range, unlock verdi
   const scope = `${new URL(relay).origin}/c/${id}/Q2FyZHNBcmVQdWJsaWNMaW5r/`;
   assert.equal(
     page.headers.get("content-security-policy"),
-    `sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src ${scope}; frame-ancestors 'self' https://app.pill.link; base-uri 'none'`,
+    `sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src ${scope} data: blob:; frame-ancestors 'self' https://app.pill.link; base-uri 'none'`,
   );
   assert.equal(page.headers.get("x-frame-options"), null);
   assert.equal(page.headers.get("x-robots-tag"), "noindex, nofollow");

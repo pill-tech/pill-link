@@ -230,7 +230,7 @@ test("the card CSP: sandboxed scripts, framed by the relay and the Pill app only
   const base = `/c/${"a".repeat(32)}/Q2FyZHNBcmVQdWJsaWNMaW5r`;
   assert.equal(
     cardCsp("https://app.pill.link", "https://cards.pill.link", base),
-    `sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src https://cards.pill.link${base}/; frame-ancestors 'self' https://app.pill.link; base-uri 'none'`,
+    `sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src https://cards.pill.link${base}/ data: blob:; frame-ancestors 'self' https://app.pill.link; base-uri 'none'`,
   );
   assert.equal(cardCsp("https://app.pill.link", "https://cards.pill.link", null), cardCsp("https://app.pill.link"));
   assert.ok(!cardCsp("https://app.pill.link", "https://cards.pill.link", base).includes("allow-same-origin"));
@@ -238,10 +238,16 @@ test("the card CSP: sandboxed scripts, framed by the relay and the Pill app only
   assert.match(cardCsp(undefined), /frame-ancestors 'self'; base-uri 'none'$/);
   assert.match(cardCsp("javascript:alert(1)"), /frame-ancestors 'self';/);
   assert.equal(cardsOrigin({ PILL_LINK_CARDS_ORIGIN: "https://cards.pill.link/" }), "https://cards.pill.link");
-  assert.equal(cardServedOrigin({ PILL_LINK_CARDS_ORIGIN: "https://cards.pill.link/" }, new URL("https://pill.link/c/x")), "https://cards.pill.link");
-  assert.equal(cardServedOrigin({}, new URL("http://127.0.0.1:8787/c/x")), "http://127.0.0.1:8787");
-  assert.equal(cardServedOrigin({}, new URL("https://pill.link:443/c/x")), "https://pill.link");
-  assert.equal(cardServedOrigin({}, new URL("ftp://pill.link/c/x")), null);
+  // As the Rust relay: the cards origin, else the configured public URL, else (neither set) the request's own origin.
+  const asked = (url: string) => new Request(url);
+  const cards = { PILL_LINK_CARDS_ORIGIN: "https://cards.pill.link/", PILL_LINK_PUBLIC_URL: "https://pill.link" };
+  assert.equal(cardServedOrigin(cards, asked("https://cards.pill.link/c/x")), "https://cards.pill.link");
+  assert.equal(cardServedOrigin({ PILL_LINK_PUBLIC_URL: "https://Pill.link/" }, asked("https://relay.example:8443/c/x")), "https://pill.link");
+  assert.equal(cardServedOrigin({}, asked("http://127.0.0.1:8787/c/x")), "http://127.0.0.1:8787");
+  assert.equal(cardServedOrigin({}, asked("https://pill.link:443/c/x")), "https://pill.link");
+  // A public URL that is no origin never names a scope: the CSP falls back to connect-src 'none'.
+  const broken = cardServedOrigin({ PILL_LINK_PUBLIC_URL: "https://pill.link/some/path" }, asked("https://pill.link/c/x"));
+  assert.equal(cardScope(broken, `/c/${"a".repeat(32)}/Q2FyZHNBcmVQdWJsaWNMaW5r`), null);
   assert.equal(cardsOrigin({}), null);
   assert.equal(cardsOrigin({ PILL_LINK_CARDS_ORIGIN: "cards.pill.link" }), null);
 });

@@ -23,7 +23,7 @@ const TOKEN: &str = "Q2FyZHNBcmVQdWJsaWNMaW5r";
 /// answers, where the card's scripts may connect; `None` on the relay's own
 /// pages (`connect-src 'none'`).
 fn csp(scope: Option<&str>) -> String {
-    let connect = scope.unwrap_or("'none'");
+    let connect = scope.map_or_else(|| "'none'".to_owned(), |scope| format!("{scope} data: blob:"));
     format!(
         "content-security-policy: sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src {connect}; frame-ancestors 'self' https://app.pill.link; base-uri 'none'"
     )

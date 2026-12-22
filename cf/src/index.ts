@@ -234,12 +234,14 @@ async function card(request: Request, env: WorkerEnv, url: URL): Promise<Respons
     if (!read) return cardError(env, 413, "request body too large");
     body = read;
   }
+  // Where the card is served: the hub's absolute URLs and the card's CSP (connect-src) both use it.
+  const servedAt = cardServedOrigin(env, request);
   const head = encodeRequestHead({
     method: request.method,
     token: target.token,
     path: target.subpath,
     query,
-    origin: cards ?? relayOrigin(env, request),
+    origin: servedAt,
     headers: cardRequestHeaders(request.headers),
   });
   if (new TextEncoder().encode(head).length > MAX_CARD_HEAD_JSON) {
@@ -248,10 +250,8 @@ async function card(request: Request, env: WorkerEnv, url: URL): Promise<Respons
   const headers = new Headers({ "Content-Type": "application/octet-stream" });
   const address = request.headers.get("CF-Connecting-IP");
   if (address) headers.set("CF-Connecting-IP", address);
-  // Where the card is served, for its CSP's connect-src: configured, or this request's own URL; never a header of the
-  // caller's (the request handed on is a fresh one).
-  const servedAt = cardServedOrigin(env, url);
-  if (servedAt) headers.set(CARD_ORIGIN_HEADER, servedAt);
+  // For the card's CSP: never a header of the caller's (the request handed on is a fresh one).
+  headers.set(CARD_ORIGIN_HEADER, servedAt);
   const forward = new Request(`https://do${CARD_PREFIX}${target.hubId}`, {
     method: "POST",
     headers,

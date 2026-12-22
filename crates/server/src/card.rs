@@ -30,14 +30,19 @@ use crate::limit::{UnlockAttempt, UnlockOutcome};
 use crate::metrics::Metrics;
 use crate::relay::{DeviceOut, Grant, HubHandle, OpenError, Relay};
 
+/// The card CSP if the real one could not be a header value: nothing runs,
+/// loads or connects.
+const FALLBACK_CSP: &str = "sandbox; default-src 'none'; connect-src 'none'; base-uri 'none'";
+
 /// The card security headers, on every card answer (the relay's own too).
 /// `scope` is the card a hub's answer is for, where its scripts may connect
 /// (`None` on the relay's own pages: `connect-src 'none'`).
 fn card_headers(relay: &Relay, headers: &mut HeaderMap, scope: Option<&CardScope>) {
-    let csp = card_csp(relay.config.app_origin().as_deref(), scope);
-    if let Ok(csp) = HeaderValue::from_str(&csp) {
-        headers.insert(header::CONTENT_SECURITY_POLICY, csp);
-    }
+    // Never an answer without a CSP: a value the header refuses (it cannot
+    // happen with a checked scope and app origin) falls back to the strictest.
+    let csp = HeaderValue::from_str(&card_csp(relay.config.app_origin().as_deref(), scope))
+        .unwrap_or_else(|_| HeaderValue::from_static(FALLBACK_CSP));
+    headers.insert(header::CONTENT_SECURITY_POLICY, csp);
     headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     headers.insert("x-robots-tag", HeaderValue::from_static("noindex, nofollow"));
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
@@ -616,6 +621,18 @@ async fn watch(state: Arc<CardState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_fallback_csp_is_a_header_that_lets_nothing_run() {
+        let value = HeaderValue::from_static(FALLBACK_CSP);
+        let text = value.to_str().unwrap();
+        assert!(text.starts_with("sandbox;"), "{text}");
+        assert!(
+            text.contains("default-src 'none'") && text.contains("connect-src 'none'"),
+            "{text}"
+        );
+        assert!(!text.contains("allow-"), "{text}");
+    }
 
     #[test]
     fn hosts_match_their_origin() {

@@ -62,6 +62,7 @@ window.__run = async () => {{
   const post = (url) =>
     fetch(url, {{ mode: "no-cors", method: "POST", headers: {{ "Content-Type": "text/plain;charset=UTF-8" }}, body: '{{"ok":true}}' }})
       .then(() => "ok", (e) => "blocked: " + e);
+  const read = (url) => fetch(url).then((r) => r.text()).then((t) => (t === "ok" ? "ok" : "wrong body: " + t), (e) => "blocked: " + e);
   const img = (id) => {{ const el = document.getElementById(id); return el.complete && el.naturalWidth > 0; }};
   const css = (el, name) => getComputedStyle(el).getPropertyValue(name).trim();
   return {{
@@ -77,6 +78,8 @@ window.__run = async () => {{
     actionQuery: await post("{abs}/action?t=cap"),
     relAction: await post("action?t=rel"),
     otherCard: await post("{other}"),
+    dataFetch: await read("data:text/plain,ok"),
+    blobFetch: await read(URL.createObjectURL(new Blob(["ok"], {{ type: "text/plain" }}))),
     violations: window.__v,
   }};
 }};
