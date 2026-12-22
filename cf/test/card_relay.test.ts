@@ -167,7 +167,16 @@ function setup(t: TestContext, options: Options = {}) {
 
   /** A card request as the Worker hands it over. */
   const ask = (
-    init: { method?: string; path?: string; query?: string; headers?: [string, string][]; body?: string; ip?: string } = {},
+    init: {
+      method?: string;
+      path?: string;
+      query?: string;
+      headers?: [string, string][];
+      body?: string;
+      ip?: string;
+      /** The Worker's X-Pill-Card-Origin (default `https://pill.link`; null: none). */
+      servedAt?: string | null;
+    } = {},
   ): Promise<Response> => {
     const head = card.encodeRequestHead({
       method: init.method ?? "GET",
@@ -180,6 +189,8 @@ function setup(t: TestContext, options: Options = {}) {
     const body = card.encodeCardEnvelope(head, utf8.encode(init.body ?? ""));
     const headers: Record<string, string> = {};
     if (init.ip) headers["CF-Connecting-IP"] = init.ip;
+    const servedAt = init.servedAt === undefined ? "https://pill.link" : init.servedAt;
+    if (servedAt !== null) headers[card.CARD_ORIGIN_HEADER] = servedAt;
     return relay.fetch(new Request(`https://do/c/${HUB}`, { method: "POST", body, headers }));
   };
   /** The hub sends `frame`. */
@@ -219,10 +230,14 @@ async function settle(rounds = 20): Promise<void> {
   for (let i = 0; i < rounds; i++) await new Promise((resolve) => setImmediate(resolve));
 }
 
-function assertCardHeaders(answer: Response): void {
+/** The card's own scope on its served origin, where a hub's answer lets its scripts connect. */
+const SCOPE = `https://pill.link/c/${HUB}/${TOKEN}/`;
+
+/** The card headers: `scope` on a hub's answer, `connect-src 'none'` (null) on the relay's own pages. */
+function assertCardHeaders(answer: Response, scope: string | null = null): void {
   assert.equal(
     answer.headers.get("content-security-policy"),
-    `sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; frame-ancestors 'self' ${APP}; base-uri 'none'`,
+    `sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src ${scope ?? "'none'"}; frame-ancestors 'self' ${APP}; base-uri 'none'`,
   );
   assert.equal(answer.headers.get("referrer-policy"), "no-referrer");
   assert.equal(answer.headers.get("x-robots-tag"), "noindex, nofollow");
@@ -290,13 +305,43 @@ test("a card streams: CardOpen with the head, then the hub's head and body; x-pi
   assert.equal(answer.headers.get("x-pill-card-auth"), null);
   assert.equal(answer.headers.get("x-frame-options"), null);
   assert.equal(answer.headers.get("cache-control"), "no-store", "a password verdict is never cached");
-  assertCardHeaders(answer);
+  assertCardHeaders(answer, SCOPE);
   const body = answer.text();
   await send({ kind: "data", stream: open.stream, payload: utf8.encode("hello ") });
   await send({ kind: "data", stream: open.stream, payload: utf8.encode("world") });
   await send({ kind: "close", stream: open.stream, code: 1000, reason: "" });
   assert.equal(await body, "hello world");
   assert.equal(hub.closed, null);
+});
+
+test("a hub's answer names its own card in connect-src; a missing or malformed served origin names nothing", async (t) => {
+  const { ask, opens, head, send } = setup(t);
+  const cases: [string | null, string | null][] = [
+    ["https://cards.pill.link", `https://cards.pill.link/c/${HUB}/${TOKEN}/`],
+    ["http://127.0.0.1:8787", `http://127.0.0.1:8787/c/${HUB}/${TOKEN}/`],
+    [null, null],
+    ["", null],
+    ["https://cards.pill.link; script-src *", null],
+    ["https://cards.pill.link 'unsafe-eval'", null],
+    ["https://cards.pill.link/x", null],
+    ["https://Cards.pill.link", null],
+    ["javascript:alert(1)", null],
+    ["https://cards.pill.link:99999", null],
+    ["https://*.pill.link", null],
+  ];
+  for (const [i, [servedAt, scope]] of cases.entries()) {
+    const pending = ask({ path: "/action", method: "POST", body: "{}", servedAt });
+    await settle();
+    const stream = opens()[i]!.stream;
+    await head(stream, 200, [["content-type", "text/plain"], ["content-security-policy", "connect-src *"]]);
+    const answer = await pending;
+    assert.equal(answer.status, 200, JSON.stringify(servedAt));
+    assertCardHeaders(answer, scope);
+    assert.equal(answer.headers.get("content-security-policy")!.includes("allow-same-origin"), false);
+    const body = answer.text();
+    await send({ kind: "close", stream, code: 1000, reason: "" });
+    assert.equal(await body, "");
+  }
 });
 
 test("credit goes back to the hub as the caller reads, coalesced", async (t) => {

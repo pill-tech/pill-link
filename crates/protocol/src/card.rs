@@ -333,15 +333,103 @@ pub fn is_plain_length(value: &str) -> bool {
     !value.is_empty() && value.len() <= 20 && value.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// Where one card's own scripts may `fetch`: `{origin}/c/<hub_id>/<token>/`,
+/// the origin the card is served at and the card's path. A sandboxed card
+/// (no `allow-same-origin`) runs in an opaque origin, which `'self'` never
+/// matches in WebKit, so the card's own URL is named; the trailing `/`
+/// keeps it to this card (`/action`, `/unlock`, `/assets/…`), never another
+/// card on a shared cards origin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardScope(String);
+
+impl CardScope {
+    /// The scope of the card at `base` (`/c/<hub_id>/<token>`) served at
+    /// `origin` (`http(s)://host[:port]`, canonical: lowercase, no path), or
+    /// `None` when either is not exactly that shape: nothing from outside
+    /// the grammar ever reaches a header.
+    pub fn new(origin: &str, base: &str) -> Option<Self> {
+        (is_csp_origin(origin) && is_card_base(base)).then(|| Self(format!("{origin}{base}/")))
+    }
+
+    /// The scope's text: `{origin}{base}/`.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Whether `origin` is a canonical `http(s)://host[:port]` origin, safe
+/// inside a CSP source list.
+fn is_csp_origin(origin: &str) -> bool {
+    let Some(authority) = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((inside, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if inside.is_empty() || !inside.bytes().all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.') {
+            return false;
+        }
+        if inside.bytes().any(|b| b.is_ascii_uppercase()) {
+            return false;
+        }
+        (None, after)
+    } else {
+        let end = authority.find(':').unwrap_or(authority.len());
+        let (host, after) = authority.split_at(end);
+        (Some(host), after)
+    };
+    if let Some(host) = host {
+        let label = |l: &str| {
+            !l.is_empty()
+                && l.len() <= 63
+                && l.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+        };
+        if host.is_empty() || host.len() > 253 || !host.split('.').all(label) {
+            return false;
+        }
+    }
+    match port {
+        "" => true,
+        p => p.strip_prefix(':').is_some_and(|digits| {
+            (1..=5).contains(&digits.len())
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && digits.parse::<u16>().is_ok_and(|n| n != 0)
+        }),
+    }
+}
+
+/// Whether `base` is exactly a card's path, `/c/<hub_id>/<token>`.
+fn is_card_base(base: &str) -> bool {
+    let Some(rest) = base.strip_prefix(CARD_PATH_PREFIX) else {
+        return false;
+    };
+    let Some((hub_id, token)) = rest.split_once('/') else {
+        return false;
+    };
+    crate::HubId::parse(hub_id).is_ok() && is_card_token(token)
+}
+
 /// The `Content-Security-Policy` on every card answer. `app_origin`, the
 /// origin of the relay's Pill app URL, may frame cards; nothing else may.
-pub fn card_csp(app_origin: Option<&str>) -> String {
+/// `scope` is where the card's scripts may connect ([`CardScope`]): the
+/// hub's answers carry it, the relay's own pages (no scripts) `'none'`.
+/// The card's own subresources (`assets/…`) load under `default-src
+/// 'self'`, which WebKit does match for them (only `fetch` it refuses).
+pub fn card_csp(app_origin: Option<&str>, scope: Option<&CardScope>) -> String {
     let ancestors = match app_origin {
         Some(origin) => format!("'self' {origin}"),
         None => "'self'".to_owned(),
     };
+    let connect = scope.map_or("'none'", CardScope::as_str);
     format!(
-        "sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; frame-ancestors {ancestors}; base-uri 'none'"
+        "sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src {connect}; frame-ancestors {ancestors}; base-uri 'none'"
     )
 }
 
@@ -544,11 +632,86 @@ mod tests {
 
     #[test]
     fn the_csp_is_exact() {
+        let base = format!("/c/{HUB}/{TOKEN}");
+        let scope = CardScope::new("https://cards.pill.link", &base).unwrap();
+        assert_eq!(scope.as_str(), format!("https://cards.pill.link{base}/"));
         assert_eq!(
-            card_csp(Some("https://app.pill.link")),
-            "sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; frame-ancestors 'self' https://app.pill.link; base-uri 'none'"
+            card_csp(Some("https://app.pill.link"), Some(&scope)),
+            format!(
+                "sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src https://cards.pill.link{base}/; frame-ancestors 'self' https://app.pill.link; base-uri 'none'"
+            )
         );
-        assert!(card_csp(None).contains("frame-ancestors 'self'; base-uri"));
+        assert_eq!(
+            card_csp(Some("https://app.pill.link"), None),
+            "sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src 'none'; frame-ancestors 'self' https://app.pill.link; base-uri 'none'"
+        );
+        assert!(card_csp(None, None).contains("frame-ancestors 'self'; base-uri"));
+        // Never `allow-same-origin`: the card must stay in an opaque origin.
+        assert!(!card_csp(None, Some(&scope)).contains("allow-same-origin"));
+    }
+
+    #[test]
+    fn card_scopes_take_only_canonical_origins_and_card_paths() {
+        let base = format!("/c/{HUB}/{TOKEN}");
+        for origin in [
+            "https://cards.pill.link",
+            "http://127.0.0.1:18471",
+            "http://localhost:8080",
+            "https://[::1]:8443",
+            "http://[fe80::1]",
+        ] {
+            let scope = CardScope::new(origin, &base).unwrap_or_else(|| panic!("{origin}"));
+            assert_eq!(scope.as_str(), format!("{origin}{base}/"));
+        }
+        for origin in [
+            "",
+            "cards.pill.link",
+            "ftp://cards.pill.link",
+            "javascript:alert(1)",
+            "https://",
+            "https://cards.pill.link/",
+            "https://cards.pill.link/x",
+            "https://Cards.pill.link",
+            "https://cards.pill.link:",
+            "https://cards.pill.link:0",
+            "https://cards.pill.link:65536",
+            "https://cards.pill.link:123456",
+            "https://cards.pill.link:80a",
+            "https://user@cards.pill.link",
+            "https://cards.pill.link; script-src *",
+            "https://cards.pill.link;",
+            "https://cards.pill.link 'unsafe-eval'",
+            "https://cards.pill.link\r\nx-evil: 1",
+            "https://cards.pill.link\u{0}",
+            "https://cards..pill.link",
+            "https://-cards.pill.link",
+            "https://cards.pill.link?x",
+            "https://cards.pill.link#x",
+            "https://*.pill.link",
+            "https://[]",
+            "https://[::1",
+            "https://[::G]",
+            " https://cards.pill.link",
+            "https://cards.pill.link ",
+        ] {
+            assert!(CardScope::new(origin, &base).is_none(), "{origin:?}");
+        }
+        for base in [
+            String::new(),
+            "/".to_owned(),
+            format!("/c/{HUB}"),
+            format!("/c/{HUB}/"),
+            format!("/c/{HUB}/{TOKEN}/"),
+            format!("/c/{HUB}/{TOKEN}/action"),
+            format!("/c/{HUB}/short"),
+            format!("/c/{HUB}/{TOKEN};x"),
+            format!("/c/{HUB}/{TOKEN} x"),
+            format!("/c/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/{TOKEN}"),
+            format!("/x/{HUB}/{TOKEN}"),
+            format!("c/{HUB}/{TOKEN}"),
+        ] {
+            assert!(CardScope::new("https://cards.pill.link", &base).is_none(), "{base:?}");
+        }
     }
 
     #[test]

@@ -19,7 +19,16 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 const TOKEN: &str = "Q2FyZHNBcmVQdWJsaWNMaW5r";
-const CSP: &str = "content-security-policy: sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; frame-ancestors 'self' https://app.pill.link; base-uri 'none'";
+/// The card CSP: `scope` (`{origin}/c/<hub_id>/<token>/`) on a hub's
+/// answers, where the card's scripts may connect; `None` on the relay's own
+/// pages (`connect-src 'none'`).
+fn csp(scope: Option<&str>) -> String {
+    let connect = scope.unwrap_or("'none'");
+    format!(
+        "content-security-policy: sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src {connect}; frame-ancestors 'self' https://app.pill.link; base-uri 'none'"
+    )
+    .to_ascii_lowercase()
+}
 const BIG: usize = 300 * 1024;
 
 fn card_config() -> Config {
@@ -82,8 +91,9 @@ fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     head.lines().find_map(|line| line.strip_prefix(&format!("{name}: ")))
 }
 
-fn assert_card_headers(head: &str) {
-    assert!(head.contains(CSP), "{head}");
+fn assert_card_headers(head: &str, scope: Option<&str>) {
+    assert!(head.contains(&csp(scope)), "{head}");
+    assert!(!head.contains("allow-same-origin"), "{head}");
     assert!(head.contains("referrer-policy: no-referrer"), "{head}");
     assert!(head.contains("x-robots-tag: noindex, nofollow"), "{head}");
     assert!(head.contains("x-content-type-options: nosniff"), "{head}");
@@ -310,6 +320,11 @@ fn card_url(identity: &HubIdentity, sub: &str) -> String {
     format!("/c/{}/{TOKEN}{sub}", identity.hub_id())
 }
 
+/// Where a card served by `relay` may connect: its own origin and path.
+fn scope(relay: &RunningRelay, identity: &HubIdentity) -> String {
+    format!("{}{}/", relay.url(), card_url(identity, ""))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_offline_hub_gets_the_static_503() {
     let relay = relay(card_config()).await;
@@ -319,7 +334,7 @@ async fn an_offline_hub_gets_the_static_503() {
     assert!(String::from_utf8_lossy(&body).contains("This Pill Hub is offline — try again shortly"));
     assert_eq!(header(&head, "retry-after"), Some("30"));
     assert_eq!(header(&head, "cache-control"), Some("no-store"));
-    assert_card_headers(&head);
+    assert_card_headers(&head, None);
 
     // A hub online without ?cards=1 is offline to cards: it never sees a frame kind it does not know.
     let _hub = echo_hub(&relay, &identity, b"").await;
@@ -350,7 +365,7 @@ async fn cards_are_served_with_their_headers_range_and_query() {
             relay.url()
         )
     );
-    assert_card_headers(&head);
+    assert_card_headers(&head, Some(&scope(&relay, &identity)));
     // A public card's answer may be cached as the hub says (it said nothing here).
     assert_eq!(header(&head, "cache-control"), None);
 
@@ -358,7 +373,8 @@ async fn cards_are_served_with_their_headers_range_and_query() {
     // owns, CORS, x-pill-* and hop-by-hop ones never do.
     let (status, head, body) = http(relay.addr(), "GET", &card_url(&identity, "/og.png"), &[], b"").await;
     assert_eq!((status, body.as_slice()), (200, &b"\x89PNG"[..]));
-    assert_card_headers(&head);
+    // The hub's own CSP (`default-src *`) never passes: the relay's stands.
+    assert_card_headers(&head, Some(&scope(&relay, &identity)));
     assert_eq!(header(&head, "cache-control"), Some("public, max-age=60"));
     assert!(!head.contains("access-control-allow-origin"), "{head}");
     for dropped in [
@@ -475,7 +491,7 @@ async fn wrong_passwords_lock_the_caller_out_progressively() {
         // The hub's verdict is the relay's to read, never the caller's.
         assert!(!head.contains("x-pill-card-auth"), "{head}");
         assert_eq!(header(&head, "cache-control"), Some("no-store"));
-        assert_card_headers(&head);
+        assert_card_headers(&head, Some(&scope(&relay, &identity)));
     }
     // The sixth is held back at the relay: 429, never passed to the hub.
     let (status, head, _) = http(relay.addr(), "POST", &unlock, &[], b"password=open").await;
@@ -580,9 +596,23 @@ async fn the_cards_origin_isolates_cards() {
 
     // On the cards origin: served, with that origin for absolute URLs.
     let host = [("Host", "cards.pill.link")];
-    let (status, _, body) = http(relay.addr(), "GET", &card_url(&identity, ""), &host, b"").await;
+    let (status, head, body) = http(relay.addr(), "GET", &card_url(&identity, ""), &host, b"").await;
     assert_eq!(status, 200);
     assert!(String::from_utf8_lossy(&body).contains("origin=https://cards.pill.link"));
+    // Its scripts may connect to this card on the cards origin, and nowhere else.
+    let on_cards = format!("https://cards.pill.link{}/", card_url(&identity, ""));
+    assert_card_headers(&head, Some(&on_cards));
+    // A spoofed Host or Forwarded header never names the scope: only the configured origin does.
+    let spoofed = [
+        ("Host", "cards.pill.link"),
+        ("X-Forwarded-Host", "evil.example"),
+        ("Forwarded", "host=evil.example;proto=https"),
+        ("Origin", "https://evil.example"),
+    ];
+    let (status, head, _) = http(relay.addr(), "GET", &card_url(&identity, "/og.png"), &spoofed, b"").await;
+    assert_eq!(status, 200);
+    assert_card_headers(&head, Some(&on_cards));
+    assert!(!head.contains("evil.example"), "{head}");
     // And nothing else but /healthz there.
     assert_eq!(http(relay.addr(), "GET", "/healthz", &host, b"").await.0, 200);
     let (status, _, _) = http(relay.addr(), "GET", &format!("/pair/{}", identity.hub_id()), &host, b"").await;
@@ -600,7 +630,7 @@ async fn card_requests_are_rate_limited_before_the_hub_id_is_read() {
     }
     let (status, head, _) = http(relay.addr(), "GET", "/c/garbage/x", &[], b"").await;
     assert_eq!(status, 429);
-    assert_card_headers(&head);
+    assert_card_headers(&head, None);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

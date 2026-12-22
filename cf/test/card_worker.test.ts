@@ -27,7 +27,8 @@ const HUB = "a".repeat(32);
 const TOKEN = "Q2FyZHNBcmVQdWJsaWNMaW5r";
 const CARD = `/c/${HUB}/${TOKEN}`;
 const APP = "https://app.pill.link";
-const CSP = `sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; frame-ancestors 'self' ${APP}; base-uri 'none'`;
+/** The relay's own card pages (and this stub object's answers): no scripts, `connect-src 'none'`. */
+const CSP = `sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src 'none'; frame-ancestors 'self' ${APP}; base-uri 'none'`;
 const ctx = { waitUntil: () => {}, passThroughOnException: () => {} };
 
 /** A HUB_RELAY namespace whose object records what it is handed and answers `answer`. */
@@ -113,6 +114,8 @@ test("the hub's object gets the head the Worker built (Range passed through), th
         Range: "bytes=0-1023",
         "CF-Connecting-IP": "203.0.113.9",
         "X-Pill-Card-Auth": "ok",
+        // The caller's own claim of where the card is served: never passed on.
+        "X-Pill-Card-Origin": "https://evil.example",
         Authorization: "Bearer nope",
         Cookie: "pill_card=s",
       },
@@ -130,8 +133,10 @@ test("the hub's object gets the head the Worker built (Range passed through), th
   const forwarded = seen[0]!.request;
   assert.equal(new URL(forwarded.url).pathname, `/c/${HUB}`);
   assert.equal(forwarded.headers.get("cf-connecting-ip"), "203.0.113.9");
+  // Where the card is served (for its CSP): this request's own origin, the caller's header ignored.
+  assert.equal(forwarded.headers.get("x-pill-card-origin"), "https://pill.link");
   for (const name of forwarded.headers.keys()) {
-    assert.ok(["cf-connecting-ip", "content-length", "content-type"].includes(name), `${name} is not the caller's to pass`);
+    assert.ok(["cf-connecting-ip", "content-length", "content-type", "x-pill-card-origin"].includes(name), `${name} is not the caller's to pass`);
   }
   const envelope = decodeCardEnvelope(new Uint8Array(await forwarded.arrayBuffer()));
   assert.ok(envelope);
@@ -182,6 +187,11 @@ test("PILL_LINK_CARDS_ORIGIN: cards elsewhere are a 308 there; the cards host an
     ),
   );
   assert.equal(head?.origin, "https://cards.pill.link", "the hub writes absolute URLs on the cards origin");
+  assert.equal(
+    (env.HUB_RELAY as ReturnType<typeof relay>).seen[0]!.request.headers.get("x-pill-card-origin"),
+    "https://cards.pill.link",
+    "the card's CSP names the cards origin",
+  );
 
   for (const path of ["/", `/pair/${HUB}`, `/secret/${HUB}`, `/v1/hub/${HUB}/status`, `/v1/tunnel/${HUB}`, "/.well-known/assetlinks.json"]) {
     assert.equal((await worker.fetch(new Request(`https://cards.pill.link${path}`), env, ctx)).status, 404, path);
@@ -189,6 +199,20 @@ test("PILL_LINK_CARDS_ORIGIN: cards elsewhere are a 308 there; the cards host an
   assert.equal((await worker.fetch(new Request("https://cards.pill.link/healthz"), env, ctx)).status, 200);
   // The relay's own host is untouched.
   assert.equal((await worker.fetch(new Request("https://pill.link/"), env, ctx)).status, 200);
+});
+
+test("with cards on the relay's own origin, the served origin is the request URL's, whatever the public URL says", async () => {
+  for (const [url, want] of [
+    [`https://pill.link${CARD}`, "https://pill.link"],
+    [`http://127.0.0.1:8787${CARD}/action`, "http://127.0.0.1:8787"],
+    [`https://relay.example:8443${CARD}`, "https://relay.example:8443"],
+  ] as const) {
+    const env = base();
+    const post = url.endsWith("/action");
+    await worker.fetch(new Request(url, post ? { method: "POST", body: "{}" } : {}), env, ctx);
+    const forwarded = (env.HUB_RELAY as ReturnType<typeof relay>).seen[0]!.request;
+    assert.equal(forwarded.headers.get("x-pill-card-origin"), want, url);
+  }
 });
 
 test("answers that are not cards still carry X-Frame-Options DENY", async () => {

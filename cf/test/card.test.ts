@@ -12,6 +12,8 @@ import {
   allowedMethods,
   cardAnswerHeaders,
   cardCsp,
+  cardScope,
+  cardServedOrigin,
   cardNoStore,
   cardRequestHeaders,
   cardsOrigin,
@@ -223,14 +225,86 @@ test("answer headers: framing, relay-set, CORS and x-pill-* are dropped; the aut
 test("the card CSP: sandboxed scripts, framed by the relay and the Pill app only", () => {
   assert.equal(
     cardCsp("https://app.pill.link"),
-    "sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; frame-ancestors 'self' https://app.pill.link; base-uri 'none'",
+    "sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src 'none'; frame-ancestors 'self' https://app.pill.link; base-uri 'none'",
   );
+  const base = `/c/${"a".repeat(32)}/Q2FyZHNBcmVQdWJsaWNMaW5r`;
+  assert.equal(
+    cardCsp("https://app.pill.link", "https://cards.pill.link", base),
+    `sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src https://cards.pill.link${base}/; frame-ancestors 'self' https://app.pill.link; base-uri 'none'`,
+  );
+  assert.equal(cardCsp("https://app.pill.link", "https://cards.pill.link", null), cardCsp("https://app.pill.link"));
+  assert.ok(!cardCsp("https://app.pill.link", "https://cards.pill.link", base).includes("allow-same-origin"));
   assert.equal(cardCsp("https://app.pill.link/some/path?x=1"), cardCsp("https://app.pill.link"));
   assert.match(cardCsp(undefined), /frame-ancestors 'self'; base-uri 'none'$/);
   assert.match(cardCsp("javascript:alert(1)"), /frame-ancestors 'self';/);
   assert.equal(cardsOrigin({ PILL_LINK_CARDS_ORIGIN: "https://cards.pill.link/" }), "https://cards.pill.link");
+  assert.equal(cardServedOrigin({ PILL_LINK_CARDS_ORIGIN: "https://cards.pill.link/" }, new URL("https://pill.link/c/x")), "https://cards.pill.link");
+  assert.equal(cardServedOrigin({}, new URL("http://127.0.0.1:8787/c/x")), "http://127.0.0.1:8787");
+  assert.equal(cardServedOrigin({}, new URL("https://pill.link:443/c/x")), "https://pill.link");
+  assert.equal(cardServedOrigin({}, new URL("ftp://pill.link/c/x")), null);
   assert.equal(cardsOrigin({}), null);
   assert.equal(cardsOrigin({ PILL_LINK_CARDS_ORIGIN: "cards.pill.link" }), null);
+});
+
+test("card scopes: only a canonical http(s) origin and an exact card path ever reach the CSP", () => {
+  const hub = "a".repeat(32);
+  const token = "Q2FyZHNBcmVQdWJsaWNMaW5r";
+  const base = `/c/${hub}/${token}`;
+  for (const origin of ["https://cards.pill.link", "http://127.0.0.1:18471", "http://localhost:8080", "https://[::1]:8443", "http://[fe80::1]"]) {
+    assert.equal(cardScope(origin, base), `${origin}${base}/`, origin);
+  }
+  for (const origin of [
+    "",
+    "cards.pill.link",
+    "ftp://cards.pill.link",
+    "javascript:alert(1)",
+    "https://",
+    "https://cards.pill.link/",
+    "https://cards.pill.link/x",
+    "https://Cards.pill.link",
+    "https://cards.pill.link:",
+    "https://cards.pill.link:0",
+    "https://cards.pill.link:65536",
+    "https://cards.pill.link:123456",
+    "https://cards.pill.link:80a",
+    "https://user@cards.pill.link",
+    "https://cards.pill.link; script-src *",
+    "https://cards.pill.link;",
+    "https://cards.pill.link 'unsafe-eval'",
+    "https://cards.pill.link\r\nx-evil: 1",
+    "https://cards.pill.link\u0000",
+    "https://cards..pill.link",
+    "https://-cards.pill.link",
+    "https://cards.pill.link?x",
+    "https://cards.pill.link#x",
+    "https://*.pill.link",
+    "https://[]",
+    "https://[::1",
+    "https://[::G]",
+    " https://cards.pill.link",
+    "https://cards.pill.link ",
+  ]) {
+    assert.equal(cardScope(origin, base), null, JSON.stringify(origin));
+    assert.match(cardCsp("https://app.pill.link", origin, base), /; connect-src 'none'; /, JSON.stringify(origin));
+  }
+  for (const bad of [
+    "",
+    "/",
+    `/c/${hub}`,
+    `/c/${hub}/`,
+    `${base}/`,
+    `${base}/action`,
+    `/c/${hub}/short`,
+    `${base};x`,
+    `${base} x`,
+    `/c/${"A".repeat(32)}/${token}`,
+    `/x/${hub}/${token}`,
+    `c/${hub}/${token}`,
+  ]) {
+    assert.equal(cardScope("https://cards.pill.link", bad), null, JSON.stringify(bad));
+  }
+  assert.equal(cardScope(null, base), null);
+  assert.equal(cardScope(undefined, base), null);
 });
 
 test("no-store: POSTs, unlocks, cookies, marked answers and errors; else the hub's Cache-Control passes", () => {

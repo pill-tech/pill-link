@@ -49,6 +49,7 @@ import {
   MAX_CARD_RESPONSE,
   asGuardRecord,
   busyPage,
+  CARD_ORIGIN_HEADER,
   cardAnswerHeaders,
   cardError,
   decodeAnswerHead,
@@ -555,8 +556,10 @@ type CardStream = {
   drainTimer: ReturnType<typeof setTimeout> | undefined;
   /** The card's whole life (CARD_LIFETIME_MS). */
   lifeTimer: ReturnType<typeof setTimeout> | undefined;
-  /** `/c/<hub_id>/<token>`: the only path the hub's cookies may be set for. */
+  /** `/c/<hub_id>/<token>`: the only path the hub's cookies may be set for, and the card its CSP names. */
   cookieBase: string;
+  /** The origin the card is served at (the Worker's {@link CARD_ORIGIN_HEADER}), for its CSP; null: `connect-src 'none'`. */
+  servedAt: string | null;
   /** HEAD, 204, 205, 304: whatever body the hub sends is dropped. */
   bodyless: boolean;
   controller: ReadableStreamDefaultController<Uint8Array> | null;
@@ -1982,6 +1985,7 @@ export class HubRelay extends DurableObject<Env> {
       drainTimer: undefined,
       lifeTimer: undefined,
       cookieBase: `/c/${hub.att.id}/${head.token}`,
+      servedAt: request.headers.get(CARD_ORIGIN_HEADER),
       bodyless: false,
       controller: null,
       queue: [],
@@ -2214,7 +2218,7 @@ export class HubRelay extends DurableObject<Env> {
     }
     if (card.headTimer !== undefined) clearTimeout(card.headTimer);
     card.headTimer = undefined;
-    const headers = cardAnswerHeaders(this.env, card.facts, status, filtered);
+    const headers = cardAnswerHeaders(this.env, card.facts, status, filtered, card.servedAt, card.cookieBase);
     const answer = card.answer;
     card.answer = null;
     if (isBodyless(card.facts.method, status)) {

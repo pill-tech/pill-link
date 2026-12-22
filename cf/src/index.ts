@@ -51,6 +51,8 @@ import {
   cardRequestHeaders,
   CARD_LIMITER_RETRY_AFTER_S,
   cardsEnabled,
+  CARD_ORIGIN_HEADER,
+  cardServedOrigin,
   cardsOrigin,
   encodeCardEnvelope,
   encodeRequestHead,
@@ -246,6 +248,10 @@ async function card(request: Request, env: WorkerEnv, url: URL): Promise<Respons
   const headers = new Headers({ "Content-Type": "application/octet-stream" });
   const address = request.headers.get("CF-Connecting-IP");
   if (address) headers.set("CF-Connecting-IP", address);
+  // Where the card is served, for its CSP's connect-src: configured, or this request's own URL; never a header of the
+  // caller's (the request handed on is a fresh one).
+  const servedAt = cardServedOrigin(env, url);
+  if (servedAt) headers.set(CARD_ORIGIN_HEADER, servedAt);
   const forward = new Request(`https://do${CARD_PREFIX}${target.hubId}`, {
     method: "POST",
     headers,

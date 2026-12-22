@@ -17,10 +17,10 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header}
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use pill_link_protocol::card::{
-    BUSY_PAGE, CacheFacts, CardAuth, CardRequestHead, CardResponseHead, CardSubpath, LOCKED_PAGE, MAX_CARD_BODY,
-    MAX_CARD_HEAD, MAX_CARD_HEADER_VALUE, MAX_CARD_QUERY, MAX_CARD_RESPONSE, MAX_SET_COOKIES, OFFLINE_PAGE,
-    allow_header, card_auth, card_csp, card_path, is_plain_length, is_private, method_allowed, must_not_store,
-    parse_card_path, request_header_forwarded, response_header_allowed, rewrite_set_cookie,
+    BUSY_PAGE, CacheFacts, CardAuth, CardRequestHead, CardResponseHead, CardScope, CardSubpath, LOCKED_PAGE,
+    MAX_CARD_BODY, MAX_CARD_HEAD, MAX_CARD_HEADER_VALUE, MAX_CARD_QUERY, MAX_CARD_RESPONSE, MAX_SET_COOKIES,
+    OFFLINE_PAGE, allow_header, card_auth, card_csp, card_path, is_plain_length, is_private, method_allowed,
+    must_not_store, parse_card_path, request_header_forwarded, response_header_allowed, rewrite_set_cookie,
 };
 use pill_link_protocol::frame::data_cost;
 use pill_link_protocol::{Frame, HubId, close};
@@ -31,8 +31,10 @@ use crate::metrics::Metrics;
 use crate::relay::{DeviceOut, Grant, HubHandle, OpenError, Relay};
 
 /// The card security headers, on every card answer (the relay's own too).
-fn card_headers(relay: &Relay, headers: &mut HeaderMap) {
-    let csp = card_csp(relay.config.app_origin().as_deref());
+/// `scope` is the card a hub's answer is for, where its scripts may connect
+/// (`None` on the relay's own pages: `connect-src 'none'`).
+fn card_headers(relay: &Relay, headers: &mut HeaderMap, scope: Option<&CardScope>) {
+    let csp = card_csp(relay.config.app_origin().as_deref(), scope);
     if let Ok(csp) = HeaderValue::from_str(&csp) {
         headers.insert(header::CONTENT_SECURITY_POLICY, csp);
     }
@@ -50,7 +52,7 @@ fn own(relay: &Relay, status: StatusCode, body: &'static str, html: bool) -> Res
         "text/plain; charset=utf-8"
     };
     let mut response = (status, [(header::CONTENT_TYPE, kind)], body).into_response();
-    card_headers(relay, response.headers_mut());
+    card_headers(relay, response.headers_mut(), None);
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -196,7 +198,7 @@ pub(crate) async fn card(
         token: card.token.to_owned(),
         path: card.subpath.to_owned(),
         query: query.to_owned(),
-        origin: served_at,
+        origin: served_at.clone(),
         headers,
     };
     let Ok(head) = serde_json::to_vec(&head) else {
@@ -354,7 +356,9 @@ pub(crate) async fn card(
             }
         }
     }
-    card_headers(&relay, out);
+    // Only ever the origin this relay serves the card at (its cards origin,
+    // or its own canonical origin), never one read from the request.
+    card_headers(&relay, out, CardScope::new(&served_at, &base).as_ref());
     if must_not_store(CacheFacts {
         post,
         unlock,

@@ -232,6 +232,23 @@ export function cardsOrigin(env: {
   return origin;
 }
 
+/**
+ * The Worker → hub object header naming the origin a card is served at (for its CSP): set by the Worker on the fresh
+ * request it builds, never copied from a caller's.
+ */
+export const CARD_ORIGIN_HEADER = "X-Pill-Card-Origin";
+
+/**
+ * The origin a card request is served at: the cards origin when one is set, else (cards on the relay's own origin,
+ * opted in) the request URL's own `http:`/`https:` origin, canonical; null otherwise.
+ */
+export function cardServedOrigin(env: Parameters<typeof cardsOrigin>[0], url: URL): string | null {
+  const cards = cardsOrigin(env);
+  if (cards) return canonicalOrigin(cards, false);
+  if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+  return canonicalOrigin(url.origin, false);
+}
+
 /** What decides whether this relay serves cards at all. */
 export interface CardsGateEnv {
   PILL_LINK_CARDS_ORIGIN?: string;
@@ -269,22 +286,74 @@ function appOrigin(appUrl: string | undefined): string | null {
   }
 }
 
+const LABEL = /^(?!-)[a-z0-9-]{1,63}(?<!-)$/;
+const CARD_BASE = /^\/c\/([^/]*)\/([^/]*)$/;
+
+/** Whether `origin` is a canonical `http(s)://host[:port]` origin, safe inside a CSP source list. */
+function isCspOrigin(origin: string): boolean {
+  const scheme = /^https?:\/\//.exec(origin);
+  if (!scheme) return false;
+  const authority = origin.slice(scheme[0].length);
+  let port: string;
+  if (authority.startsWith("[")) {
+    const close = authority.indexOf("]");
+    if (close < 0 || !/^[0-9a-f:.]+$/.test(authority.slice(1, close))) return false;
+    port = authority.slice(close + 1);
+  } else {
+    const colon = authority.indexOf(":");
+    const host = colon < 0 ? authority : authority.slice(0, colon);
+    port = colon < 0 ? "" : authority.slice(colon);
+    if (host.length === 0 || host.length > 253 || !host.split(".").every((label) => LABEL.test(label))) return false;
+  }
+  if (port === "") return true;
+  if (!/^:[0-9]{1,5}$/.test(port)) return false;
+  const n = Number(port.slice(1));
+  return n >= 1 && n <= 65_535;
+}
+
+/**
+ * Where one card's own scripts may `fetch`: `{origin}/c/<hub_id>/<token>/`, the origin the card is served at and the
+ * card's path, or null when either is not exactly that shape (nothing from outside the grammar ever reaches a header).
+ * A sandboxed card (no `allow-same-origin`) runs in an opaque origin, which `'self'` never matches in WebKit, so the
+ * card's own URL is named; the trailing `/` keeps it to this card (`/action`, `/unlock`, `/assets/…`), never another
+ * card on a shared cards origin. As `CardScope` in crates/protocol/src/card.rs.
+ */
+export function cardScope(origin: string | null | undefined, base: string | null | undefined): string | null {
+  if (typeof origin !== "string" || typeof base !== "string" || !isCspOrigin(origin)) return null;
+  const parts = CARD_BASE.exec(base);
+  if (!parts || !isHubId(parts[1]!) || !TOKEN.test(parts[2]!)) return null;
+  return `${origin}${base}/`;
+}
+
 /**
  * The card CSP: scripts run sandboxed in an opaque origin (no
  * `allow-same-origin`), so a card can never read the relay's or the app's
  * storage, wherever it is served; only the relay itself and the Pill app may
- * frame it.
+ * frame it. A hub's answer names its card's {@link cardScope} (the card's
+ * origin and path) in `connect-src` (WebKit matches `'self'` for a sandboxed card's subresources, never for its
+ * `fetch`); the relay's own pages
+ * (no scripts), and anything without a well-formed origin and card path,
+ * get `connect-src 'none'`.
  */
-export function cardCsp(appUrl: string | undefined): string {
+export function cardCsp(appUrl: string | undefined, cardOrigin: string | null = null, cardBase: string | null = null): string {
   const app = appOrigin(appUrl);
   const ancestors = app ? `'self' ${app}` : "'self'";
-  return `sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; frame-ancestors ${ancestors}; base-uri 'none'`;
+  const connect = cardScope(cardOrigin, cardBase) ?? "'none'";
+  return `sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src ${connect}; frame-ancestors ${ancestors}; base-uri 'none'`;
 }
 
-/** Headers on every card answer, the relay's own included. No X-Frame-Options: frame-ancestors decides. */
-export function cardSecurityHeaders(env: { PILL_LINK_APP_URL?: string }): Record<string, string> {
+/**
+ * Headers on every card answer, the relay's own included. No X-Frame-Options: frame-ancestors decides. `cardOrigin`
+ * and `cardBase` (`/c/<hub_id>/<token>`) only on a hub's answer: where the card is served, never read from the
+ * request's headers.
+ */
+export function cardSecurityHeaders(
+  env: { PILL_LINK_APP_URL?: string },
+  cardOrigin: string | null = null,
+  cardBase: string | null = null,
+): Record<string, string> {
   return {
-    "Content-Security-Policy": cardCsp(env.PILL_LINK_APP_URL),
+    "Content-Security-Policy": cardCsp(env.PILL_LINK_APP_URL, cardOrigin, cardBase),
     "Referrer-Policy": "no-referrer",
     "X-Robots-Tag": "noindex, nofollow",
     "X-Content-Type-Options": "nosniff",
@@ -421,13 +490,16 @@ export function filterAnswerHeaders(pairs: readonly (readonly [string, string])[
 
 /**
  * The headers a card answer goes out with: the hub's (filtered), the card
- * security headers, and `no-store` when the rules say so.
+ * security headers (for the card at `cardBase`, served at `cardOrigin`), and
+ * `no-store` when the rules say so.
  */
 export function cardAnswerHeaders(
   env: { PILL_LINK_APP_URL?: string },
   request: CardRequestFacts,
   status: number,
   filtered: FilteredAnswer,
+  cardOrigin: string | null = null,
+  cardBase: string | null = null,
 ): Headers {
   const out = new Headers();
   for (const [name, value] of filtered.headers) {
@@ -437,7 +509,7 @@ export function cardAnswerHeaders(
       // A value the runtime refuses: dropped, as an invalid one.
     }
   }
-  for (const [name, value] of Object.entries(cardSecurityHeaders(env))) out.set(name, value);
+  for (const [name, value] of Object.entries(cardSecurityHeaders(env, cardOrigin, cardBase))) out.set(name, value);
   if (cardNoStore(request, status, filtered.marked)) out.set("Cache-Control", "no-store");
   return out;
 }
