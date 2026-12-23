@@ -34,7 +34,7 @@ and never a redirect (Apple's and Google's verifiers follow none):
 
 | Path | What |
 | --- | --- |
-| `/.well-known/apple-app-site-association` | iOS Universal Links: `/pair/*` (iOS 13+ `components` and the older `paths`) for each id in `APPLE_APP_IDS` (comma-separated `TEAMID.bundle.id`; unset: `35599S6N6U.dev.pill.app`) |
+| `/.well-known/apple-app-site-association` | iOS Universal Links: `/pair/*` (iOS 13+ `components` and the older `paths`) for each id in `APPLE_APP_IDS` (comma-separated `TEAMID.bundle.id`; unset: `3GZZD2DPDP.dev.pill.app`) |
 | `/.well-known/assetlinks.json` | Android App Links: `dev.pill.app` with `delegate_permission/common.handle_all_urls`, for each SHA-256 signing fingerprint in `ANDROID_APP_LINK_SHA256_FINGERPRINTS` (comma-separated, `AB:CD:…` or 64 bare hex digits); unset: `[]` |
 
 Malformed entries in either setting are left out, never served. With Play App Signing, the

@@ -54,9 +54,9 @@ test("AASA: 200 JSON, an hour's public cache, the Pill app claiming /pair/* (com
       apps: [],
       details: [
         {
-          appIDs: ["35599S6N6U.dev.pill.app"],
+          appIDs: ["3GZZD2DPDP.dev.pill.app"],
           components: [{ "/": "/pair/*" }],
-          appID: "35599S6N6U.dev.pill.app",
+          appID: "3GZZD2DPDP.dev.pill.app",
           paths: ["/pair/*"],
         },
       ],
@@ -81,10 +81,10 @@ test("AASA: APPLE_APP_IDS overrides the default, one detail per id, malformed an
 });
 
 test("AASA: a blank APPLE_APP_IDS keeps the default; all-malformed serves no details rather than a guess", () => {
-  assert.deepEqual(wk.appleAppIds({}), ["35599S6N6U.dev.pill.app"]);
-  assert.deepEqual(wk.appleAppIds({ APPLE_APP_IDS: "" }), ["35599S6N6U.dev.pill.app"]);
-  assert.deepEqual(wk.appleAppIds({ APPLE_APP_IDS: " , ," }), ["35599S6N6U.dev.pill.app"]);
-  assert.deepEqual(wk.appleAppIds({ APPLE_APP_IDS: "dev.pill.app,35599S6N6U" }), []);
+  assert.deepEqual(wk.appleAppIds({}), ["3GZZD2DPDP.dev.pill.app"]);
+  assert.deepEqual(wk.appleAppIds({ APPLE_APP_IDS: "" }), ["3GZZD2DPDP.dev.pill.app"]);
+  assert.deepEqual(wk.appleAppIds({ APPLE_APP_IDS: " , ," }), ["3GZZD2DPDP.dev.pill.app"]);
+  assert.deepEqual(wk.appleAppIds({ APPLE_APP_IDS: "dev.pill.app,3GZZD2DPDP" }), []);
 });
 
 test("assetlinks: [] when no fingerprint is configured (unset, blank, or only malformed)", async () => {

@@ -111,7 +111,7 @@ simple = { limit = 60, period = 60 }
 # App links (src/well_known.ts, cf/README.md "App links"): optional vars.
 #   APPLE_APP_IDS                         comma-separated TEAMID.bundle ids for
 #                                         apple-app-site-association (default
-#                                         35599S6N6U.dev.pill.app)
+#                                         3GZZD2DPDP.dev.pill.app)
 #   ANDROID_APP_LINK_SHA256_FINGERPRINTS  comma-separated SHA-256 signing cert
 #                                         fingerprints for assetlinks.json
 #                                         (unset: it serves [])

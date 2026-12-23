@@ -13,8 +13,8 @@ import { json } from "./http.ts";
 export const AASA_PATH = "/.well-known/apple-app-site-association";
 export const ASSETLINKS_PATH = "/.well-known/assetlinks.json";
 
-/** The Pill iOS app: team 35599S6N6U, bundle dev.pill.app. */
-export const DEFAULT_APPLE_APP_IDS = ["35599S6N6U.dev.pill.app"] as const;
+/** The Pill iOS app: team 3GZZD2DPDP, bundle dev.pill.app. */
+export const DEFAULT_APPLE_APP_IDS = ["3GZZD2DPDP.dev.pill.app"] as const;
 /** The Pill Android app's package name. */
 export const ANDROID_PACKAGE = "dev.pill.app";
 /** The paths the apps claim: pairing links, and nothing else. */
