@@ -148,6 +148,10 @@ PILL_LINK_APP_URL = "https://app.pill.link"
 # Where /secret/{hub_id} sends browsers: the isolated secret-intake origin
 # (Cloudflare Pages `pill-secrets`, https://secrets.pill.link).
 PILL_LINK_SECRETS_URL = "https://secrets.pill.link"
+# Android App Links (/.well-known/assetlinks.json, src/well_known.ts):
+# Google Play App Signing certificate SHA-256 (Play Store installs) and
+# Pill upload key SHA-256 (release APKs installed outside Play).
+ANDROID_APP_LINK_SHA256_FINGERPRINTS = "99:C3:3B:6A:4E:22:79:B9:46:E4:36:10:CA:B8:95:73:25:EA:5A:EA:7B:9A:73:67:47:BD:12:AE:4A:25:4E:A8,93:22:6D:40:A9:A5:21:18:91:4E:73:02:95:D9:D0:43:03:4D:59:00:39:A4:E0:74:7F:A2:5D:24:4F:BF:0F:6F"
 # Where card links are served. Production needs one before cards are on:
 # without it any hub's pages and forms appear on pill.link itself, the domain
 # every pairing link uses. A subdomain is still same-site with pill.link and

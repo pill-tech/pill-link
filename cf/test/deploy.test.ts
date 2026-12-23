@@ -11,6 +11,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import { redirectBase } from "../src/http.ts";
+import { androidFingerprints } from "../src/well_known.ts";
 
 type Table = Map<string, string>;
 type Toml = { tables: Map<string, Table>; arrays: Map<string, Table[]> };
@@ -59,6 +60,7 @@ test("the top level is a self-hosted relay: workers.dev, no route, no pill.link 
   const vars = toml.tables.get("vars")!;
   assert.equal(vars.has("PILL_LINK_PUBLIC_URL"), false, "unset: the relay uses its own workers.dev origin");
   assert.equal(unquote(vars.get("PILL_LINK_APP_URL")), "https://app.pill.link");
+  assert.equal(vars.has("ANDROID_APP_LINK_SHA256_FINGERPRINTS"), false, "unset: self-hosted relays serve [] by default");
   assert.equal(toml.arrays.has("analytics_engine_datasets"), false, "self-hosted relays write no metrics by default");
   const source = readFileSync(new URL("../wrangler.toml", import.meta.url), "utf8");
   const uncommented = source.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
@@ -76,6 +78,13 @@ test("[env.production] is pill.link: its custom domain, its origin, its Worker n
   assert.equal(unquote(vars.get("PILL_LINK_PUBLIC_URL")), "https://pill.link");
   assert.equal(unquote(vars.get("PILL_LINK_APP_URL")), "https://app.pill.link");
   assert.equal(unquote(vars.get("PILL_LINK_SECRETS_URL")), "https://secrets.pill.link");
+  assert.deepEqual(
+    androidFingerprints({ ANDROID_APP_LINK_SHA256_FINGERPRINTS: unquote(vars.get("ANDROID_APP_LINK_SHA256_FINGERPRINTS")) }),
+    [
+      "99:C3:3B:6A:4E:22:79:B9:46:E4:36:10:CA:B8:95:73:25:EA:5A:EA:7B:9A:73:67:47:BD:12:AE:4A:25:4E:A8",
+      "93:22:6D:40:A9:A5:21:18:91:4E:73:02:95:D9:D0:43:03:4D:59:00:39:A4:E0:74:7F:A2:5D:24:4F:BF:0F:6F",
+    ],
+  );
   const envs = [...toml.tables.keys(), ...toml.arrays.keys()]
     .filter((k) => k.startsWith("env."))
     .map((k) => k.split(".")[1]);
