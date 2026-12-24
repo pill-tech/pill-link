@@ -219,8 +219,8 @@ the secret form, whatever the port, **fails closed**: `/d/…` is a 404 everywhe
 the relay's own origin. Cloudflare delivers a hostname's other HTTPS ports (`:8443`, `:2053`) to the
 Worker too: a downloads or cards origin with no port of its own is held to its routes on all of them.
 
-pill.link's is `https://dl.pillusercontent.com`, on the same Worker and objects, turned on in two
-deploys ([below](#pilllink)).
+pill.link's is `https://dl.pillusercontent.com`, on the same Worker and objects, with the redirect on
+for now ([below](#pilllink)).
 
 The Worker limits downloads per address with cards (`CARD_LIMITER`, before the hub id is read; no
 binding of its own; a redirect and the download it leads to count one each), refuses anything else
@@ -457,20 +457,24 @@ it on, browsers report failed URLs, hub ids included, to Cloudflare, and keep th
 7 days even after it is turned off): `curl -sI https://pill.link/healthz` (and the staging origin)
 must show neither a `nel` nor a `report-to` header. `test/config.test.ts` cannot see zone settings.
 
-Downloads move to `dl.pillusercontent.com` in two deploys, so that `pill.link/d/…` never leads to a
-host that does not answer yet (a new custom domain takes a while to get its certificate):
+Downloads are served at `dl.pillusercontent.com`: `[env.production.vars]` sets
+`PILL_LINK_DOWNLOADS_ORIGIN = "https://dl.pillusercontent.com"` and
+`PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN = "1"`. That host answers `/d/…` and `/healthz` only, and
+`https://pill.link/d/…`, which v1.0.0 hubs hand out, is a 307 to it. After a deploy, or a change to
+the `pillusercontent.com` zone, check:
 
-1. Deploy `wrangler.toml` as it is: the route is there, the two settings are commented out, and
-   `pill.link/d/…` serves downloads as before. Then check, before going on:
-   - `curl -sSI https://dl.pillusercontent.com/healthz` is a 200 over a valid certificate;
-   - the `pillusercontent.com` zone has **Network Error Logging off** (a download link's secret is its
-     path, which a report would carry): that answer has neither a `nel` nor a `report-to` header;
-   - the zone has **Always Use HTTPS on**: `curl -sSI http://dl.pillusercontent.com/healthz` is a 301
-     to `https://`.
-2. Uncomment `PILL_LINK_DOWNLOADS_ORIGIN` and `PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN` in
-   `[env.production.vars]` and deploy again. Do not leave long between the two: until this one,
-   `dl.pillusercontent.com` answers every route `pill.link` does. Then `https://dl.pillusercontent.com/`
-   is a 404, and `https://pill.link/d/…`, which v1.0.0 hubs hand out, a 307.
+- `curl -sSI https://dl.pillusercontent.com/healthz` is a 200 over a valid certificate;
+- the zone has **Network Error Logging off** (a download link's secret is its path, which a report
+  would carry): that answer has neither a `nel` nor a `report-to` header;
+- the zone has **Always Use HTTPS on**: `curl -sSI http://dl.pillusercontent.com/healthz` is a 301 to
+  `https://`;
+- `curl -sSI https://dl.pillusercontent.com/` is a 404.
 
 Once v1.0.1, which links to the downloads origin itself, has soaked on Stable, remove
-`PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN` and deploy: `pill.link/d/…` is a 404.
+`PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN` and deploy: `pill.link/d/…` is then a 404.
+
+To move a relay to a new downloads domain, use two deploys, so that `/d/…` never leads to a host that
+does not answer yet (a new custom domain takes a while to get its certificate): first add only its
+route, deploy and make the first three checks above on it, then set the two settings and deploy
+again. Do not leave long between the two: until the second, the new host answers every route the
+relay's own does.
