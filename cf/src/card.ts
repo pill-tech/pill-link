@@ -282,7 +282,7 @@ export function maxCardsPerHub(maxStreams: number): number {
 // ------------------------------------------------------------ answers
 
 /** The origin of the Pill app URL, which alone may frame a card, or null. */
-function appOrigin(appUrl: string | undefined): string | null {
+export function appOrigin(appUrl: string | undefined): string | null {
   const base = redirectBase(appUrl);
   if (!base) return null;
   try {

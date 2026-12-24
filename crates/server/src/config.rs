@@ -164,6 +164,18 @@ pub struct Config {
     /// and that origin answers nothing but cards and `/healthz`. When unset,
     /// cards are served on the relay's own origin (always sandboxed).
     pub cards_origin: Option<String>,
+    /// The origin downloads are served on (`https://dl.example.com`), on a
+    /// host of its own: never the relay's, the app's or the cards origin's.
+    /// When set, that origin answers nothing but downloads and `/healthz`,
+    /// and the relay's own serves none (see
+    /// `downloads_redirect_relay_origin`). When unset, downloads are served
+    /// on the relay's own origin.
+    pub downloads_origin: Option<String>,
+    /// With a downloads origin set, answers a download asked for on any other
+    /// host with a 307 there (`PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN`),
+    /// for links handed out before it was set. Off by default: a 404. Either
+    /// way the hub is never asked.
+    pub downloads_redirect_relay_origin: bool,
     /// This relay's public origin, such as `https://pill.link`. Hubs sign
     /// it into their proof of key, so a proof made for one relay is no good
     /// at another; it is also used for the links the relay hands out.
@@ -225,6 +237,8 @@ impl Default for Config {
             app_url: None,
             secrets_url: None,
             cards_origin: None,
+            downloads_origin: None,
+            downloads_redirect_relay_origin: false,
             public_url: None,
             shutdown_grace: Duration::from_secs(10),
             hsts_include_subdomains: false,
@@ -259,6 +273,8 @@ impl fmt::Debug for Config {
             .field("app_url", &self.app_url)
             .field("secrets_url", &self.secrets_url)
             .field("cards_origin", &self.cards_origin)
+            .field("downloads_origin", &self.downloads_origin)
+            .field("downloads_redirect_relay_origin", &self.downloads_redirect_relay_origin)
             .field("rate_card", &self.rate_card)
             .field("max_download_bytes", &self.max_download_bytes)
             .field("public_url", &self.public_url)
@@ -268,6 +284,11 @@ impl fmt::Debug for Config {
             .field("push", &self.push.as_ref().map(|_| "<dispatcher>"))
             .finish_non_exhaustive()
     }
+}
+
+/// The authority (`host[:port]`) of a canonical origin.
+pub(crate) fn authority(origin: &str) -> &str {
+    origin.split_once("://").map_or(origin, |(_, rest)| rest)
 }
 
 impl Config {
@@ -478,6 +499,20 @@ impl Config {
         c.app_url = get("PILL_LINK_APP_URL").map(|u| u.trim_end_matches('/').to_owned());
         c.secrets_url = get("PILL_LINK_SECRETS_URL").map(|u| u.trim_end_matches('/').to_owned());
         c.cards_origin = get("PILL_LINK_CARDS_ORIGIN").map(|u| u.trim_end_matches('/').to_owned());
+        c.downloads_origin = get("PILL_LINK_DOWNLOADS_ORIGIN").map(|u| u.trim_end_matches('/').to_owned());
+        if let Some(value) = get("PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN") {
+            // On for exactly what turns it on at the Worker; anything unclear
+            // is refused rather than taken for off.
+            c.downloads_redirect_relay_origin = match value.to_ascii_lowercase().as_str() {
+                "1" | "true" => true,
+                "0" | "false" => false,
+                _ => {
+                    return Err(format!(
+                        "PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN: expected 1 or 0, got {value:?}"
+                    ));
+                }
+            };
+        }
         c.public_url = get("PILL_LINK_PUBLIC_URL").map(|u| u.trim_end_matches('/').to_owned());
         if let Some(value) = get("PILL_LINK_HSTS_INCLUDE_SUBDOMAINS") {
             c.hsts_include_subdomains = match value.to_ascii_lowercase().as_str() {
@@ -623,6 +658,28 @@ impl Config {
                 return Err("PILL_LINK_CARDS_ORIGIN must not be the relay's own origin".into());
             }
         }
+        if let Some(url) = &self.downloads_origin {
+            let origin = parse_origin(url).map_err(|e| {
+                format!("PILL_LINK_DOWNLOADS_ORIGIN must be an origin like https://dl.example.com: {e}")
+            })?;
+            // By host, whatever the scheme: routes are kept apart by host, so
+            // http://pill.link would take https://pill.link's routes away.
+            if authority(&origin) == authority(&self.auth_origin(self.listen)) {
+                return Err("PILL_LINK_DOWNLOADS_ORIGIN must not be the relay's own origin".into());
+            }
+            if self
+                .app_origin()
+                .is_some_and(|app| authority(&app) == authority(&origin))
+            {
+                return Err("PILL_LINK_DOWNLOADS_ORIGIN must not be the Pill app's origin".into());
+            }
+            if self
+                .cards_origin()
+                .is_some_and(|cards| authority(&cards) == authority(&origin))
+            {
+                return Err("PILL_LINK_DOWNLOADS_ORIGIN must not be the cards origin".into());
+            }
+        }
         match &self.public_url {
             Some(url) => {
                 parse_origin(url)
@@ -659,6 +716,11 @@ impl Config {
     /// The canonical cards origin, if one is set.
     pub fn cards_origin(&self) -> Option<String> {
         self.cards_origin.as_deref().and_then(|u| parse_origin(u).ok())
+    }
+
+    /// The canonical downloads origin, if one is set.
+    pub fn downloads_origin(&self) -> Option<String> {
+        self.downloads_origin.as_deref().and_then(|u| parse_origin(u).ok())
     }
 
     /// The origin of the Pill app URL, which may frame cards.
@@ -750,6 +812,8 @@ mod tests {
             ("PILL_LINK_RATE_SECRET", "7/3"),
             ("PILL_LINK_RATE_CARD", "9/4"),
             ("PILL_LINK_CARDS_ORIGIN", "https://Cards.Example.com/"),
+            ("PILL_LINK_DOWNLOADS_ORIGIN", "https://DL.Example.net:443/"),
+            ("PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN", "1"),
             ("PILL_LINK_MAX_DOWNLOAD_BYTES", "1048576"),
             ("PILL_LINK_DOWNLOAD_LIFETIME_SECS", "3600"),
         ])
@@ -772,6 +836,10 @@ mod tests {
         };
         assert_eq!(one.cards_per_hub(), 1);
         assert_eq!(c.cards_origin().as_deref(), Some("https://cards.example.com"));
+        assert_eq!(c.downloads_origin().as_deref(), Some("https://dl.example.net"));
+        assert!(c.downloads_redirect_relay_origin);
+        assert_eq!(Config::default().downloads_origin(), None);
+        assert!(!Config::default().downloads_redirect_relay_origin);
         assert_eq!(c.app_origin().as_deref(), Some("https://app.example.com"));
         assert_eq!(c.listen, "127.0.0.1:9000".parse().unwrap());
         assert_eq!(c.max_frame, 32768);
@@ -885,6 +953,77 @@ mod tests {
         assert!(from(&[("PILL_LINK_METRICS_TOKEN", "short")]).is_err());
         assert!(from(&[("PILL_LINK_APP_URL", "javascript:alert(1)")]).is_err());
         assert!(from(&[("PILL_LINK_LISTEN", "nowhere")]).is_err());
+    }
+
+    #[test]
+    fn the_downloads_origin_is_an_origin_of_its_own() {
+        let with = |origin: &str, extra: &[(&str, &str)]| {
+            let mut vars = vec![
+                ("PILL_LINK_LISTEN", "127.0.0.1:9000"),
+                ("PILL_LINK_DOWNLOADS_ORIGIN", origin),
+            ];
+            vars.extend_from_slice(extra);
+            from(&vars)
+        };
+        for good in [
+            "https://dl.example.net",
+            "http://localhost:8788",
+            "https://dl.example.net/",
+        ] {
+            assert!(with(good, &[]).is_ok(), "{good}");
+        }
+        for bad in [
+            "dl.example.net",
+            "javascript:alert(1)",
+            "https://",
+            "https://dl.example.net/files",
+            "https://user@dl.example.net",
+            "https://dl.example.net?x=1",
+            "https://dl.example.net/#f",
+            "https://dl.example.net:0",
+        ] {
+            assert!(with(bad, &[]).is_err(), "{bad}");
+        }
+        // Never the relay's own host, the app's or the cards origin's,
+        // whatever the scheme.
+        let public = [
+            ("PILL_LINK_PUBLIC_URL", "https://pill.link"),
+            ("PILL_LINK_APP_URL", "https://app.pill.link/x"),
+            ("PILL_LINK_CARDS_ORIGIN", "https://cards.example.org"),
+        ];
+        for own in [
+            "https://PILL.link/",
+            "http://pill.link",
+            "https://app.pill.link",
+            "http://app.pill.link",
+            "https://Cards.example.org",
+            "http://cards.example.org",
+        ] {
+            assert!(with(own, &public).is_err(), "{own}");
+        }
+        assert!(with("https://dl.pill.link", &public).is_ok());
+        // A loopback relay's own origin is where it listens.
+        assert!(with("http://127.0.0.1:9000", &[]).is_err());
+    }
+
+    #[test]
+    fn the_downloads_redirect_is_1_or_0() {
+        let read = |value: &str| {
+            from(&[
+                ("PILL_LINK_LISTEN", "127.0.0.1:0"),
+                ("PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN", value),
+            ])
+            .map(|c| c.downloads_redirect_relay_origin)
+        };
+        for on in ["1", "true", " TRUE "] {
+            assert_eq!(read(on), Ok(true), "{on}");
+        }
+        for off in ["", "0", "false"] {
+            assert_eq!(read(off), Ok(false), "{off}");
+        }
+        for bad in ["yes", "on", "2"] {
+            assert!(read(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

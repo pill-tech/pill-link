@@ -1,8 +1,10 @@
 //! `/d/{hub_id}/{token}[/{filename}]`: a one-shot file download, answered
 //! by the hub through its relay connection (`docs/protocol.md`,
 //! "Downloads"). Plain HTTP, not end-to-end encrypted, for whoever holds
-//! the link: served on the relay's own origin (never the cards origin,
-//! never redirected), always as an attachment nothing can run.
+//! the link: served on the downloads origin when one is set, else on the
+//! relay's own, always as an attachment nothing can run. With one set, any
+//! other host serves no byte of a download: it answers 307 to the downloads
+//! origin ([`Config::downloads_redirect_relay_origin`]) or 404.
 //!
 //! On the wire it is a card stream (`CardOpen` with a `/d` path), streamed
 //! through the same window, budget and per-hub cap as cards
@@ -11,8 +13,11 @@
 //! [`Config::download_lifetime`].
 //!
 //! The order: the per-address card rate first (before the hub id is read),
-//! the method, the request's shape, the hub, then a stream to the hub.
+//! the method, the request's shape, where it was asked, the hub, then a
+//! stream to the hub. A redirect never reaches the hub, so a one-shot link is
+//! not spent on it.
 //!
+//! [`Config::downloads_redirect_relay_origin`]: crate::Config::downloads_redirect_relay_origin
 //! [`Config::max_download_bytes`]: crate::Config::max_download_bytes
 //! [`Config::download_lifetime`]: crate::Config::download_lifetime
 
@@ -31,7 +36,7 @@ use pill_link_protocol::download::{
 };
 use pill_link_protocol::{HubId, close};
 
-use crate::card::{CardBody, CardSlot, CardState, HeadFailure, Stream, with_retry_after};
+use crate::card::{CardBody, CardSlot, CardState, HeadFailure, Stream, host_is, with_retry_after};
 use crate::http::client_ip;
 use crate::metrics::Metrics;
 use crate::relay::{OpenError, Relay};
@@ -52,9 +57,23 @@ fn own(relay: &Relay, status: StatusCode, body: &'static str) -> Response {
     response
 }
 
-/// A download path the relay does not serve (or the cards host): 404.
+/// A download path the relay does not serve, or a host it serves none on: 404.
 pub(crate) fn not_found(relay: &Relay) -> Response {
     own(relay, StatusCode::NOT_FOUND, "not found\n")
+}
+
+/// 307 to a download on the downloads origin. `downloads` is the configured
+/// origin and `path` a raw path [`parse_download_path`] took, so the target
+/// is never the caller's to choose. No body, and no query (it means nothing
+/// to a download).
+fn redirect(relay: &Relay, downloads: &str, path: &str) -> Response {
+    let Ok(to) = HeaderValue::from_str(&format!("{downloads}{path}")) else {
+        return not_found(relay);
+    };
+    Metrics::inc(&relay.metrics.downloads_redirected_total);
+    let mut response = (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, to)]).into_response();
+    secure(response.headers_mut());
+    response
 }
 
 /// The credit a hub gets toward the relay on a download stream:
@@ -142,13 +161,23 @@ pub(crate) async fn download(
     if parts.uri.query().unwrap_or("").len() > MAX_CARD_QUERY {
         return own(&relay, StatusCode::URI_TOO_LONG, "query too long\n");
     }
+    let served_at = match (&relay.config.downloads_origin, relay.config.downloads_origin()) {
+        (None, _) => relay.origin().to_owned(),
+        (Some(_), Some(downloads)) if host_is(&downloads, &parts.headers) => downloads,
+        (Some(_), Some(downloads)) if relay.config.downloads_redirect_relay_origin => {
+            return redirect(&relay, &downloads, parts.uri.path());
+        }
+        // Set, but not here (or unusable, which `Config::validate` refuses):
+        // never a file from the relay's own origin.
+        (Some(_), _) => return not_found(&relay),
+    };
     let is_head = parts.method == axum::http::Method::HEAD;
     let head = CardRequestHead {
         method: method.to_owned(),
         token: target.token.to_owned(),
         path: target.subpath(),
         query: String::new(),
-        origin: relay.origin().to_owned(),
+        origin: served_at,
         headers: forwarded_headers(&parts.headers),
     };
     let Ok(head) = serde_json::to_vec(&head) else {

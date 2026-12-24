@@ -58,6 +58,10 @@ SETTINGS (environment):
     PILL_LINK_RATE_SECRET            secret links opened, per minute[/burst] per address (default 60/20)
     PILL_LINK_RATE_STREAM_OPEN       per minute[/burst] per address per hub, 10x per hub (default 600/120)
     PILL_LINK_RATE_PUSH              per minute[/burst] per address, and per hub (default 120/30)
+    PILL_LINK_DOWNLOADS_ORIGIN       origin /d/ downloads are served on, and nowhere else, e.g.
+                                     https://dl.example.com (default: this relay's own origin)
+    PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN  1 sends /d/ on this relay's own origin there (307)
+                                     instead of answering 404 (default 0)
     PILL_LINK_MAX_DOWNLOAD_BYTES     largest /d/ download body, 1 MiB to 16 GiB (default 2147483648)
     PILL_LINK_DOWNLOAD_LIFETIME_SECS longest a /d/ download may be open, 60 to 14400 (default 1800)
     PILL_LINK_PUSH_TOPICS            APNs bundle ids a push may name, comma-separated (default dev.pill.app)

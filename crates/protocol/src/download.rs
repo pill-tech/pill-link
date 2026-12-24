@@ -2,7 +2,7 @@
 //! connection.
 //!
 //! `https://<relay>/d/<hub_id>/<token>[/<filename>]` is a link a program or
-//! a browser fetches with no cookies (`curl -O`, `wget`, a cloud simulator
+//! a browser fetches with no cookies (`curl -fLO`, `wget`, a cloud simulator
 //! pulling an `.ipa`). It is served on the relay's own origin, never on the
 //! cards origin, and always as an attachment that nothing can run: the
 //! relay forces [`DOWNLOAD_CSP`], `nosniff`, `private, no-store`, a

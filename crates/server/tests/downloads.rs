@@ -2,8 +2,8 @@
 //! passed to a hub that dialed with `?downloads=1` over a card stream and
 //! streamed back (`docs/protocol.md`, "Downloads"), in parity with the
 //! Cloudflare relay (cf/test/download*.test.ts): routing and refusals that
-//! never wake the hub, the opt-in apart from cards, the relay's own origin
-//! (never the cards origin), the non-executable attachment headers, a body
+//! never wake the hub, the opt-in apart from cards, where they are served
+//! (the downloads origin, else the relay's own), the non-executable attachment headers, a body
 //! past a card's 64 MiB cap streamed under the window, the download cap on
 //! declared and streamed bytes, HEAD, the lifetime, and cleanup.
 
@@ -437,6 +437,282 @@ async fn downloads_stay_on_the_relays_own_origin_with_a_cards_origin_set() {
     assert_eq!(status, 404);
     assert!(!head.contains("form-action 'none'"), "{head}");
     assert_eq!(seen.requests.load(Ordering::SeqCst), 1);
+}
+
+const DL: (&str, &str) = ("Host", "dl.example.net");
+
+/// What only the relay's own host answers.
+fn relay_paths(identity: &HubIdentity) -> Vec<String> {
+    let hub = identity.hub_id();
+    vec![
+        "/".to_owned(),
+        "/metrics".to_owned(),
+        format!("/pair/{hub}"),
+        format!("/secret/{hub}"),
+        format!("/v1/hub/{hub}/status"),
+        "/v1/hub/connect".to_owned(),
+        format!("/v1/hub/connect/{hub}"),
+        format!("/v1/tunnel/{hub}"),
+        "/v1/push/send".to_owned(),
+        "/dx".to_owned(),
+    ]
+}
+
+/// The download headers on a 307, which alone may carry a `location`.
+fn assert_redirect(status: u16, head: &str, body: &[u8], to: &str) {
+    assert_eq!(status, 307, "{head}");
+    // `head` is lower case.
+    let to = to.to_ascii_lowercase();
+    assert_eq!(header(head, "location"), Some(to.as_str()), "{head}");
+    assert_download_headers(&head.replacen("location:", "to:", 1));
+    assert!(body.is_empty(), "not one byte");
+}
+
+/// A well-formed download asked at `host` is a bare 404.
+async fn assert_no_downloads(relay: &RunningRelay, identity: &HubIdentity, host: &[(&str, &str)]) {
+    for method in ["GET", "HEAD"] {
+        for rest in ["", "/Pill%20Setup.dmg", "/app.zip?cb=1"] {
+            let (status, head, _) = http(relay.addr(), method, &link(identity, rest), host).await;
+            assert_eq!(status, 404, "{method} {rest} {host:?}");
+            // No `location:` among them.
+            assert_download_headers(&head);
+            assert_eq!(header(&head, "content-type"), Some("text/plain; charset=utf-8"));
+        }
+    }
+}
+
+/// A download asked at `host` is served, with its range, and names `origin`
+/// to the hub.
+async fn assert_served(relay: &RunningRelay, identity: &HubIdentity, host: &[(&str, &str)], origin: &str) {
+    let mut headers = host.to_vec();
+    headers.extend([("Range", "bytes=5-"), ("If-Range", "\"v3\"")]);
+    let (status, head, body) = http(relay.addr(), "GET", &link(identity, "/app.zip"), &headers).await;
+    assert_eq!(status, 200, "{host:?} {head}");
+    assert_download_headers(&head);
+    assert_eq!(
+        String::from_utf8(body).unwrap(),
+        format!("method=GET path=/d/app.zip query=\"\" origin={origin} range=bytes=5- headers=range,if-range"),
+        "{host:?}"
+    );
+}
+
+const METRICS_TOKEN: &str = "0123456789abcdef0123";
+
+/// One of the relay's counters, as `/metrics` tells it.
+async fn count(relay: &RunningRelay, name: &str) -> u64 {
+    let auth = format!("Bearer {METRICS_TOKEN}");
+    let (status, _, body) = http(relay.addr(), "GET", "/metrics", &[("Authorization", &auth)]).await;
+    assert_eq!(status, 200);
+    let text = String::from_utf8(body).unwrap();
+    let line = format!("pill_link_{name} ");
+    let value = text.lines().find_map(|l| l.strip_prefix(&line)).expect("the counter");
+    value.trim().parse().unwrap()
+}
+
+fn isolated_config(redirect: bool) -> Config {
+    Config {
+        downloads_origin: Some("https://dl.example.net".into()),
+        downloads_redirect_relay_origin: redirect,
+        metrics_token: Some(METRICS_TOKEN.into()),
+        ..download_config()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_no_downloads_origin_the_redirect_setting_does_nothing() {
+    let mut config = download_config();
+    config.downloads_redirect_relay_origin = true;
+    let relay = relay(config).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let (_seen, _hub) = hub(&relay, &identity, false, true).await;
+    assert_served(&relay, &identity, &[], &relay.url()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_downloads_origin_takes_downloads_off_the_relays_own_host() {
+    let relay = relay(isolated_config(false)).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let (seen, _hub) = hub(&relay, &identity, true, true).await;
+
+    assert_no_downloads(&relay, &identity, &[]).await;
+    assert_no_downloads(&relay, &identity, &[("Host", "other.example.com")]).await;
+    // Only the Host decides: no forwarded header names another.
+    let spoofed = [
+        ("X-Forwarded-Host", "dl.example.net"),
+        ("Origin", "https://dl.example.net"),
+    ];
+    assert_no_downloads(&relay, &identity, &spoofed).await;
+    assert_eq!(seen.requests.load(Ordering::SeqCst), 0, "the hub is never asked");
+    assert_served(&relay, &identity, &[DL], "https://dl.example.net").await;
+    assert_eq!(count(&relay, "downloads_redirected_total").await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_relays_own_host_redirects_downloads_when_told_to() {
+    let relay = relay(isolated_config(true)).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let (seen, _hub) = hub(&relay, &identity, true, true).await;
+
+    let long = format!("?{}", "q".repeat(2048));
+    let headers = [
+        ("X-Forwarded-Host", "evil.example"),
+        ("Forwarded", "host=evil.example"),
+        ("Origin", "https://evil.example"),
+        ("Range", "bytes=0-"),
+    ];
+    let mut redirected = 0;
+    for method in ["GET", "HEAD"] {
+        for (asked, to) in [
+            ("", ""),
+            ("/Pill%20Setup@2x%2B1.dmg", "/Pill%20Setup@2x%2B1.dmg"),
+            ("/app.zip?token=leak&next=https://evil.example", "/app.zip"),
+            ("/a%0D%0AX-Evil%3A1", "/a%0D%0AX-Evil%3A1"),
+            (long.as_str(), ""),
+        ] {
+            let (status, head, body) = http(relay.addr(), method, &link(&identity, asked), &headers).await;
+            let to = format!("https://dl.example.net{}", link(&identity, to));
+            assert_redirect(status, &head, &body, &to);
+            redirected += 1;
+        }
+    }
+    // Byte for byte (`http` lowers the case of the head).
+    let path = link(&identity, "/Pill%20Setup@2x%2B1.DMG");
+    let mut raw = Vec::new();
+    let mut stream = send(relay.addr(), "GET", &path, &[]).await;
+    stream.read_to_end(&mut raw).await.unwrap();
+    let raw = String::from_utf8(raw).unwrap();
+    assert!(raw.contains(&format!(": https://dl.example.net{path}\r\n")), "{raw}");
+    redirected += 1;
+    // Another name for the relay never names the target.
+    let (status, head, body) = http(relay.addr(), "GET", &link(&identity, ""), &[("Host", "evil.example")]).await;
+    let to = format!("https://dl.example.net{}", link(&identity, ""));
+    assert_redirect(status, &head, &body, &to);
+    redirected += 1;
+    assert_eq!(count(&relay, "downloads_redirected_total").await, redirected);
+    assert_eq!(
+        count(&relay, "downloads_refused_total").await,
+        0,
+        "a redirect is no refusal"
+    );
+
+    // The rate, the method, the path and the query come first.
+    for method in ["POST", "PUT", "DELETE", "OPTIONS"] {
+        let (status, head, _) = http(relay.addr(), method, &link(&identity, ""), &[("Content-Length", "0")]).await;
+        assert_eq!((status, header(&head, "allow")), (405, Some("get, head")), "{method}");
+        assert_download_headers(&head);
+    }
+    let hub_id = identity.hub_id();
+    for path in [
+        "/d".to_owned(),
+        "/d/".to_owned(),
+        "/d//evil.example".to_owned(),
+        "/d//evil.example/x".to_owned(),
+        format!("/d/{hub_id}"),
+        format!("/d/NOTAHUB/{TOKEN}"),
+        link(&identity, "/"),
+        link(&identity, "/a/b"),
+        link(&identity, "/%2e%2e"),
+        link(&identity, "/a%2fb"),
+        link(&identity, "/@evil.example/x"),
+    ] {
+        let (status, head, _) = http(relay.addr(), "GET", &path, &[]).await;
+        assert_eq!(status, 404, "{path}");
+        assert_download_headers(&head);
+    }
+    let too_long = link(&identity, &format!("?{}", "q".repeat(2049)));
+    let (status, head, _) = http(relay.addr(), "GET", &too_long, &[]).await;
+    assert_eq!(status, 414);
+    assert_download_headers(&head);
+    assert_eq!(count(&relay, "downloads_redirected_total").await, redirected);
+    assert_eq!(count(&relay, "downloads_refused_total").await, 4 + 11 + 1);
+
+    // The hub was never asked, so a one-shot link is not spent on the way;
+    // the hop it leads to serves it.
+    assert_eq!(seen.requests.load(Ordering::SeqCst), 0);
+    assert_eq!(count(&relay, "downloads_total").await, 0);
+    assert_served(&relay, &identity, &[DL], "https://dl.example.net").await;
+    assert_eq!(seen.requests.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_redirect_is_rate_limited_first() {
+    let mut config = isolated_config(true);
+    config.rate_card = Rate::new(1, 1);
+    let relay = relay(config).await;
+    let identity = HubIdentity::generate();
+    assert_eq!(http(relay.addr(), "GET", &link(&identity, ""), &[]).await.0, 307);
+    let (status, head, _) = http(relay.addr(), "GET", &link(&identity, ""), &[]).await;
+    assert_eq!(status, 429);
+    assert_download_headers(&head);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_downloads_host_answers_downloads_and_health_only() {
+    let relay = relay(isolated_config(true)).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let (seen, _hub) = hub(&relay, &identity, true, true).await;
+
+    for host in ["dl.example.net", "DL.example.net:443", "dl.example.net."] {
+        let host = [("Host", host), ("Authorization", "Bearer 0123456789abcdef0123")];
+        let mut paths = relay_paths(&identity);
+        // No cards there either, though this relay serves them on its own host.
+        paths.extend(["/c/".to_owned(), card(&identity)]);
+        for path in paths {
+            let (status, head, _) = http(relay.addr(), "GET", &path, &host).await;
+            assert_eq!(status, 404, "{path} {host:?}");
+            assert_eq!(header(&head, "location"), None, "{path}");
+        }
+        assert_eq!(seen.requests.load(Ordering::SeqCst), 0);
+        assert_eq!(http(relay.addr(), "GET", "/healthz", &host).await.0, 200);
+    }
+    let (status, head, _) = http(
+        relay.addr(),
+        "POST",
+        &link(&identity, ""),
+        &[DL, ("Content-Length", "0")],
+    )
+    .await;
+    assert_eq!((status, header(&head, "allow")), (405, Some("get, head")));
+
+    // The relay's own host keeps the rest, cards included.
+    assert_eq!(http(relay.addr(), "GET", "/", &[]).await.0, 200);
+    assert_eq!(http(relay.addr(), "GET", &card(&identity), &[]).await.0, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cards_and_downloads_origins_answer_their_own_kind() {
+    let mut config = isolated_config(true);
+    config.cards_origin = Some("https://cards.example.org".into());
+    let relay = relay(config).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let (seen, _hub) = hub(&relay, &identity, true, true).await;
+    let cards = [("Host", "cards.example.org")];
+    // The redirect is the relay's own host's alone.
+    assert_no_downloads(&relay, &identity, &cards).await;
+    let (status, head, _) = http(relay.addr(), "GET", &card(&identity), &[DL]).await;
+    assert_eq!((status, header(&head, "location")), (404, None));
+    assert_eq!(seen.requests.load(Ordering::SeqCst), 0);
+    assert_eq!(http(relay.addr(), "GET", &card(&identity), &cards).await.0, 200);
+    assert_eq!(http(relay.addr(), "GET", &card(&identity), &[]).await.0, 308);
+    assert_served(&relay, &identity, &[DL], "https://dl.example.net").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_refuses_to_start_on_a_conflicting_downloads_origin() {
+    for (public, app, cards) in [
+        (Some("https://dl.example.net"), None, None),
+        (None, Some("https://dl.example.net/app"), None),
+        (None, None, Some("https://dl.example.net")),
+    ] {
+        let mut config = isolated_config(false);
+        config.public_url = public.map(Into::into);
+        config.app_url = app.map(Into::into);
+        config.cards_origin = cards.map(Into::into);
+        assert!(
+            RunningRelay::start(config).await.is_err(),
+            "{public:?} {app:?} {cards:?}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

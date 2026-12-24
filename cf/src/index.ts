@@ -34,9 +34,12 @@
 //   GET|HEAD /d/{hub_id}/{token}[/{filename}]
 //                                  a one-shot download (src/download.ts, docs/protocol.md
 //                                  "Downloads"): streamed from a hub that dialed
-//                                  ?downloads=1 over a card stream, on the relay's own
-//                                  origin only (always on: never gated on, or 308'd to,
-//                                  PILL_LINK_CARDS_ORIGIN, whose host answers it 404).
+//                                  ?downloads=1 over a card stream. On
+//                                  PILL_LINK_DOWNLOADS_ORIGIN's host when one is set, else on
+//                                  the relay's own. With one set, the relay's own host checks
+//                                  the request as below, then answers 307 to the same path
+//                                  there (PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN=1, query
+//                                  dropped) or 404, never waking the hub. 404 on the cards host.
 //                                  429 past CARD_LIMITER (per address, before the id is
 //                                  read); 405 (Allow: GET, HEAD) for other methods; 404
 //                                  for any other shape, without waking the hub; 414 past
@@ -50,7 +53,8 @@
 //                                  the mobile apps' claim on /pair/* (src/well_known.ts):
 //                                  JSON, public, max-age=3600, never a redirect
 // Every other route answers GET and HEAD only. On PILL_LINK_CARDS_ORIGIN's host
-// only /c/… and /healthz answer (404 otherwise, /d/… included).
+// only /c/… and /healthz answer, and on PILL_LINK_DOWNLOADS_ORIGIN's only /d/…
+// and /healthz (404 otherwise).
 // The legacy /v1/hub/connect (no id) is refused with 400: a relay that
 // routes by id before reading a byte needs the id up front.
 
@@ -79,8 +83,12 @@ import {
   DOWNLOAD_PREFIX,
   downloadError,
   downloadMethodAllowed,
+  downloadRedirect,
   downloadRequestHeaders,
   downloadSubpath,
+  downloadsOrigin,
+  downloadsOriginSet,
+  downloadsRedirectRelayOrigin,
   isDownloadRoute,
   parseDownloadPath,
 } from "./download.ts";
@@ -88,6 +96,7 @@ import {
   addressKey,
   escapeHtml,
   json,
+  onHostOf,
   percentEncode,
   relayOrigin,
   type SecretEnv,
@@ -244,7 +253,7 @@ async function card(request: Request, env: WorkerEnv, url: URL): Promise<Respons
   const target = parseCardPath(url.pathname);
   if (!target) return cardError(env, 404, "not found");
   const cards = cardsOrigin(env);
-  if (cards && url.host !== new URL(cards).host) {
+  if (cards && !onHostOf(url, cards)) {
     return cardError(env, 308, "moved to the cards origin", { Location: `${cards}${url.pathname}${url.search}` });
   }
   const methods = allowedMethods(target.subpath);
@@ -288,8 +297,9 @@ async function card(request: Request, env: WorkerEnv, url: URL): Promise<Respons
 /**
  * `/d/{hub_id}/{token}[/{filename}]`: limited per address before anything is read (CARD_LIMITER, as cards), checked
  * against the protocol's methods, paths and query size (all without waking the hub), then handed to the hub's object as
- * a fresh request: the head it builds (`range` and `if-range` only, no query, no body) and the caller's address. Always
- * on the relay's own origin: no cards gate, no redirect.
+ * a fresh request: the head it builds (`range` and `if-range` only, no query, no body) and the caller's address.
+ * With a downloads origin set it is served there alone: the relay's own host answers a well-formed request with a 307 to
+ * it, or a 404, and never asks the hub, so a one-shot link is not spent on the way.
  */
 async function download(request: Request, env: WorkerEnv, url: URL): Promise<Response> {
   if (!(await allowed(env.CARD_LIMITER, request))) {
@@ -301,12 +311,19 @@ async function download(request: Request, env: WorkerEnv, url: URL): Promise<Res
   // Bounded, then never passed on: a link's secret is its path, and a cache-buster must not change what the hub serves.
   const query = url.search.startsWith("?") ? url.search.slice(1) : url.search;
   if (new TextEncoder().encode(query).length > MAX_CARD_QUERY) return downloadError(414, "query too long");
+  const downloads = downloadsOrigin(env);
+  if (downloadsOriginSet(env) && !(downloads && onHostOf(url, downloads))) {
+    // Off the downloads host. An unusable downloads origin has no host: a 404 everywhere, never a file from here.
+    return downloads && downloadsRedirectRelayOrigin(env)
+      ? downloadRedirect(downloads, url.pathname)
+      : downloadError(404, "not found");
+  }
   const head = encodeRequestHead({
     method: request.method,
     token: target.token,
     path: downloadSubpath(target.filename),
     query: "",
-    origin: relayOrigin(env, request),
+    origin: downloads ?? relayOrigin(env, request),
     headers: downloadRequestHeaders(request.headers, MAX_CARD_HEADER_VALUE),
   });
   if (new TextEncoder().encode(head).length > MAX_CARD_HEAD_JSON) return downloadError(431, "request headers too large");
@@ -329,15 +346,20 @@ async function route(request: Request, env: WorkerEnv, ctx: ExecutionContext): P
   const url = new URL(request.url);
   const path = url.pathname;
   const parts = path.split("/");
-  // The cards origin answers cards and health only: never pairing, secrets, hubs or tunnels.
+  // The cards origin answers cards and health only, the downloads origin downloads and health only: never pairing,
+  // secrets, hubs or tunnels.
   const cards = cardsOrigin(env);
-  if (cards && url.host === new URL(cards).host && !isCardPath(path) && path !== "/healthz") {
-    // Downloads live on the relay's own origin only; their 404 here still carries their headers.
-    return isDownloadRoute(path) ? downloadError(404, "not found") : text("not found\n", 404);
+  const downloads = downloadsOrigin(env);
+  const onCards = cards !== null && onHostOf(url, cards);
+  const onDownloads = downloads !== null && onHostOf(url, downloads);
+  if (onCards || onDownloads) {
+    const answers = (onCards && isCardPath(path)) || (onDownloads && isDownloadRoute(path)) || path === "/healthz";
+    // A download's 404 still carries the download headers.
+    if (!answers) return isDownloadRoute(path) ? downloadError(404, "not found") : text("not found\n", 404);
   }
   // Cards take POST on some subpaths, and answer 405 themselves.
   if (isCardPath(path)) return await card(request, env, url);
-  // Downloads answer 405 themselves (with their own headers), on the relay's origin whatever the cards settings.
+  // Downloads answer 405 themselves (with their own headers).
   if (isDownloadRoute(path)) return await download(request, env, url);
   // The one route that takes a body: it answers 405 to anything but POST itself.
   if (path === PUSH_PATH) return await handlePush(request, env, ctx);

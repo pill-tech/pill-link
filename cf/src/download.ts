@@ -4,14 +4,17 @@
 // to the caller through the card window. Pure: no Workers-only imports, so
 // cf/test runs it in Node. As crates/protocol/src/download.rs, byte for byte.
 //
-// Served on the relay's own origin only (never the cards origin, never a 308
-// there), always on (no PILL_LINK_CARDS_* gate), and always as an attachment
+// Served on the downloads origin (PILL_LINK_DOWNLOADS_ORIGIN) when one is set,
+// and then never on the relay's own host, which answers a 307 there
+// (PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN) or a 404; with none set, on the
+// relay's own origin. Never on the cards origin. Always as an attachment
 // nothing can run: a sandboxing CSP, nosniff, `private, no-store`, a
 // non-active Content-Type and an `attachment` disposition, and only the few
 // headers a file transfer needs from the hub.
 
-import { isHubId } from "./auth.ts";
-import { isAssetSegment, isCardToken } from "./card.ts";
+import { canonicalOrigin, isHubId } from "./auth.ts";
+import { appOrigin, cardsOrigin, isAssetSegment, isCardToken } from "./card.ts";
+import { redirectBase } from "./http.ts";
 
 /** Every download path starts with this. */
 export const DOWNLOAD_PREFIX = "/d/";
@@ -48,6 +51,53 @@ export const DOWNLOAD_ANSWER_HEADERS: readonly string[] = ["content-length", "co
 export const DOWNLOAD_SUBPATH = "/d";
 /** What the offline and busy answers ask callers to wait, in seconds. */
 export const DOWNLOAD_RETRY_AFTER_S = 30;
+
+/** What decides where this relay serves downloads. */
+export interface DownloadsGateEnv {
+  PILL_LINK_DOWNLOADS_ORIGIN?: string;
+  PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN?: string;
+  PILL_LINK_CARDS_ORIGIN?: string;
+  PILL_LINK_PUBLIC_URL?: string;
+  PILL_LINK_APP_URL?: string;
+}
+
+/** Whether a downloads origin is set at all, usable or not: then the relay's own origin never serves a download. */
+export function downloadsOriginSet(env: DownloadsGateEnv): boolean {
+  return (env.PILL_LINK_DOWNLOADS_ORIGIN?.trim() ?? "") !== "";
+}
+
+/**
+ * The origin downloads are served at (`PILL_LINK_DOWNLOADS_ORIGIN`), or null when unset or unusable: anything but an
+ * `http(s)://host[:port]` (a path, user info, a query, a fragment), or one on the host of the relay's configured public
+ * URL, the Pill app or the cards origin (whatever the scheme: hosts are what routes are kept apart by). The Rust relay
+ * refuses those at start; here they fail closed: {@link downloadsOriginSet} still holds, so no host serves or redirects
+ * a download. Only configured origins are compared, never the request's own (see `cardsOrigin`).
+ */
+export function downloadsOrigin(env: DownloadsGateEnv): string | null {
+  const base = redirectBase(env.PILL_LINK_DOWNLOADS_ORIGIN);
+  const canonical = base && canonicalOrigin(base, false);
+  if (!canonical) return null;
+  try {
+    const own = new URL(canonical);
+    const relay = env.PILL_LINK_PUBLIC_URL ? canonicalOrigin(env.PILL_LINK_PUBLIC_URL, false) : null;
+    for (const other of [relay, appOrigin(env.PILL_LINK_APP_URL), cardsOrigin(env)]) {
+      if (other && new URL(other).host === own.host) return null;
+    }
+    return own.origin;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether `/d/…` on the relay's own host is sent on to the downloads origin (`PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN`
+ * = `1` or `true`), for links handed out before there was one. Otherwise it is a 404 there. Without a downloads origin
+ * it does nothing.
+ */
+export function downloadsRedirectRelayOrigin(env: DownloadsGateEnv): boolean {
+  const optIn = env.PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN?.trim().toLowerCase();
+  return optIn === "1" || optIn === "true";
+}
 
 /** A download path, read: the hub, the token, and the raw filename segment (or null). */
 export interface DownloadTarget {
@@ -228,6 +278,15 @@ export function downloadError(status: number, message: string, extra: Record<str
     status,
     headers: { "Content-Type": "text/plain; charset=utf-8", ...downloadSecurityHeaders(), ...extra },
   });
+}
+
+/**
+ * 307 to a download on the downloads origin: `downloads` is {@link downloadsOrigin}'s and `path` a raw path
+ * {@link parseDownloadPath} took, so the target is never the caller's to choose. No body, and no query (it means nothing
+ * to a download). Temporary, and `no-store`: a client keeps nothing of it once the redirect is turned off.
+ */
+export function downloadRedirect(downloads: string, path: string): Response {
+  return new Response(null, { status: 307, headers: { ...downloadSecurityHeaders(), Location: `${downloads}${path}` } });
 }
 
 /** No hub with that id is connected, or it takes no downloads: 503, try again in 30 s. */

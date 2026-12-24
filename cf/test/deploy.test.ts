@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
+import { downloadsOrigin, downloadsRedirectRelayOrigin } from "../src/download.ts";
 import { redirectBase } from "../src/http.ts";
 import { androidFingerprints } from "../src/well_known.ts";
 
@@ -73,7 +74,7 @@ test("[env.production] is pill.link: its custom domain, its origin, its Worker n
   assert.ok(prod, "[env.production] exists");
   assert.equal(unquote(prod.get("name")), "pill-link");
   assert.equal(prod.get("workers_dev"), "false");
-  assert.equal(prod.get("routes")?.replace(/\s+/g, ""), '[{pattern="pill.link",custom_domain=true}]');
+  assert.equal(prod.get("routes")?.replace(/\s+/g, ""), '[{pattern="pill.link",custom_domain=true},{pattern="dl.pillusercontent.com",custom_domain=true}]');
   const vars = toml.tables.get("env.production.vars")!;
   assert.equal(unquote(vars.get("PILL_LINK_PUBLIC_URL")), "https://pill.link");
   assert.equal(unquote(vars.get("PILL_LINK_APP_URL")), "https://app.pill.link");
@@ -151,6 +152,33 @@ test("cards stay off in both deployments until a cards origin is set: no opt-in 
       undefined,
       `${table}: cards on the relay's own origin (pill.link) is never on by config`,
     );
+  }
+});
+
+const varsOf = (table: string) =>
+  Object.fromEntries([...(toml.tables.get(table) ?? [])].map(([k, v]) => [k, unquote(v)!])) as Record<string, string>;
+
+test("pill.link serves downloads on dl.pillusercontent.com, a routed origin the Worker accepts", () => {
+  const vars = varsOf("env.production.vars");
+  assert.equal(vars.PILL_LINK_DOWNLOADS_ORIGIN, "https://dl.pillusercontent.com");
+  const origin = downloadsOrigin(vars);
+  assert.equal(origin, "https://dl.pillusercontent.com");
+  assert.ok(prod!.get("routes")!.includes(`"${new URL(origin!).host}"`), "its host is routed to this Worker");
+  assert.equal(vars.PILL_LINK_PUBLIC_URL, "https://pill.link", "hubs still sign the relay's own origin");
+  // The v1.0.0 -> v1.0.1 bridge: pill.link/d/ is a 307 there for now. Drop the var and flip this to false together.
+  assert.equal(downloadsRedirectRelayOrigin(vars), true);
+});
+
+test("the top level sets no downloads origin, and never names pill.link's downloads domain", () => {
+  const vars = varsOf("vars");
+  assert.equal(vars.PILL_LINK_DOWNLOADS_ORIGIN, undefined);
+  assert.equal(vars.PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN, undefined);
+  const source = readFileSync(new URL("../wrangler.toml", import.meta.url), "utf8");
+  const head = source.slice(0, source.indexOf("\n[env.production]"));
+  assert.ok(head.length > 0 && head.length < source.length);
+  assert.doesNotMatch(head, /pillusercontent/, "comments included");
+  for (const setting of ["PILL_LINK_DOWNLOADS_ORIGIN", "PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN"]) {
+    assert.match(head, new RegExp(`^#   ${setting} = `, "m"), `${setting} is documented`);
   }
 });
 

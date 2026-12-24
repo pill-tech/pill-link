@@ -25,11 +25,15 @@ import {
   downloadOffline,
   downloadRequestHeaders,
   downloadSubpath,
+  downloadsOrigin,
+  downloadsOriginSet,
+  downloadsRedirectRelayOrigin,
   isDownloadRoute,
   parseDownloadPath,
   takesDownloads,
 } from "../src/download.ts";
 import { MAX_CARD_HEADER_VALUE, MAX_CARD_RESPONSE } from "../src/card.ts";
+import { onHostOf } from "../src/http.ts";
 
 const HUB = "a".repeat(32);
 const TOKEN = "Q2FyZHNBcmVQdWJsaWNMaW5r";
@@ -293,4 +297,74 @@ test("every answer carries the download security headers, over anything the hub 
   assert.equal(offline.headers.get("content-security-policy"), DOWNLOAD_CSP);
   const missing = downloadError(404, "not found");
   assert.equal(missing.headers.get("x-robots-tag"), "noindex, nofollow");
+});
+
+test("the downloads origin is a canonical http(s) origin, or unset", () => {
+  const origin = (value: string | undefined, extra: Record<string, string> = {}) =>
+    downloadsOrigin({ PILL_LINK_DOWNLOADS_ORIGIN: value, ...extra });
+  assert.equal(origin("https://dl.example.net"), "https://dl.example.net");
+  assert.equal(origin(" https://DL.Example.net:443/ "), "https://dl.example.net");
+  assert.equal(origin("http://localhost:8788"), "http://localhost:8788");
+  for (const bad of [
+    undefined,
+    "",
+    " ",
+    "dl.example.net",
+    "https://",
+    "https:///x",
+    "javascript:alert(1)",
+    "ftp://dl.example.net",
+    "wss://dl.example.net",
+    "https://dl.example.net/files",
+    "https://user@dl.example.net",
+    "https://user:pass@dl.example.net",
+    "https://dl.example.net?x=1",
+    "https://dl.example.net/#f",
+    "https://dl.example.net:0",
+    "https://dl.example.net:99999",
+    "https://dl.example.net, https://other.example",
+    // A host the URL parser refuses must not throw on every request.
+    "https://999.999.999.999",
+  ]) {
+    assert.equal(origin(bad), null, String(bad));
+    // Set but unusable is not unset: the relay's own origin must not serve instead.
+    assert.equal(downloadsOriginSet({ PILL_LINK_DOWNLOADS_ORIGIN: bad }), (bad ?? "").trim() !== "", String(bad));
+  }
+});
+
+test("a downloads origin on the relay's, the app's or the cards origin's host is unusable", () => {
+  const env = {
+    PILL_LINK_PUBLIC_URL: "https://pill.link",
+    PILL_LINK_APP_URL: "https://app.pill.link/x",
+    PILL_LINK_CARDS_ORIGIN: "https://cards.example.org",
+  };
+  // Whatever the scheme: routes are kept apart by host.
+  for (const host of ["PILL.link", "app.pill.link", "cards.example.org"]) {
+    for (const scheme of ["https", "http"]) {
+      const taken = { ...env, PILL_LINK_DOWNLOADS_ORIGIN: `${scheme}://${host}/` };
+      assert.equal(downloadsOrigin(taken), null, `${scheme}://${host}`);
+      assert.equal(downloadsOriginSet(taken), true);
+    }
+  }
+  assert.equal(downloadsOrigin({ ...env, PILL_LINK_DOWNLOADS_ORIGIN: "https://dl.pill.link" }), "https://dl.pill.link");
+});
+
+test("only 1 or true turns the redirect on", () => {
+  for (const on of ["1", "true", " TRUE ", "True"]) {
+    assert.equal(downloadsRedirectRelayOrigin({ PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN: on }), true, on);
+  }
+  for (const off of [undefined, "", "0", "false", "yes", "on", "11"]) {
+    assert.equal(downloadsRedirectRelayOrigin({ PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN: off }), false, String(off));
+  }
+});
+
+test("a host is matched whole, fully qualified or not", () => {
+  const on = (url: string, origin = "https://dl.example.net") => onHostOf(new URL(url), origin);
+  for (const same of ["https://dl.example.net/x", "https://DL.example.net:443", "https://dl.example.net./x", "http://dl.example.net"]) {
+    assert.ok(on(same), same);
+  }
+  for (const other of ["https://example.net", "https://x.dl.example.net", "https://dl.example.net.evil.example", "https://dl.example.net:8443"]) {
+    assert.ok(!on(other), other);
+  }
+  assert.ok(on("http://localhost.:8788/", "http://localhost:8788"));
 });

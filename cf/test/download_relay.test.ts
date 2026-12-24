@@ -146,13 +146,13 @@ function setup(t: TestContext, options: Options = {}) {
   const relay = new HubRelay(ctx, env);
 
   /** A download request as the Worker hands it over. */
-  const ask = (init: { method?: string; filename?: string | null; headers?: [string, string][] } = {}): Promise<Response> => {
+  const ask = (init: { method?: string; filename?: string | null; headers?: [string, string][]; origin?: string } = {}): Promise<Response> => {
     const head = card.encodeRequestHead({
       method: init.method ?? "GET",
       token: TOKEN,
       path: download.downloadSubpath(init.filename ?? null),
       query: "",
-      origin: "https://pill.link",
+      origin: init.origin ?? "https://pill.link",
       headers: init.headers ?? [],
     });
     const body = card.encodeCardEnvelope(head, new Uint8Array());
@@ -309,6 +309,23 @@ test("CardOpen carries the /d head; the hub's answer goes out as an attachment n
   assert.equal(await body, "hello world");
   assert.deepEqual(s.held(), zeroHeld);
   assert.equal(s.hub.closed, null);
+});
+
+test("the hub is told the origin the download is served at, whichever origin it dialed", async (t) => {
+  const s = setup(t);
+  for (const origin of ["https://dl.example.net", "https://pill.link"]) {
+    const pending = s.ask({ filename: "app.zip", origin });
+    await settle();
+    const open = s.opens().at(-1)!;
+    assert.ok(open.kind === "card-open");
+    assert.equal((JSON.parse(new TextDecoder().decode(open.head)) as { origin: string }).origin, origin);
+    await s.head(open.stream, 200, [["content-type", "application/zip"]]);
+    const answer = await pending;
+    assertDownloadHeaders(answer, origin);
+    await s.send({ kind: "close", stream: open.stream, code: 1000, reason: "" });
+    await answer.arrayBuffer();
+  }
+  assert.deepEqual(s.held(), zeroHeld);
 });
 
 test("type and disposition rules: svg, scripts, xml and multi-types go opaque; inline goes attachment", async (t) => {

@@ -672,7 +672,7 @@ relay), before its hub id is even read: 429.
 ## Downloads (`/d/{hub_id}/{token}[/{filename}]`)
 
 A hub can hand out a **one-shot download link** for a file it holds, so a
-program or a browser with no cookies and no Pill (`curl -O`, `wget`, a
+program or a browser with no cookies and no Pill (`curl -fLO`, `wget`, a
 cloud simulator fetching an `.ipa`) can fetch it:
 
 ```text
@@ -680,7 +680,11 @@ https://<relay>/d/<hub_id>/<token>
 https://<relay>/d/<hub_id>/<token>/<filename>
 ```
 
-The optional last segment only names the file (so `curl -O` and browsers
+`<relay>` is the relay's [downloads origin](#downloads-origin) when it has
+one, else its own. Follow redirects (`curl -fLO`): a link made before the
+relay had a downloads origin may answer with one.
+
+The optional last segment only names the file (so `curl -fLO` and browsers
 save `app.ipa`, `build.zip`, `clip.mp4`); the token alone is the
 capability, and the hub decides what it serves, when the link expires and
 whether it is spent. Like cards, **downloads are not end to end
@@ -705,10 +709,39 @@ not connected, or did not opt in, gets `503` (`text/plain`,
 | Query | at most 2,048 bytes (else `414`), then ignored: never passed on (`query` is `""`), so a link's secret never rides in a query and a cache-buster never changes what is served |
 | Headers passed on | `range` and `if-range` only (each at most 4,096 bytes; repeated lines joined with `, `), in that order. Never `cookie`, `authorization`, `referer`, `origin` or any other |
 | Body | none |
-| Origin | the relay's own origin only (`https://pill.link`), always on: never gated on `PILL_LINK_CARDS_ORIGIN` or `PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN`, never redirected to the cards origin. The cards origin's host answers `404` to `/d` and `/d/…`, with the download headers below |
+| Origin | the [downloads origin](#downloads-origin) when one is set, else the relay's own; whatever the cards settings. The cards origin's host answers `404` to `/d` and `/d/…`, with the download headers below |
 | Rate | the card allowance (`CARD_LIMITER` on Cloudflare, `PILL_LINK_RATE_CARD` on the Rust relay), counted before the hub id is read: `429`, `Retry-After: 60` |
 
-The order: the rate first, then the method, the path, the query, the hub.
+The order: the rate first, then the method, the path, the query, the
+origin, the hub.
+
+### Downloads origin
+
+A download is any file a hub cares to share. Served from the relay's own
+domain, one flagged file can put that domain, which every pairing link
+uses, on a malware or Safe Browsing blocklist. So a relay can serve them on
+an origin of their own, best on a separate registrable domain (pill.link
+uses `https://dl.pillusercontent.com`).
+
+With `PILL_LINK_DOWNLOADS_ORIGIN` set:
+
+- that host answers nothing but `/d/…` and `/healthz` (`404` otherwise,
+  waking no hub). The request head's `origin` is the downloads origin;
+- **no other host serves a byte of a download.** `/d/…` on the relay's own
+  host is checked as above (`429`, `405`, `404`, `414`), and is then a
+  `404`. With `PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN=1` (or `true`) it
+  is a `307` instead, for links handed out before the downloads origin was
+  set: `Location` is the configured origin and the request's raw path
+  (percent-encoding kept, query dropped), never anything from its `Host` or
+  other headers, with the download headers below and no body. Neither asks
+  the hub, so a one-shot link is not spent on the way;
+- it must be a plain `http(s)` origin, on another host than
+  `PILL_LINK_PUBLIC_URL`, `PILL_LINK_APP_URL` and `PILL_LINK_CARDS_ORIGIN`.
+  The Rust relay refuses to start otherwise. The Cloudflare relay fails
+  closed: every `/d/…` is a `404` until it is fixed.
+
+Unset, downloads are served on the relay's own origin, on both relays, and
+the redirect setting does nothing.
 
 ### On the wire
 
@@ -838,7 +871,7 @@ https://<relay>/pair/<hub_id>#k=<hub_key>&t=<token>
 | `GET /pair/{hub_id}` | redirect or page, as above |
 | `GET /secret/{hub_id}` | redirect or script-free page, as above; `no-store`, `Content-Security-Policy: default-src 'none'; …`, rate-limited per address |
 | `GET`/`HEAD`/`POST /c/{hub_id}/{token}[/…]` | a card, answered by the hub ([above](#cards-chub_idtoken)); rate-limited per address |
-| `GET`/`HEAD /d/{hub_id}/{token}[/{filename}]` | a one-shot download, streamed from the hub as a non-executable attachment ([above](#downloads-dhub_idtokenfilename)); on the relay's own origin only; rate-limited per address with cards |
+| `GET`/`HEAD /d/{hub_id}/{token}[/{filename}]` | a one-shot download, streamed from the hub as a non-executable attachment ([above](#downloads-dhub_idtokenfilename)); on the downloads origin when one is set, else the relay's own; rate-limited per address with cards |
 | `GET /metrics` | Prometheus text, only with `Authorization: Bearer $PILL_LINK_METRICS_TOKEN`; 404 when no token is configured |
 
 Every answer carries `X-Content-Type-Options: nosniff`,

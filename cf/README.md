@@ -199,10 +199,30 @@ Cards are not end to end encrypted: the relay reads them, as any HTTPS proxy wou
 ## Downloads
 
 `/d/{hub_id}/{token}[/{filename}]` (`GET` and `HEAD`) is a one-shot download link a hub hands out
-(docs/protocol.md, "Downloads"). **Always on, on the relay's own origin only:** it needs neither
-`PILL_LINK_CARDS_ORIGIN` nor `PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN`, is never redirected to the
-cards origin, and the cards origin's host answers it 404. The Worker limits it per address with
-cards (`CARD_LIMITER`, before the hub id is read; no binding of its own), refuses anything else
+(docs/protocol.md, "Downloads"), always on whatever the cards settings. Where it is served:
+
+| Host | with no `PILL_LINK_DOWNLOADS_ORIGIN` | with one |
+| --- | --- | --- |
+| the downloads origin's | | served; every other path but `/healthz` is a 404 |
+| the relay's own | served | 404, or a 307 to the downloads origin with `PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN=1` (or `true`) |
+| `PILL_LINK_CARDS_ORIGIN`'s | 404 | 404 |
+
+**A hosted relay should set a downloads origin**, on a separate registrable domain and with a custom
+domain route of its own beside the relay's: a file any hub shares can be flagged as malware, and
+served from the relay's domain it can put that domain, and with it every pairing link, on a
+blocklist. The redirect is for links handed out before the origin was set. It is sent before the
+hub's object is asked, so a one-shot link is not spent on it, and its target is only ever the
+configured origin and the link's checked path (no query). A downloads origin that is malformed, or on
+the host of the configured public URL, the app or the cards origin, **fails closed**: `/d/…` is a 404
+everywhere, never a file from the relay's own origin.
+
+pill.link serves downloads at `https://dl.pillusercontent.com`, from the same Worker and objects. For
+now `https://pill.link/d/…`, which v1.0.0 hubs hand out, is a 307 there; once v1.0.1 has soaked on
+Stable, remove `PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN` from `[env.production.vars]` and it is a
+404.
+
+The Worker limits downloads per address with cards (`CARD_LIMITER`, before the hub id is read; no
+binding of its own; a redirect and the download it leads to count one each), refuses anything else
 (405 with `Allow: GET, HEAD`, 404 for any other path shape, 414 past 2,048 bytes of query, which
 is otherwise dropped) without waking the hub, and hands the hub's object a `/d` head with only
 `range` and `if-range`. Only hubs that dialed with `?downloads=1` are asked (apart from
@@ -212,12 +232,11 @@ The file streams over a card stream within a 1 MiB window (`DOWNLOAD_WINDOW`; ca
 so a download moves about `window / RTT` (1 MiB at 100 ms: ~10 MiB/s), from the same 8 MiB budget
 and per-hub card cap, for at most `PILL_LINK_DOWNLOAD_LIFETIME_SECS` (60 to 14,400; 1,800 by
 default), up to `PILL_LINK_MAX_DOWNLOAD_BYTES` (1 MiB to 16 GiB, 2 GiB by default); both are
-`[vars]` settings, unset in `wrangler.toml`. The cards origin's host answers `/d/…` 404 with the
-download headers. A larger declared `content-length` is a 502 before any byte; a
-larger stream is cut off (4029). Every answer carries
+`[vars]` settings, unset in `wrangler.toml`. A larger declared `content-length` is a 502 before any
+byte; a larger stream is cut off (4029). Every answer carries
 `Content-Security-Policy: sandbox; default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
-`nosniff`, `Cache-Control: private, no-store`, `X-Robots-Tag: noindex, nofollow` and no
-cookies, redirects or links; an active or malformed `Content-Type` (HTML, XML, SVG, scripts,
+`nosniff`, `Cache-Control: private, no-store`, `X-Robots-Tag: noindex, nofollow` and none of the
+hub's cookies, redirects or links; an active or malformed `Content-Type` (HTML, XML, SVG, scripts,
 `multipart/*`, several types) goes out as `application/octet-stream`, and anything but an
 `attachment` disposition as `attachment` (with the link's filename). Nothing is stored.
 

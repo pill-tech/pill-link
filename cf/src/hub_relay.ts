@@ -142,6 +142,17 @@ export interface Env {
    */
   PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN?: string;
   /**
+   * Where downloads are served (`https://dl.example.com`), on a host of its
+   * own: it answers only `/d/…` and `/healthz`, and the relay's own host
+   * serves no download. Unset: downloads are served on the relay's own origin.
+   */
+  PILL_LINK_DOWNLOADS_ORIGIN?: string;
+  /**
+   * `1` or `true`: with a downloads origin set, `/d/…` on the relay's own host
+   * is a 307 there. Unset: a 404. Neither wakes the hub.
+   */
+  PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN?: string;
+  /**
    * Optional zero-knowledge metrics (src/metrics.ts): a Workers Analytics
    * Engine dataset and the secret pepper of hub cohort hashes. Both or
    * nothing: with either unset, no metrics are written.

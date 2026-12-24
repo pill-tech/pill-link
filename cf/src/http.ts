@@ -60,6 +60,14 @@ export function redirectBase(value: string | undefined): string | null {
   return url;
 }
 
+/**
+ * Whether `url` names the host of the canonical `origin`. The fully qualified form (`host.`) is the same host: it must
+ * never slip past the routing that keeps a user-content host apart from the relay's own.
+ */
+export function onHostOf(url: URL, origin: string): boolean {
+  return url.host.replace(/\.(?=:\d+$|$)/, "") === new URL(origin).host;
+}
+
 /** `base` with `segment` appended to its path and `query` to its query (which it may already have). */
 export function joinRedirect(base: string, segment: string, query: string): string {
   const at = base.indexOf("?");

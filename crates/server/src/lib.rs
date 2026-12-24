@@ -13,9 +13,9 @@
 //! its connection (not end-to-end encrypted: cards are public links), with
 //! brute-force protection on card passwords (`docs/protocol.md`, "Cards").
 //! A hub that dials with `?downloads=1` answers one-shot file downloads,
-//! `/d/{hub_id}/{token}[/{filename}]`, on the relay's own origin: streamed
-//! over the same card streams, always as attachments nothing can run
-//! (`docs/protocol.md`, "Downloads").
+//! `/d/{hub_id}/{token}[/{filename}]`, on the downloads origin when one is
+//! set, else the relay's own: streamed over the same card streams, always
+//! as attachments nothing can run (`docs/protocol.md`, "Downloads").
 //!
 //! Hubs also post signed pushes to `POST /v1/push/send`; the relay checks
 //! them and hands the opaque envelope to a [`PushDispatcher`] (APNs, FCM),
@@ -81,13 +81,14 @@ pub fn router(relay: Arc<Relay>) -> Router {
         .route("/v1/tunnel/{hub_id}", get(tunnel::tunnel))
         .route(pill_link_protocol::push::PUSH_PATH, post(push::send))
         .route("/c/{*card}", any(card::card))
-        // Downloads: always on the relay's own origin, never redirected.
+        // Downloads: on the downloads origin when one is set (the relay's own
+        // host then answers a 307 there, or a 404), else the relay's own.
         .route("/d", any(download::download))
         .route("/d/", any(download::download))
         .route("/d/{*download}", any(download::download))
         .layer(axum::middleware::from_fn_with_state(
             relay.clone(),
-            card::cards_host_only,
+            card::user_content_hosts_only,
         ))
         .layer(axum::middleware::from_fn_with_state(
             relay.clone(),

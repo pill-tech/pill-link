@@ -43,6 +43,16 @@ PILL_LINK_APP_URL = "https://app.pill.link"
 # Or, for a self-hosted relay, serve cards on the relay's own origin (still
 # sandboxed by their CSP) with no cards origin:
 #   PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN = "1"
+# Where /d/{hub_id}/{token} download links are served: an origin of their own,
+# best on a separate registrable domain, so a file a hub shares never puts the
+# relay's domain on a malware blocklist. It needs a custom domain route of its
+# own beside the relay's, apart from the cards origin's; that host answers only
+# downloads and /healthz, and the relay's own then serves no download: /d/…
+# there is a 404. Left unset, downloads are served on the relay's own origin.
+#   PILL_LINK_DOWNLOADS_ORIGIN = "https://dl.example.com"
+# With a downloads origin set, send /d/… on the relay's own origin there (307)
+# instead, for links handed out before it was set:
+#   PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN = "1"
 
 [[durable_objects.bindings]]
 name = "HUB_RELAY"
@@ -137,7 +147,8 @@ enabled = false
 name = "pill-link"
 workers_dev = false
 preview_urls = false
-routes = [{ pattern = "pill.link", custom_domain = true }]
+# dl.pillusercontent.com serves downloads only (PILL_LINK_DOWNLOADS_ORIGIN below).
+routes = [{ pattern = "pill.link", custom_domain = true }, { pattern = "dl.pillusercontent.com", custom_domain = true }]
 
 [env.production.vars]
 # The origin hubs sign into their proof. Each relay needs an origin of its
@@ -166,6 +177,15 @@ ANDROID_APP_LINK_SHA256_FINGERPRINTS = "99:C3:3B:6A:4E:22:79:B9:46:E4:36:10:CA:B
 #      and `npm run deploy:production`; check https://cards.pill.link/healthz
 #   2. uncomment the line below, then `npm run deploy:production`
 #   PILL_LINK_CARDS_ORIGIN = "https://cards.pill.link"
+# Where download links are served: a separate registrable domain, so a file a
+# hub shares never comes from pill.link, the domain of every pairing link. With
+# this set, pill.link serves no byte of a download.
+PILL_LINK_DOWNLOADS_ORIGIN = "https://dl.pillusercontent.com"
+# TEMPORARY, the v1.0.0 -> v1.0.1 transition: v1.0.0 hubs hand out
+# https://pill.link/d/… links, so pill.link answers them with a 307 to the
+# downloads origin until v1.0.1 (which links there itself) has soaked on
+# Stable. Then remove this line, and pill.link/d/… is a 404.
+PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN = "1"
 
 [[env.production.durable_objects.bindings]]
 name = "HUB_RELAY"

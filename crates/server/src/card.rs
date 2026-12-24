@@ -22,9 +22,11 @@ use pill_link_protocol::card::{
     OFFLINE_PAGE, allow_header, card_auth, card_csp, card_path, is_plain_length, is_private, method_allowed,
     must_not_store, parse_card_path, request_header_forwarded, response_header_allowed, rewrite_set_cookie,
 };
+use pill_link_protocol::download::is_download_route;
 use pill_link_protocol::frame::data_cost;
 use pill_link_protocol::{Frame, HubId, close};
 
+use crate::config::authority;
 use crate::http::client_ip;
 use crate::limit::{UnlockAttempt, UnlockOutcome};
 use crate::metrics::Metrics;
@@ -79,35 +81,43 @@ fn busy(relay: &Relay) -> Response {
     with_retry_after(own(relay, StatusCode::SERVICE_UNAVAILABLE, BUSY_PAGE, true), 30)
 }
 
-/// The authority (`host[:port]`) of a canonical origin.
-fn authority(origin: &str) -> &str {
-    origin.split_once("://").map_or(origin, |(_, rest)| rest)
-}
-
-/// Whether a request's `Host` names the canonical `origin`.
-fn host_is(origin: &str, headers: &HeaderMap) -> bool {
+/// Whether a request's `Host` names the canonical `origin`. The fully
+/// qualified form (`host.`) is the same host: it must never slip past
+/// [`user_content_hosts_only`].
+pub(crate) fn host_is(origin: &str, headers: &HeaderMap) -> bool {
     let Some(host) = headers.get(header::HOST).and_then(|h| h.to_str().ok()) else {
         return false;
     };
-    let host = host.trim().to_ascii_lowercase();
+    let host = host.trim().to_ascii_lowercase().replacen(".:", ":", 1);
+    let host = host.strip_suffix('.').unwrap_or(&host);
     let want = authority(origin);
     let default_port = if origin.starts_with("https://") { ":443" } else { ":80" };
     host == want || host.strip_suffix(default_port) == Some(want)
 }
 
-/// With a cards origin set, that host answers nothing but cards and
-/// `/healthz`: card pages never share an origin with the relay's own pages.
-pub(crate) async fn cards_host_only(State(relay): State<Arc<Relay>>, request: Request, next: Next) -> Response {
-    if let Some(origin) = relay.config.cards_origin() {
-        let path = request.uri().path();
-        if host_is(&origin, request.headers()) && !path.starts_with("/c/") && path != "/healthz" {
-            // Downloads live on the relay's own origin only; their 404 here
-            // still carries their headers.
-            if pill_link_protocol::download::is_download_route(path) {
-                return crate::download::not_found(&relay);
-            }
-            return (StatusCode::NOT_FOUND, "not found\n").into_response();
+/// Whether a request for `path` is for a user-content host that does not
+/// answer it. With a cards origin set, that host answers nothing but cards
+/// and `/healthz`; with a downloads origin set, that one nothing but
+/// downloads and `/healthz`.
+fn refused_on_its_host(relay: &Relay, headers: &HeaderMap, path: &str) -> bool {
+    let on = |origin: Option<String>| origin.is_some_and(|origin| host_is(&origin, headers));
+    let on_cards = on(relay.config.cards_origin());
+    let on_downloads = on(relay.config.downloads_origin());
+    let answers =
+        (on_cards && path.starts_with("/c/")) || (on_downloads && is_download_route(path)) || path == "/healthz";
+    (on_cards || on_downloads) && !answers
+}
+
+/// Keeps the cards and downloads origins to what hubs serve, which never
+/// shares an origin with the relay's own pages.
+pub(crate) async fn user_content_hosts_only(State(relay): State<Arc<Relay>>, request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    if refused_on_its_host(&relay, request.headers(), path) {
+        // A download's 404 still carries the download headers.
+        if is_download_route(path) {
+            return crate::download::not_found(&relay);
         }
+        return (StatusCode::NOT_FOUND, "not found\n").into_response();
     }
     next.run(request).await
 }
@@ -748,5 +758,16 @@ mod tests {
         headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:9000"));
         assert!(host_is("http://127.0.0.1:9000", &headers));
         assert!(!host_is("https://cards.pill.link", &HeaderMap::new()));
+        // Fully qualified, it is the same host; a longer name never is.
+        for (host, same) in [
+            ("cards.pill.link.", true),
+            ("cards.pill.link.:443", true),
+            ("cards.pill.link.:8443", false),
+            ("cards.pill.link.evil.example", false),
+            ("x.cards.pill.link", false),
+        ] {
+            headers.insert(header::HOST, HeaderValue::from_static(host));
+            assert_eq!(host_is("https://cards.pill.link", &headers), same, "{host}");
+        }
     }
 }

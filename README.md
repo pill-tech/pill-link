@@ -228,6 +228,8 @@ All settings come from environment variables; `pill-link --help` lists them, and
 | `PILL_LINK_APP_URL` | unset (shows a short page) | where `/pair/{hub_id}` sends browsers, and `/secret/{hub_id}` to its `/secret` (no `#` fragment) |
 | `PILL_LINK_SECRETS_URL` | unset (`PILL_LINK_APP_URL/secret`) | where `/secret/{hub_id}` sends browsers first, as `<url>/{hub_id}?relay=…` (no `#` fragment) |
 | `PILL_LINK_CARDS_ORIGIN` | unset (cards on the relay's own origin) | the origin cards (`/c/{hub_id}/{token}`) are served on, such as `https://cards.pill.link`: other hosts 308 there, and it answers nothing but cards and `/healthz` |
+| `PILL_LINK_DOWNLOADS_ORIGIN` | unset (downloads on the relay's own origin) | the origin downloads (`/d/{hub_id}/{token}`) are served on, such as `https://dl.example.com`, best on a separate registrable domain; never the relay's own, the app's or the cards origin. It answers nothing but downloads and `/healthz`, and the relay's own origin then serves none: `/d/…` there is a 404 |
+| `PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN` | `0` | `1`: with a downloads origin set, `/d/…` on the relay's own origin is a 307 there instead of a 404, for links handed out before |
 | `PILL_LINK_CLIENT_IP_HEADER` | unset (peer address) | client address header from a trusted proxy, such as `fly-client-ip` |
 | `PILL_LINK_METRICS_TOKEN` | unset (`/metrics` off) | bearer token for Prometheus `/metrics` (16+ characters) |
 | `PILL_LINK_MAX_FRAME` | `17408` | largest frame payload, in bytes (17408 to 1048576). A card's `CardOpen` (up to 81,933 bytes) is the one frame that may exceed it: hubs that take cards accept it |
@@ -266,7 +268,7 @@ All settings come from environment variables; `pill-link --help` lists them, and
 | `GET /pair/{hub_id}` | where pairing links land (the `#k=…&t=…` fragment never reaches the relay) |
 | `GET /secret/{hub_id}` | where secret-intake links land: 303 to the secret form, no-store, strict CSP, rate-limited (the fragment never reaches the relay; never claimed by the mobile apps) |
 | `GET`/`HEAD`/`POST /c/{hub_id}/{token}[/…]` | cards: plain HTTP a hub that opted in answers through its connection (not end-to-end encrypted: cards are public links), sandboxed CSP, brute-force protection on `/unlock`, a static 503 when the hub is offline ([`docs/protocol.md`](docs/protocol.md#cards-chub_idtoken)) |
-| `GET`/`HEAD /d/{hub_id}/{token}[/{filename}]` | one-shot downloads: a hub that dialed `?downloads=1` streams a file through its connection, always as an attachment nothing can run (sandboxed CSP, `nosniff`, `private, no-store`), on the relay's own origin only, up to `PILL_LINK_MAX_DOWNLOAD_BYTES` ([`docs/protocol.md`](docs/protocol.md#downloads-dhub_idtokenfilename)) |
+| `GET`/`HEAD /d/{hub_id}/{token}[/{filename}]` | one-shot downloads: a hub that dialed `?downloads=1` streams a file through its connection, always as an attachment nothing can run (sandboxed CSP, `nosniff`, `private, no-store`), on `PILL_LINK_DOWNLOADS_ORIGIN` when it is set, else the relay's own origin, up to `PILL_LINK_MAX_DOWNLOAD_BYTES` ([`docs/protocol.md`](docs/protocol.md#downloads-dhub_idtokenfilename)) |
 | `GET /metrics` | Prometheus text, with the bearer token only |
 | `WS /v1/hub/connect/{hub_id}` | hubs (the legacy `/v1/hub/connect` still works here, for older hubs) |
 | `WS /v1/tunnel/{hub_id}` | screens and nodes |
