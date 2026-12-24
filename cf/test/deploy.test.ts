@@ -158,15 +158,31 @@ test("cards stay off in both deployments until a cards origin is set: no opt-in 
 const varsOf = (table: string) =>
   Object.fromEntries([...(toml.tables.get(table) ?? [])].map(([k, v]) => [k, unquote(v)!])) as Record<string, string>;
 
-test("pill.link serves downloads on dl.pillusercontent.com, a routed origin the Worker accepts", () => {
-  const vars = varsOf("env.production.vars");
-  assert.equal(vars.PILL_LINK_DOWNLOADS_ORIGIN, "https://dl.pillusercontent.com");
-  const origin = downloadsOrigin(vars);
-  assert.equal(origin, "https://dl.pillusercontent.com");
-  assert.ok(prod!.get("routes")!.includes(`"${new URL(origin!).host}"`), "its host is routed to this Worker");
+/** The value of `setting` in [env.production.vars], set or written out in a comment for its deploy step. */
+function prodSetting(setting: string): { value: string; on: boolean } | null {
+  const source = readFileSync(new URL("../wrangler.toml", import.meta.url), "utf8");
+  const vars = source.split("\n[env.production.vars]\n")[1]!.split(/\n\[/)[0]!;
+  const lines = [...vars.matchAll(new RegExp(`^(# *)?${setting} = "([^"]*)"$`, "gm"))];
+  assert.ok(lines.length <= 1, `${setting} is written once`);
+  return lines[0] ? { value: lines[0][2]!, on: lines[0][1] === undefined } : null;
+}
+
+// Green at each step of the checklist in wrangler.toml: the route alone, then both vars, then the redirect gone.
+test("pill.link's downloads origin is dl.pillusercontent.com: routed first, usable once it is turned on", () => {
+  const origin = prodSetting("PILL_LINK_DOWNLOADS_ORIGIN");
+  const redirect = prodSetting("PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN");
+  assert.equal(origin?.value, "https://dl.pillusercontent.com");
+  if (redirect) {
+    assert.equal(redirect.value, "1");
+    assert.ok(origin.on || !redirect.on, "the redirect is never on without the origin it leads to");
+  }
+  // As it is once turned on, beside every other setting production has.
+  const vars: Record<string, string> = { ...varsOf("env.production.vars"), PILL_LINK_DOWNLOADS_ORIGIN: origin.value };
+  if (redirect) vars.PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN = redirect.value;
+  assert.equal(downloadsOrigin(vars), "https://dl.pillusercontent.com", "the Worker accepts it");
+  assert.equal(downloadsRedirectRelayOrigin(vars), redirect !== null);
+  assert.ok(prod!.get("routes")!.includes('"dl.pillusercontent.com"'), "its host is routed to this Worker");
   assert.equal(vars.PILL_LINK_PUBLIC_URL, "https://pill.link", "hubs still sign the relay's own origin");
-  // The v1.0.0 -> v1.0.1 bridge: pill.link/d/ is a 307 there for now. Drop the var and flip this to false together.
-  assert.equal(downloadsRedirectRelayOrigin(vars), true);
 });
 
 test("the top level sets no downloads origin, and never names pill.link's downloads domain", () => {

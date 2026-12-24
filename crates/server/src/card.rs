@@ -26,7 +26,7 @@ use pill_link_protocol::download::is_download_route;
 use pill_link_protocol::frame::data_cost;
 use pill_link_protocol::{Frame, HubId, close};
 
-use crate::config::authority;
+use crate::config::{hostname, split_authority};
 use crate::http::client_ip;
 use crate::limit::{UnlockAttempt, UnlockOutcome};
 use crate::metrics::Metrics;
@@ -81,18 +81,32 @@ fn busy(relay: &Relay) -> Response {
     with_retry_after(own(relay, StatusCode::SERVICE_UNAVAILABLE, BUSY_PAGE, true), 30)
 }
 
-/// Whether a request's `Host` names the canonical `origin`. The fully
-/// qualified form (`host.`) is the same host: it must never slip past
-/// [`user_content_hosts_only`].
-pub(crate) fn host_is(origin: &str, headers: &HeaderMap) -> bool {
+/// Whether a request's `Host` is on the host of the canonical `origin`, a
+/// user-content origin that must never answer the relay's own routes
+/// ([`user_content_hosts_only`]). The fully qualified form (`host.`) is the
+/// same host. An origin with no port of its own has its hostname on every
+/// port. One that names a port, or shares its hostname with the relay's own
+/// origin (`relay`; then only the port tells them apart), is matched with its
+/// port.
+pub(crate) fn host_is(origin: &str, relay: &str, headers: &HeaderMap) -> bool {
     let Some(host) = headers.get(header::HOST).and_then(|h| h.to_str().ok()) else {
         return false;
     };
-    let host = host.trim().to_ascii_lowercase().replacen(".:", ":", 1);
-    let host = host.strip_suffix('.').unwrap_or(&host);
-    let want = authority(origin);
-    let default_port = if origin.starts_with("https://") { ":443" } else { ":80" };
-    host == want || host.strip_suffix(default_port) == Some(want)
+    let host = host.trim().to_ascii_lowercase();
+    let (name, port) = split_authority(&host);
+    let name = name.strip_suffix('.').unwrap_or(name);
+    let Some((scheme, authority)) = origin.split_once("://") else {
+        return false;
+    };
+    let (want, want_port) = split_authority(authority);
+    if name != want {
+        return false;
+    }
+    if want_port.is_none() && hostname(relay).as_deref() != Some(want) {
+        return true;
+    }
+    let default_port = if scheme == "https" { "443" } else { "80" };
+    port.unwrap_or(default_port) == want_port.unwrap_or(default_port)
 }
 
 /// Whether a request for `path` is for a user-content host that does not
@@ -100,7 +114,7 @@ pub(crate) fn host_is(origin: &str, headers: &HeaderMap) -> bool {
 /// and `/healthz`; with a downloads origin set, that one nothing but
 /// downloads and `/healthz`.
 fn refused_on_its_host(relay: &Relay, headers: &HeaderMap, path: &str) -> bool {
-    let on = |origin: Option<String>| origin.is_some_and(|origin| host_is(&origin, headers));
+    let on = |origin: Option<String>| origin.is_some_and(|origin| host_is(&origin, relay.origin(), headers));
     let on_cards = on(relay.config.cards_origin());
     let on_downloads = on(relay.config.downloads_origin());
     let answers =
@@ -167,7 +181,7 @@ pub(crate) async fn card(
     };
     let query = parts.uri.query().unwrap_or("");
     let served_at = match relay.config.cards_origin() {
-        Some(cards) if !host_is(&cards, &parts.headers) => {
+        Some(cards) if !host_is(&cards, relay.origin(), &parts.headers) => {
             let to = if query.is_empty() {
                 format!("{cards}{path}")
             } else {
@@ -748,28 +762,56 @@ mod tests {
 
     #[test]
     fn hosts_match_their_origin() {
-        let mut headers = HeaderMap::new();
-        headers.insert(header::HOST, HeaderValue::from_static("Cards.Pill.Link"));
-        assert!(host_is("https://cards.pill.link", &headers));
-        headers.insert(header::HOST, HeaderValue::from_static("cards.pill.link:443"));
-        assert!(host_is("https://cards.pill.link", &headers));
-        headers.insert(header::HOST, HeaderValue::from_static("cards.pill.link:8443"));
-        assert!(!host_is("https://cards.pill.link", &headers));
-        headers.insert(header::HOST, HeaderValue::from_static("pill.link"));
-        assert!(!host_is("https://cards.pill.link", &headers));
-        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:9000"));
-        assert!(host_is("http://127.0.0.1:9000", &headers));
-        assert!(!host_is("https://cards.pill.link", &HeaderMap::new()));
-        // Fully qualified, it is the same host; a longer name never is.
+        let on = |origin: &str, relay: &str, host: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::HOST, HeaderValue::from_static(host));
+            host_is(origin, relay, &headers)
+        };
+        // An origin with no port: its hostname, fully qualified or not, on
+        // any port; a longer name never is.
         for (host, same) in [
+            ("Cards.Pill.Link", true),
+            ("cards.pill.link:443", true),
+            ("cards.pill.link:8443", true),
+            ("cards.pill.link:", true),
             ("cards.pill.link.", true),
             ("cards.pill.link.:443", true),
-            ("cards.pill.link.:8443", false),
-            ("cards.pill.link.evil.example", false),
+            ("cards.pill.link.:8443", true),
+            ("pill.link", false),
             ("x.cards.pill.link", false),
+            ("cards.pill.link.evil.example", false),
+            ("[::1]", false),
         ] {
-            headers.insert(header::HOST, HeaderValue::from_static(host));
-            assert_eq!(host_is("https://cards.pill.link", &headers), same, "{host}");
+            assert_eq!(on("https://cards.pill.link", "https://pill.link", host), same, "{host}");
         }
+        // One with a port: that port alone.
+        for (host, same) in [
+            ("localhost:9000", true),
+            ("localhost.:9000", true),
+            ("localhost:9001", false),
+            ("localhost", false),
+        ] {
+            assert_eq!(
+                on("http://localhost:9000", "http://127.0.0.1:9000", host),
+                same,
+                "{host}"
+            );
+        }
+        // One that shares the relay's hostname: only the port tells them apart.
+        for (host, same) in [
+            ("pill.link", true),
+            ("pill.link:443", true),
+            ("pill.link:8443", false),
+            ("pill.link:80", false),
+        ] {
+            assert_eq!(on("https://pill.link", "https://pill.link:8443", host), same, "{host}");
+        }
+        assert!(on("http://[::1]", "http://127.0.0.1:1", "[::1]:9000"));
+        assert!(!on("http://[::1]:9000", "http://127.0.0.1:1", "[::1]:9001"));
+        assert!(!host_is(
+            "https://cards.pill.link",
+            "https://pill.link",
+            &HeaderMap::new()
+        ));
     }
 }

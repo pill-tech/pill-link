@@ -726,7 +726,7 @@ uses `https://dl.pillusercontent.com`).
 With `PILL_LINK_DOWNLOADS_ORIGIN` set:
 
 - that host answers nothing but `/d/…` and `/healthz` (`404` otherwise,
-  waking no hub). The request head's `origin` is the downloads origin;
+  waking no hub), on every port unless the origin names one. The request head's `origin` is the downloads origin;
 - **no other host serves a byte of a download.** `/d/…` on the relay's own
   host is checked as above (`429`, `405`, `404`, `414`), and is then a
   `404`. With `PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN=1` (or `true`) it
@@ -735,8 +735,9 @@ With `PILL_LINK_DOWNLOADS_ORIGIN` set:
   (percent-encoding kept, query dropped), never anything from its `Host` or
   other headers, with the download headers below and no body. Neither asks
   the hub, so a one-shot link is not spent on the way;
-- it must be a plain `http(s)` origin, on another host than
-  `PILL_LINK_PUBLIC_URL`, `PILL_LINK_APP_URL` and `PILL_LINK_CARDS_ORIGIN`.
+- it must be a plain `http(s)` origin with no trailing dot, on another
+  hostname (whatever the scheme or port) than `PILL_LINK_PUBLIC_URL`,
+  `PILL_LINK_APP_URL`, `PILL_LINK_CARDS_ORIGIN` and `PILL_LINK_SECRETS_URL`.
   The Rust relay refuses to start otherwise. The Cloudflare relay fails
   closed: every `/d/…` is a `404` until it is fixed.
 

@@ -319,6 +319,11 @@ test("redirect on: the relay's own host answers 307 to the same raw path on the 
     // The hop it leads to serves it.
     await assertServed(env, DL, DL);
   }
+  // The relay's own host on another port is still the relay's own.
+  const port = await ask(redirecting(), `https://pill.link:8443${LINK}`);
+  assert.equal(port.status, 307);
+  assert.equal(port.headers.get("location"), `${DL}${LINK}`);
+  await assertNoDownloads(isolated(), "https://pill.link:8443");
   // Another host of the relay's (its workers.dev one) never names the target.
   const other = await ask(redirecting(), `https://evil.example${LINK}`);
   assert.equal(other.headers.get("location"), `${DL}${LINK}`);
@@ -371,8 +376,8 @@ test("the downloads host answers downloads and health only, waking and spending 
     { PILL_LINK_CARDS_ORIGIN: CARDS },
     { PILL_LINK_PUBLIC_URL: undefined },
   ]) {
-    // `host.` is the same host, fully qualified.
-    for (const origin of [DL, `${DL}.`, "https://DL.example.net:443"]) {
+    // `host.` is the same host, fully qualified, and Cloudflare delivers its other HTTPS ports to a Worker too.
+    for (const origin of [DL, `${DL}.`, "https://DL.example.net:443", `${DL}:8443`, `${DL}.:2053`]) {
       const env = isolated(extra);
       for (const path of [...RELAY_PATHS, "/c", "/c/", CARD, `${CARD}/og.png`]) {
         for (const init of [{}, { method: "POST", body: "{}" }, { headers: { Upgrade: "websocket" } }]) {
@@ -397,6 +402,7 @@ test("a cards origin beside it: each host answers its own kind only", async () =
   for (const make of [isolated, redirecting]) {
     const env = make({ PILL_LINK_CARDS_ORIGIN: CARDS });
     await assertNoDownloads(env, CARDS);
+    await assertNoDownloads(env, `${CARDS}:8443`);
     assert.equal(spent(env), 0, "the cards host's 404 spends nothing");
     await assertServed(env, DL, DL);
     assert.equal((await ask(env, `${CARDS}${CARD}`)).status, 200);
@@ -406,10 +412,28 @@ test("a cards origin beside it: each host answers its own kind only", async () =
 });
 
 test("an unusable or conflicting downloads origin fails closed: no host serves or redirects a download", async () => {
-  for (const bad of ["https://pill.link", "http://pill.link", "https://app.pill.link", CARDS, "http://cards.example.org", "not a url", `${DL}/files`]) {
+  for (const bad of [
+    "https://pill.link",
+    "http://pill.link",
+    "https://pill.link.",
+    "https://pill.link:8443",
+    "https://app.pill.link",
+    "https://secrets.pill.link",
+    CARDS,
+    "http://cards.example.org",
+    "not a url",
+    `${DL}/files`,
+    `${DL}.`,
+  ]) {
     for (const make of [isolated, redirecting]) {
-      const env = make({ PILL_LINK_DOWNLOADS_ORIGIN: bad, PILL_LINK_CARDS_ORIGIN: CARDS });
-      for (const origin of ["https://pill.link", "https://app.pill.link", CARDS, DL]) await assertNoDownloads(env, origin);
+      const env = make({
+        PILL_LINK_DOWNLOADS_ORIGIN: bad,
+        PILL_LINK_CARDS_ORIGIN: CARDS,
+        PILL_LINK_SECRETS_URL: "https://secrets.pill.link",
+      });
+      for (const origin of ["https://pill.link", "https://pill.link:8443", "https://app.pill.link", "https://secrets.pill.link", CARDS, DL]) {
+        await assertNoDownloads(env, origin);
+      }
       // The relay itself keeps answering, and so do its cards.
       assert.equal((await ask(env, "https://pill.link/")).status, 200, bad);
       assert.equal((await ask(env, `https://pill.link/pair/${HUB}`)).status, 303, bad);

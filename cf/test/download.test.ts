@@ -322,6 +322,9 @@ test("the downloads origin is a canonical http(s) origin, or unset", () => {
     "https://dl.example.net/#f",
     "https://dl.example.net:0",
     "https://dl.example.net:99999",
+    // Never matched by a request, whose host is read without the dot.
+    "https://dl.example.net.",
+    "https://dl.example.net.:8443",
     "https://dl.example.net, https://other.example",
     // A host the URL parser refuses must not throw on every request.
     "https://999.999.999.999",
@@ -332,19 +335,29 @@ test("the downloads origin is a canonical http(s) origin, or unset", () => {
   }
 });
 
-test("a downloads origin on the relay's, the app's or the cards origin's host is unusable", () => {
+test("a downloads origin on the host of the relay, the app, the cards origin or the secret form is unusable", () => {
   const env = {
     PILL_LINK_PUBLIC_URL: "https://pill.link",
     PILL_LINK_APP_URL: "https://app.pill.link/x",
     PILL_LINK_CARDS_ORIGIN: "https://cards.example.org",
+    PILL_LINK_SECRETS_URL: "https://secrets.pill.link/form?x=1",
   };
-  // Whatever the scheme: routes are kept apart by host.
-  for (const host of ["PILL.link", "app.pill.link", "cards.example.org"]) {
-    for (const scheme of ["https", "http"]) {
-      const taken = { ...env, PILL_LINK_DOWNLOADS_ORIGIN: `${scheme}://${host}/` };
-      assert.equal(downloadsOrigin(taken), null, `${scheme}://${host}`);
+  // Whatever the scheme or port: routes are kept apart by hostname.
+  for (const host of ["PILL.link", "app.pill.link", "cards.example.org", "secrets.pill.link"]) {
+    for (const own of [`https://${host}/`, `http://${host}`, `https://${host}:8443`, `https://${host}.`]) {
+      const taken = { ...env, PILL_LINK_DOWNLOADS_ORIGIN: own };
+      assert.equal(downloadsOrigin(taken), null, own);
       assert.equal(downloadsOriginSet(taken), true);
     }
+  }
+  // However the other setting writes the host.
+  for (const [name, other] of [
+    ["PILL_LINK_PUBLIC_URL", "https://dl.example.net:8443"],
+    ["PILL_LINK_PUBLIC_URL", "https://DL.example.net."],
+    ["PILL_LINK_APP_URL", "https://user@dl.example.net/x"],
+    ["PILL_LINK_SECRETS_URL", "http://dl.example.net:3000?y"],
+  ] as const) {
+    assert.equal(downloadsOrigin({ PILL_LINK_DOWNLOADS_ORIGIN: "https://dl.example.net", [name]: other }), null, `${name}=${other}`);
   }
   assert.equal(downloadsOrigin({ ...env, PILL_LINK_DOWNLOADS_ORIGIN: "https://dl.pill.link" }), "https://dl.pill.link");
 });
@@ -358,13 +371,28 @@ test("only 1 or true turns the redirect on", () => {
   }
 });
 
-test("a host is matched whole, fully qualified or not", () => {
-  const on = (url: string, origin = "https://dl.example.net") => onHostOf(new URL(url), origin);
-  for (const same of ["https://dl.example.net/x", "https://DL.example.net:443", "https://dl.example.net./x", "http://dl.example.net"]) {
+test("a host is matched whole, fully qualified or not, on any port unless the origin names one", () => {
+  const on = (url: string, origin = "https://dl.example.net", relay?: string) => onHostOf(new URL(url), origin, relay);
+  for (const same of [
+    "https://dl.example.net/x",
+    "https://DL.example.net:443",
+    "https://dl.example.net./x",
+    "http://dl.example.net",
+    "https://dl.example.net:8443",
+    "https://dl.example.net.:2053/x",
+    "http://dl.example.net:8080",
+  ]) {
     assert.ok(on(same), same);
+    assert.ok(on(same, "https://dl.example.net", "https://pill.link"), same);
   }
-  for (const other of ["https://example.net", "https://x.dl.example.net", "https://dl.example.net.evil.example", "https://dl.example.net:8443"]) {
+  for (const other of ["https://example.net", "https://x.dl.example.net", "https://dl.example.net.evil.example", "https://x.dl.example.net:8443"]) {
     assert.ok(!on(other), other);
   }
+  // An origin with a port: that port alone.
   assert.ok(on("http://localhost.:8788/", "http://localhost:8788"));
+  assert.ok(!on("http://localhost:8789/", "http://localhost:8788"));
+  assert.ok(!on("http://localhost/", "http://localhost:8788"));
+  // One that shares the relay's hostname: only the port tells them apart.
+  assert.ok(on("https://pill.link/", "https://pill.link", "https://pill.link:8443"));
+  assert.ok(!on("https://pill.link:8443/", "https://pill.link", "https://pill.link:8443"));
 });

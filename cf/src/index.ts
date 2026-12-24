@@ -253,7 +253,7 @@ async function card(request: Request, env: WorkerEnv, url: URL): Promise<Respons
   const target = parseCardPath(url.pathname);
   if (!target) return cardError(env, 404, "not found");
   const cards = cardsOrigin(env);
-  if (cards && !onHostOf(url, cards)) {
+  if (cards && !onHostOf(url, cards, env.PILL_LINK_PUBLIC_URL)) {
     return cardError(env, 308, "moved to the cards origin", { Location: `${cards}${url.pathname}${url.search}` });
   }
   const methods = allowedMethods(target.subpath);
@@ -312,7 +312,7 @@ async function download(request: Request, env: WorkerEnv, url: URL): Promise<Res
   const query = url.search.startsWith("?") ? url.search.slice(1) : url.search;
   if (new TextEncoder().encode(query).length > MAX_CARD_QUERY) return downloadError(414, "query too long");
   const downloads = downloadsOrigin(env);
-  if (downloadsOriginSet(env) && !(downloads && onHostOf(url, downloads))) {
+  if (downloadsOriginSet(env) && !(downloads && onHostOf(url, downloads, env.PILL_LINK_PUBLIC_URL))) {
     // Off the downloads host. An unusable downloads origin has no host: a 404 everywhere, never a file from here.
     return downloads && downloadsRedirectRelayOrigin(env)
       ? downloadRedirect(downloads, url.pathname)
@@ -350,8 +350,8 @@ async function route(request: Request, env: WorkerEnv, ctx: ExecutionContext): P
   // secrets, hubs or tunnels.
   const cards = cardsOrigin(env);
   const downloads = downloadsOrigin(env);
-  const onCards = cards !== null && onHostOf(url, cards);
-  const onDownloads = downloads !== null && onHostOf(url, downloads);
+  const onCards = cards !== null && onHostOf(url, cards, env.PILL_LINK_PUBLIC_URL);
+  const onDownloads = downloads !== null && onHostOf(url, downloads, env.PILL_LINK_PUBLIC_URL);
   if (onCards || onDownloads) {
     const answers = (onCards && isCardPath(path)) || (onDownloads && isDownloadRoute(path)) || path === "/healthz";
     // A download's 404 still carries the download headers.

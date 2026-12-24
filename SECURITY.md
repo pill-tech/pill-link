@@ -58,8 +58,8 @@ something other than what was released (checksums, signatures, image contents).
   a byte of a download (`/d/…`), and that host answers nothing but downloads and `/healthz`. The
   relay's own `/d/…` is a 404, or with `PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN` a 307 whose target
   is only ever the configured origin and a checked download path. A downloads origin that is
-  malformed, or is the relay's own, the app's or the cards origin, stops the Rust relay from
-  starting and turns downloads off on the Cloudflare relay. Unset, downloads come from the relay's
+  malformed, or on the hostname of the relay, the app, the cards origin or the secret form, stops the
+  Rust relay from starting and turns downloads off on the Cloudflare relay. Unset, downloads come from the relay's
   own origin, always as attachments nothing can run ([`docs/protocol.md`](docs/protocol.md#downloads-origin)).
 - **One machine per relay.** Routing lives in memory. Two instances behind one name are
   split-brain (devices told the hub is offline), not a security hole, but every deploy template

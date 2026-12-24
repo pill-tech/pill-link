@@ -652,8 +652,14 @@ async fn the_downloads_host_answers_downloads_and_health_only() {
     let identity = Arc::new(HubIdentity::generate());
     let (seen, _hub) = hub(&relay, &identity, true, true).await;
 
-    for host in ["dl.example.net", "DL.example.net:443", "dl.example.net."] {
-        let host = [("Host", host), ("Authorization", "Bearer 0123456789abcdef0123")];
+    for name in [
+        "dl.example.net",
+        "DL.example.net:443",
+        "dl.example.net.",
+        "dl.example.net:8443",
+        "dl.example.net.:2053",
+    ] {
+        let host = [("Host", name), ("Authorization", "Bearer 0123456789abcdef0123")];
         let mut paths = relay_paths(&identity);
         // No cards there either, though this relay serves them on its own host.
         paths.extend(["/c/".to_owned(), card(&identity)]);
@@ -662,9 +668,15 @@ async fn the_downloads_host_answers_downloads_and_health_only() {
             assert_eq!(status, 404, "{path} {host:?}");
             assert_eq!(header(&head, "location"), None, "{path}");
         }
-        assert_eq!(seen.requests.load(Ordering::SeqCst), 0);
+        assert_eq!(seen.requests.swap(0, Ordering::SeqCst), 0);
         assert_eq!(http(relay.addr(), "GET", "/healthz", &host).await.0, 200);
+        assert_served(&relay, &identity, &[("Host", name)], "https://dl.example.net").await;
+        assert_eq!(seen.requests.swap(0, Ordering::SeqCst), 1);
     }
+    // The relay's own host on another port is still the relay's own: a 307.
+    let (status, head, body) = http(relay.addr(), "GET", &link(&identity, ""), &[("Host", "pill.link:8443")]).await;
+    let to = format!("https://dl.example.net{}", link(&identity, ""));
+    assert_redirect(status, &head, &body, &to);
     let (status, head, _) = http(
         relay.addr(),
         "POST",
@@ -689,6 +701,12 @@ async fn cards_and_downloads_origins_answer_their_own_kind() {
     let cards = [("Host", "cards.example.org")];
     // The redirect is the relay's own host's alone.
     assert_no_downloads(&relay, &identity, &cards).await;
+    // On any port.
+    let cards_8443 = [("Host", "cards.example.org:8443")];
+    assert_no_downloads(&relay, &identity, &cards_8443).await;
+    for path in relay_paths(&identity) {
+        assert_eq!(http(relay.addr(), "GET", &path, &cards_8443).await.0, 404, "{path}");
+    }
     let (status, head, _) = http(relay.addr(), "GET", &card(&identity), &[DL]).await;
     assert_eq!((status, header(&head, "location")), (404, None));
     assert_eq!(seen.requests.load(Ordering::SeqCst), 0);
@@ -699,19 +717,28 @@ async fn cards_and_downloads_origins_answer_their_own_kind() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_relay_refuses_to_start_on_a_conflicting_downloads_origin() {
-    for (public, app, cards) in [
-        (Some("https://dl.example.net"), None, None),
-        (None, Some("https://dl.example.net/app"), None),
-        (None, None, Some("https://dl.example.net")),
-    ] {
+    type Set = fn(&mut Config, String);
+    let settings: [(&str, Set); 4] = [
+        ("public_url", |c, url| c.public_url = Some(url)),
+        ("app_url", |c, url| c.app_url = Some(url)),
+        ("cards_origin", |c, url| c.cards_origin = Some(url)),
+        ("secrets_url", |c, url| c.secrets_url = Some(url)),
+    ];
+    for (name, set) in settings {
+        for url in [
+            "https://dl.example.net",
+            "http://dl.example.net",
+            "https://dl.example.net:8443",
+        ] {
+            let mut config = isolated_config(false);
+            set(&mut config, url.into());
+            assert!(RunningRelay::start(config).await.is_err(), "{name}={url}");
+        }
+    }
+    for bad in ["https://dl.example.net.", "wss://dl.example.net"] {
         let mut config = isolated_config(false);
-        config.public_url = public.map(Into::into);
-        config.app_url = app.map(Into::into);
-        config.cards_origin = cards.map(Into::into);
-        assert!(
-            RunningRelay::start(config).await.is_err(),
-            "{public:?} {app:?} {cards:?}"
-        );
+        config.downloads_origin = Some(bad.into());
+        assert!(RunningRelay::start(config).await.is_err(), "{bad}");
     }
 }
 

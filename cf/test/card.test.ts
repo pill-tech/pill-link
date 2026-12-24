@@ -250,6 +250,7 @@ test("the card CSP: sandboxed scripts, framed by the relay and the Pill app only
   assert.equal(cardScope(broken, `/c/${"a".repeat(32)}/Q2FyZHNBcmVQdWJsaWNMaW5r`), null);
   assert.equal(cardsOrigin({}), null);
   assert.equal(cardsOrigin({ PILL_LINK_CARDS_ORIGIN: "cards.pill.link" }), null);
+  assert.equal(cardsOrigin({ PILL_LINK_CARDS_ORIGIN: "https://cards.pill.link." }), null, "no request's host has the dot");
 });
 
 test("card scopes: only a canonical http(s) origin and an exact card path ever reach the CSP", () => {

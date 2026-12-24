@@ -13,8 +13,8 @@
 // headers a file transfer needs from the hub.
 
 import { canonicalOrigin, isHubId } from "./auth.ts";
-import { appOrigin, cardsOrigin, isAssetSegment, isCardToken } from "./card.ts";
-import { redirectBase } from "./http.ts";
+import { isAssetSegment, isCardToken } from "./card.ts";
+import { hostnameOf, redirectBase } from "./http.ts";
 
 /** Every download path starts with this. */
 export const DOWNLOAD_PREFIX = "/d/";
@@ -59,6 +59,7 @@ export interface DownloadsGateEnv {
   PILL_LINK_CARDS_ORIGIN?: string;
   PILL_LINK_PUBLIC_URL?: string;
   PILL_LINK_APP_URL?: string;
+  PILL_LINK_SECRETS_URL?: string;
 }
 
 /** Whether a downloads origin is set at all, usable or not: then the relay's own origin never serves a download. */
@@ -68,25 +69,24 @@ export function downloadsOriginSet(env: DownloadsGateEnv): boolean {
 
 /**
  * The origin downloads are served at (`PILL_LINK_DOWNLOADS_ORIGIN`), or null when unset or unusable: anything but an
- * `http(s)://host[:port]` (a path, user info, a query, a fragment), or one on the host of the relay's configured public
- * URL, the Pill app or the cards origin (whatever the scheme: hosts are what routes are kept apart by). The Rust relay
- * refuses those at start; here they fail closed: {@link downloadsOriginSet} still holds, so no host serves or redirects
- * a download. Only configured origins are compared, never the request's own (see `cardsOrigin`).
+ * `http(s)://host[:port]` (a path, user info, a query, a fragment, a trailing dot), or one on the hostname of the
+ * relay's configured public URL, the Pill app, the cards origin or the secret form, whatever the scheme or port. The
+ * Rust relay refuses those at start; here they fail closed: {@link downloadsOriginSet} still holds, so no host serves or
+ * redirects a download. Only configured origins are compared, never the request's own (see `cardsOrigin`).
  */
 export function downloadsOrigin(env: DownloadsGateEnv): string | null {
   const base = redirectBase(env.PILL_LINK_DOWNLOADS_ORIGIN);
   const canonical = base && canonicalOrigin(base, false);
   if (!canonical) return null;
+  let own: URL;
   try {
-    const own = new URL(canonical);
-    const relay = env.PILL_LINK_PUBLIC_URL ? canonicalOrigin(env.PILL_LINK_PUBLIC_URL, false) : null;
-    for (const other of [relay, appOrigin(env.PILL_LINK_APP_URL), cardsOrigin(env)]) {
-      if (other && new URL(other).host === own.host) return null;
-    }
-    return own.origin;
+    own = new URL(canonical);
   } catch {
     return null;
   }
+  if (own.hostname.endsWith(".")) return null;
+  const others = [env.PILL_LINK_PUBLIC_URL, env.PILL_LINK_APP_URL, env.PILL_LINK_CARDS_ORIGIN, env.PILL_LINK_SECRETS_URL];
+  return others.some((other) => hostnameOf(other) === own.hostname) ? null : own.origin;
 }
 
 /**

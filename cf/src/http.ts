@@ -60,12 +60,25 @@ export function redirectBase(value: string | undefined): string | null {
   return url;
 }
 
+/** A URL's hostname with no port and no trailing dot (`host.` is `host`, fully qualified), or null for no URL. */
+export function hostnameOf(url: string | undefined): string | null {
+  try {
+    return new URL(url?.trim() ?? "").hostname.replace(/\.$/, "") || null;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Whether `url` names the host of the canonical `origin`. The fully qualified form (`host.`) is the same host: it must
- * never slip past the routing that keeps a user-content host apart from the relay's own.
+ * Whether `url` is on the host of the canonical `origin`, a user-content origin that must never answer the relay's own
+ * routes. An origin with no port of its own has its hostname on every port: Cloudflare hands a Worker its other HTTPS
+ * ports too (`:8443`, `:2053`). One that names a port, or shares its hostname with the relay's public URL (then only the
+ * port tells them apart), is matched with its port.
  */
-export function onHostOf(url: URL, origin: string): boolean {
-  return url.host.replace(/\.(?=:\d+$|$)/, "") === new URL(origin).host;
+export function onHostOf(url: URL, origin: string, publicUrl?: string): boolean {
+  const own = new URL(origin);
+  if (hostnameOf(url.href) !== own.hostname) return false;
+  return (own.port === "" && hostnameOf(publicUrl) !== own.hostname) || url.port === own.port;
 }
 
 /** `base` with `segment` appended to its path and `query` to its query (which it may already have). */

@@ -212,14 +212,14 @@ domain route of its own beside the relay's: a file any hub shares can be flagged
 served from the relay's domain it can put that domain, and with it every pairing link, on a
 blocklist. The redirect is for links handed out before the origin was set. It is sent before the
 hub's object is asked, so a one-shot link is not spent on it, and its target is only ever the
-configured origin and the link's checked path (no query). A downloads origin that is malformed, or on
-the host of the configured public URL, the app or the cards origin, **fails closed**: `/d/…` is a 404
-everywhere, never a file from the relay's own origin.
+configured origin and the link's checked path (no query). A downloads origin that is malformed (a
+trailing dot included), or on the hostname of the configured public URL, the app, the cards origin or
+the secret form, whatever the port, **fails closed**: `/d/…` is a 404 everywhere, never a file from
+the relay's own origin. Cloudflare delivers a hostname's other HTTPS ports (`:8443`, `:2053`) to the
+Worker too: a downloads or cards origin with no port of its own is held to its routes on all of them.
 
-pill.link serves downloads at `https://dl.pillusercontent.com`, from the same Worker and objects. For
-now `https://pill.link/d/…`, which v1.0.0 hubs hand out, is a 307 there; once v1.0.1 has soaked on
-Stable, remove `PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN` from `[env.production.vars]` and it is a
-404.
+pill.link's is `https://dl.pillusercontent.com`, on the same Worker and objects, turned on in two
+deploys ([below](#pilllink)).
 
 The Worker limits downloads per address with cards (`CARD_LIMITER`, before the hub id is read; no
 binding of its own; a redirect and the download it leads to count one each), refuses anything else
@@ -436,10 +436,10 @@ point your hub at the relay and pair through it: [docs/self-hosting.md](../docs/
 
 ### pill.link
 
-For the maintainers of `pill.link` only. `[env.production]` is `pill.link`: the Worker keeps its name `pill-link` (and so its Durable
-Objects), the `pill.link` custom domain, `PILL_LINK_PUBLIC_URL = "https://pill.link"` (exactly the
-origin hubs dial: it is what they sign, and two relays must never share an origin) and the metrics
-dataset. To deploy it:
+For the maintainers of `pill.link` only. `[env.production]` is `pill.link`: the Worker keeps its name
+`pill-link` (and so its Durable Objects), the `pill.link` and `dl.pillusercontent.com` (downloads
+only) custom domains, `PILL_LINK_PUBLIC_URL = "https://pill.link"` (exactly the origin hubs dial: it
+is what they sign, and two relays must never share an origin) and the metrics dataset. To deploy it:
 
 ```sh
 npm run build:production   # npx wrangler deploy --dry-run --env production --outdir dist-production
@@ -455,3 +455,21 @@ Before cutover, also check the `pill.link` zone has Network Error Logging off (z
 it on, browsers report failed URLs, hub ids included, to Cloudflare, and keep the policy for up to
 7 days even after it is turned off): `curl -sI https://pill.link/healthz` (and the staging origin)
 must show neither a `nel` nor a `report-to` header. `test/config.test.ts` cannot see zone settings.
+
+Downloads move to `dl.pillusercontent.com` in two deploys, so that `pill.link/d/…` never leads to a
+host that does not answer yet (a new custom domain takes a while to get its certificate):
+
+1. Deploy `wrangler.toml` as it is: the route is there, the two settings are commented out, and
+   `pill.link/d/…` serves downloads as before. Then check, before going on:
+   - `curl -sSI https://dl.pillusercontent.com/healthz` is a 200 over a valid certificate;
+   - the `pillusercontent.com` zone has **Network Error Logging off** (a download link's secret is its
+     path, which a report would carry): that answer has neither a `nel` nor a `report-to` header;
+   - the zone has **Always Use HTTPS on**: `curl -sSI http://dl.pillusercontent.com/healthz` is a 301
+     to `https://`.
+2. Uncomment `PILL_LINK_DOWNLOADS_ORIGIN` and `PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN` in
+   `[env.production.vars]` and deploy again. Do not leave long between the two: until this one,
+   `dl.pillusercontent.com` answers every route `pill.link` does. Then `https://dl.pillusercontent.com/`
+   is a 404, and `https://pill.link/d/…`, which v1.0.0 hubs hand out, a 307.
+
+Once v1.0.1, which links to the downloads origin itself, has soaked on Stable, remove
+`PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN` and deploy: `pill.link/d/…` is a 404.

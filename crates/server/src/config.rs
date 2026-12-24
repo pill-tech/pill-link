@@ -165,7 +165,8 @@ pub struct Config {
     /// cards are served on the relay's own origin (always sandboxed).
     pub cards_origin: Option<String>,
     /// The origin downloads are served on (`https://dl.example.com`), on a
-    /// host of its own: never the relay's, the app's or the cards origin's.
+    /// host of its own, on any port: never the relay's, the app's, the cards
+    /// origin's or the secret form's.
     /// When set, that origin answers nothing but downloads and `/healthz`,
     /// and the relay's own serves none (see
     /// `downloads_redirect_relay_origin`). When unset, downloads are served
@@ -286,9 +287,34 @@ impl fmt::Debug for Config {
     }
 }
 
-/// The authority (`host[:port]`) of a canonical origin.
-pub(crate) fn authority(origin: &str) -> &str {
-    origin.split_once("://").map_or(origin, |(_, rest)| rest)
+/// An authority's host (an IPv6 address in its brackets) and its port, if it
+/// names one.
+pub(crate) fn split_authority(authority: &str) -> (&str, Option<&str>) {
+    let end = match authority.strip_prefix('[') {
+        Some(_) => authority.find(']').map_or(authority.len(), |at| at + 1),
+        None => authority.find(':').unwrap_or(authority.len()),
+    };
+    let (host, port) = authority.split_at(end);
+    (host, port.strip_prefix(':').filter(|p| !p.is_empty()))
+}
+
+/// The hostname a URL names, lower case: no scheme, user info or port, and no
+/// trailing dot (`host.` is `host`, fully qualified).
+pub(crate) fn hostname(url: &str) -> Option<String> {
+    let (_, rest) = url.trim().split_once("://")?;
+    let authority = rest.split(['/', '?', '#', '\\']).next()?;
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let host = split_authority(authority).0.to_ascii_lowercase();
+    let host = host.strip_suffix('.').unwrap_or(&host);
+    (!host.is_empty()).then(|| host.to_owned())
+}
+
+/// Whether a canonical origin's host ends in a dot. Requests are matched
+/// without one, so such an origin would never be reached: each request sent
+/// there would be sent there again.
+fn ends_in_a_dot(origin: &str) -> bool {
+    let authority = origin.split_once("://").map_or(origin, |(_, rest)| rest);
+    split_authority(authority).0.ends_with('.')
 }
 
 impl Config {
@@ -654,6 +680,9 @@ impl Config {
         if let Some(url) = &self.cards_origin {
             let origin = parse_origin(url)
                 .map_err(|e| format!("PILL_LINK_CARDS_ORIGIN must be an origin like https://cards.pill.link: {e}"))?;
+            if ends_in_a_dot(&origin) {
+                return Err("PILL_LINK_CARDS_ORIGIN must not end in a dot".into());
+            }
             if self.public_url.as_deref().and_then(|u| parse_origin(u).ok()).as_deref() == Some(origin.as_str()) {
                 return Err("PILL_LINK_CARDS_ORIGIN must not be the relay's own origin".into());
             }
@@ -662,22 +691,27 @@ impl Config {
             let origin = parse_origin(url).map_err(|e| {
                 format!("PILL_LINK_DOWNLOADS_ORIGIN must be an origin like https://dl.example.com: {e}")
             })?;
-            // By host, whatever the scheme: routes are kept apart by host, so
-            // http://pill.link would take https://pill.link's routes away.
-            if authority(&origin) == authority(&self.auth_origin(self.listen)) {
-                return Err("PILL_LINK_DOWNLOADS_ORIGIN must not be the relay's own origin".into());
+            // `parse_origin` takes ws(s) for http(s); browsers, and the
+            // Cloudflare relay, do not.
+            if !(url.starts_with("https://") || url.starts_with("http://")) {
+                return Err("PILL_LINK_DOWNLOADS_ORIGIN must start with https:// or http://".into());
             }
-            if self
-                .app_origin()
-                .is_some_and(|app| authority(&app) == authority(&origin))
-            {
-                return Err("PILL_LINK_DOWNLOADS_ORIGIN must not be the Pill app's origin".into());
+            if ends_in_a_dot(&origin) {
+                return Err("PILL_LINK_DOWNLOADS_ORIGIN must not end in a dot".into());
             }
-            if self
-                .cards_origin()
-                .is_some_and(|cards| authority(&cards) == authority(&origin))
-            {
-                return Err("PILL_LINK_DOWNLOADS_ORIGIN must not be the cards origin".into());
+            // By hostname, whatever the scheme or port: that is what keeps the
+            // downloads host's routes apart from everyone else's.
+            let own = hostname(&origin);
+            let relay = self.auth_origin(self.listen);
+            for (other, whose) in [
+                (Some(relay.as_str()), "the relay's own"),
+                (self.app_url.as_deref(), "the Pill app's"),
+                (self.cards_origin.as_deref(), "the cards origin's"),
+                (self.secrets_url.as_deref(), "the secret form's"),
+            ] {
+                if own.is_some() && own == other.and_then(hostname) {
+                    return Err(format!("PILL_LINK_DOWNLOADS_ORIGIN must not be on {whose} host"));
+                }
             }
         }
         match &self.public_url {
@@ -921,6 +955,7 @@ mod tests {
         // The cards origin is an origin, and never the relay's own.
         assert!(local(("PILL_LINK_CARDS_ORIGIN", "https://cards.example.com/x")).is_err());
         assert!(local(("PILL_LINK_CARDS_ORIGIN", "javascript:alert(1)")).is_err());
+        assert!(local(("PILL_LINK_CARDS_ORIGIN", "https://cards.example.com.")).is_err());
         assert!(local(("PILL_LINK_CARDS_ORIGIN", "https://cards.example.com")).is_ok());
         assert!(
             from(&[
@@ -981,15 +1016,23 @@ mod tests {
             "https://dl.example.net?x=1",
             "https://dl.example.net/#f",
             "https://dl.example.net:0",
+            // Origins to `parse_origin`, not to a browser.
+            "wss://dl.example.net",
+            "ws://dl.example.net",
+            // Never matched by a request, whose host is read without the dot.
+            "https://dl.example.net.",
+            "https://dl.example.net.:8443",
         ] {
             assert!(with(bad, &[]).is_err(), "{bad}");
         }
-        // Never the relay's own host, the app's or the cards origin's,
-        // whatever the scheme.
+        assert!(with("https://dl.example.net:8443", &[]).is_ok());
+        // Never the host of the relay, the app, the cards origin or the
+        // secret form, whatever the scheme or port.
         let public = [
             ("PILL_LINK_PUBLIC_URL", "https://pill.link"),
             ("PILL_LINK_APP_URL", "https://app.pill.link/x"),
             ("PILL_LINK_CARDS_ORIGIN", "https://cards.example.org"),
+            ("PILL_LINK_SECRETS_URL", "https://secrets.pill.link/form?x=1"),
         ];
         for own in [
             "https://PILL.link/",
@@ -998,12 +1041,32 @@ mod tests {
             "http://app.pill.link",
             "https://Cards.example.org",
             "http://cards.example.org",
+            "https://secrets.pill.link",
+            "http://secrets.pill.link",
+            "https://pill.link:8443",
+            "https://app.pill.link:8443",
+            "https://cards.example.org:8443",
+            "https://secrets.pill.link:8443",
+            "https://pill.link.",
         ] {
             assert!(with(own, &public).is_err(), "{own}");
         }
         assert!(with("https://dl.pill.link", &public).is_ok());
         // A loopback relay's own origin is where it listens.
         assert!(with("http://127.0.0.1:9000", &[]).is_err());
+        assert!(with("http://127.0.0.1:9001", &[]).is_err());
+        // However the other setting writes the host.
+        for (name, other) in [
+            ("PILL_LINK_PUBLIC_URL", "https://dl.example.net:8443"),
+            ("PILL_LINK_PUBLIC_URL", "https://DL.example.net."),
+            ("PILL_LINK_APP_URL", "https://user@dl.example.net/x"),
+            ("PILL_LINK_SECRETS_URL", "http://dl.example.net:3000?y"),
+        ] {
+            assert!(
+                with("https://dl.example.net", &[(name, other)]).is_err(),
+                "{name}={other}"
+            );
+        }
     }
 
     #[test]

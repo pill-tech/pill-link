@@ -307,3 +307,22 @@ test("with no public URL the cards host still answers nothing but cards and heal
   assert.equal(moved.status, 308);
   assert.equal(moved.headers.get("location"), `https://cards.example.com${CARD}`);
 });
+
+test("the cards host is the cards host on every port, and only its own port when it shares the relay's hostname", async () => {
+  const env = base({ PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN: undefined, PILL_LINK_CARDS_ORIGIN: "https://cards.example.com" });
+  for (const path of ["/", `/pair/${HUB}`, `/secret/${HUB}`, `/v1/hub/${HUB}/status`, `/v1/tunnel/${HUB}`, `/d/${HUB}/x`]) {
+    assert.equal((await worker.fetch(new Request(`https://cards.example.com:8443${path}`), env, ctx)).status, 404, path);
+  }
+  assert.equal((env.HUB_RELAY as ReturnType<typeof relay>).seen.length, 0, "no hub's object is woken");
+  // A relay on another port of the cards hostname keeps its routes, and its cards still move off it.
+  const shared = base({
+    PILL_LINK_PUBLIC_URL: "https://h.example.com:8443",
+    PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN: undefined,
+    PILL_LINK_CARDS_ORIGIN: "https://h.example.com",
+  });
+  assert.equal((await worker.fetch(new Request("https://h.example.com:8443/"), shared, ctx)).status, 200);
+  assert.equal((await worker.fetch(new Request("https://h.example.com/"), shared, ctx)).status, 404);
+  const moved = await worker.fetch(new Request(`https://h.example.com:8443${CARD}`), shared, ctx);
+  assert.equal(moved.status, 308);
+  assert.equal(moved.headers.get("location"), `https://h.example.com${CARD}`);
+});

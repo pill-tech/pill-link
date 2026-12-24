@@ -232,6 +232,8 @@ export function cardsOrigin(env: {
   } catch {
     return null;
   }
+  // `host.` would never match a request's host, which is read without the dot: every card would be a 308 to itself.
+  if (new URL(origin).hostname.endsWith(".")) return null;
   if (origin === appOrigin(env.PILL_LINK_APP_URL)) return null;
   if (env.PILL_LINK_PUBLIC_URL && origin === canonicalOrigin(env.PILL_LINK_PUBLIC_URL, false)) return null;
   return origin;
@@ -282,7 +284,7 @@ export function maxCardsPerHub(maxStreams: number): number {
 // ------------------------------------------------------------ answers
 
 /** The origin of the Pill app URL, which alone may frame a card, or null. */
-export function appOrigin(appUrl: string | undefined): string | null {
+function appOrigin(appUrl: string | undefined): string | null {
   const base = redirectBase(appUrl);
   if (!base) return null;
   try {

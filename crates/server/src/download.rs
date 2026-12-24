@@ -163,7 +163,7 @@ pub(crate) async fn download(
     }
     let served_at = match (&relay.config.downloads_origin, relay.config.downloads_origin()) {
         (None, _) => relay.origin().to_owned(),
-        (Some(_), Some(downloads)) if host_is(&downloads, &parts.headers) => downloads,
+        (Some(_), Some(downloads)) if host_is(&downloads, relay.origin(), &parts.headers) => downloads,
         (Some(_), Some(downloads)) if relay.config.downloads_redirect_relay_origin => {
             return redirect(&relay, &downloads, parts.uri.path());
         }
