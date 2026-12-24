@@ -178,24 +178,15 @@ ANDROID_APP_LINK_SHA256_FINGERPRINTS = "99:C3:3B:6A:4E:22:79:B9:46:E4:36:10:CA:B
 #   2. uncomment the line below, then `npm run deploy:production`
 #   PILL_LINK_CARDS_ORIGIN = "https://cards.pill.link"
 # Where download links are served: a separate registrable domain, so a file a
-# hub shares never comes from pill.link, the domain of every pairing link. Once
-# set, pill.link serves no byte of a download. Never set it before its route
-# answers: that would 307 every download link to a host that does not. Until
-# then pill.link/d/… serves downloads as it always has. Deploy checklist, in
-# this order:
-#   1. `npm run deploy:production` as this file is: it adds the
-#      dl.pillusercontent.com route above. Wait until
-#      https://dl.pillusercontent.com/healthz answers over a valid certificate,
-#      and check the pillusercontent.com zone: Network Error Logging off, Always
-#      Use HTTPS on (README.md, "pill.link").
-#   2. uncomment both lines below, then `npm run deploy:production` right away:
-#      only then is that host kept to downloads and /healthz.
-#   PILL_LINK_DOWNLOADS_ORIGIN = "https://dl.pillusercontent.com"
-#   PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN = "1"
+# hub shares never comes from pill.link, the domain of every pairing link.
+# dl.pillusercontent.com answers only downloads and /healthz, and pill.link
+# serves no byte of a download.
+PILL_LINK_DOWNLOADS_ORIGIN = "https://dl.pillusercontent.com"
 # The redirect is TEMPORARY, the v1.0.0 -> v1.0.1 transition: v1.0.0 hubs hand
 # out https://pill.link/d/… links, so pill.link answers them with a 307 to the
 # downloads origin until v1.0.1 (which links there itself) has soaked on
-# Stable. Then remove that line, and pill.link/d/… is a 404.
+# Stable. Then remove this line, and pill.link/d/… is a 404.
+PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN = "1"
 
 [[env.production.durable_objects.bindings]]
 name = "HUB_RELAY"
