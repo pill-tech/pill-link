@@ -49,6 +49,11 @@ something other than what was released (checksums, signatures, image contents).
   compose file's Caddy logs no request URLs (they carry hub ids): no access log, and its error
   logs, which would record a failed request while the relay is down, are off
   (`docker/Caddyfile`, checked by `scripts/test-docker.sh`).
+- **MCP requests pass through, and stay nowhere.** `/mcp/{hub_id}` is the one route that carries a
+  caller's credential (`Authorization`) in the clear, for agents that cannot dial an encrypted
+  tunnel. Both relays hold it only while they pass it on: never stored, counted or logged. The hub
+  checks it. Only `/mcp/{hub_id}/oauth/authorize` may be a page, and no script runs in it
+  ([`docs/protocol.md`](docs/protocol.md#mcp-mcphub_id)).
 - **Origin binding.** Hubs sign the relay's origin (scheme, host and port, never a path) into their
   proof of key, and the relay refuses a proof signed for any other origin, so a proof captured at
   one relay is useless at another. `PILL_LINK_PUBLIC_URL` must be exactly the origin hubs dial; it

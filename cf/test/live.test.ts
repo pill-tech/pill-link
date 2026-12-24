@@ -171,6 +171,35 @@ test("cards through the relay to the Rust echo hub: headers, Range, unlock verdi
   assert.equal(status.online, true, "the hub stayed connected throughout");
 });
 
+test("MCP requests through the relay to the Rust echo hub: 4 MiB each way in workerd, a body whose length is not said, preflights", live, async () => {
+  const id = await echoHubId();
+  await echoHubOnline(id);
+  const mcp = `${relay}/mcp/${id}`;
+  // The test relay's 8 streams allow 2 cards at once: another test's may take a moment to go.
+  const call = async (body: BodyInit) => {
+    for (let i = 0; ; i++) {
+      const answer = await fetch(mcp, { method: "POST", body, duplex: "half", headers: { Authorization: "Bearer x" } } as RequestInit);
+      if (answer.status !== 503 || i === 30) return answer;
+      await answer.body?.cancel();
+      await sleep(100);
+    }
+  };
+  for (const size of [0, 64 * 1024, 64 * 1024 + 1, 4 * 1024 * 1024]) {
+    const body = Uint8Array.from({ length: size }, (_, i) => i % 251);
+    const answer = await call(body);
+    assert.equal(answer.status, 200, `${size}`);
+    assert.equal(answer.headers.get("cache-control"), "no-store");
+    assert.equal(answer.headers.get("access-control-allow-origin"), "*");
+    assert.ok(Buffer.from(await answer.arrayBuffer()).equals(body), `${size} bytes, unchanged`);
+  }
+  assert.equal((await fetch(mcp, { method: "POST", body: new Uint8Array(4 * 1024 * 1024 + 1) })).status, 413);
+  const chunked = await call(new Blob(["{}"]).stream());
+  assert.equal(await chunked.text(), "{}", "short, chunked: taken whole");
+  assert.equal((await fetch(mcp, { method: "OPTIONS" })).status, 204);
+  assert.equal((await fetch(`${relay}/agent/SKILL.md`)).headers.get("content-type"), "text/markdown; charset=utf-8");
+  assert.equal(((await (await fetch(`${relay}/v1/hub/${id}/status`)).json()) as { online?: boolean }).online, true);
+});
+
 test("the legacy connect path, and connect paths without a valid id, are refused before the upgrade", live, async () => {
   const legacy = await fetch(`${relay}/v1/hub/connect`);
   assert.equal(legacy.status, 400);

@@ -17,6 +17,7 @@ use pill_link_protocol::auth::decode_challenge;
 use pill_link_protocol::card::{CARDS_QUERY, CardRequestHead};
 use pill_link_protocol::download::DOWNLOADS_QUERY;
 use pill_link_protocol::frame::data_cost;
+use pill_link_protocol::mcp::{MCP_QUERY, mcp_opening};
 use pill_link_protocol::{Frame, HubId, HubMessage, Limits, PROTOCOL_VERSION, RelayMessage, close, unix_ms};
 use rand_core::{OsRng, RngCore};
 use tokio::sync::mpsc::error::TrySendError;
@@ -40,6 +41,13 @@ const MAX_WS_MESSAGE: usize = 1024 * 1024 + 64;
 const DATA_SLOTS: usize = 256;
 /// The most streams a hub keeps room for, whatever the relay announces.
 const MAX_STREAMS: usize = 65_536;
+/// MCP request bodies past what a `CardOpen` holds that a hub puts together
+/// at once (up to 4 MiB each), whatever the relay sends: twice what a relay
+/// keeps to ([`pill_link_protocol::mcp::MAX_MCP_UPLOADS`]), which counts one
+/// as over a moment before its last frames arrive here.
+const MAX_UPLOADS: usize = 2 * pill_link_protocol::mcp::MAX_MCP_UPLOADS;
+/// How long such a body may carry nothing before the hub gives it up.
+const UPLOAD_IDLE: Duration = Duration::from_secs(60);
 /// The largest per-stream window a hub accepts from a relay.
 const MAX_WINDOW: u32 = 16 * 1024 * 1024;
 
@@ -95,7 +103,15 @@ pub struct HubOptions {
     /// [`CardRequestHead::is_download`] and
     /// [`CardRequestHead::download_filename`]. Off by default.
     pub downloads: bool,
-    /// Card (and download) requests passed on but not yet accepted; more
+    /// Whether the hub takes requests for its MCP server
+    /// (`/mcp/{hub_id}` and its OAuth and discovery routes), apart from
+    /// cards and downloads: it dials with `?mcp=1`. They arrive on the same
+    /// queue ([`HubConnection::accept_card`], [`serve_with_cards`]), told
+    /// apart by [`CardRequestHead::is_mcp`], each with its whole body (up to
+    /// 4 MiB) and the caller's own `authorization`, which the hub must
+    /// check: the relay never does. Off by default.
+    pub mcp: bool,
+    /// Card (download, MCP) requests passed on but not yet accepted; more
     /// are turned away.
     pub card_backlog: usize,
 }
@@ -115,6 +131,7 @@ impl Default for HubOptions {
             user_agent: None,
             cards: false,
             downloads: false,
+            mcp: false,
             card_backlog: 64,
         }
     }
@@ -385,7 +402,7 @@ impl HubConnection {
             ended: ended_tx.clone(),
         });
         let (incoming_tx, incoming) = mpsc::channel(options.accept_backlog.max(1));
-        let (cards_tx, cards) = if options.cards || options.downloads {
+        let (cards_tx, cards) = if options.cards || options.downloads || options.mcp {
             let (tx, rx) = mpsc::channel(options.card_backlog.max(1));
             (Some(tx), Some(rx))
         } else {
@@ -418,6 +435,7 @@ impl HubConnection {
             options,
             recv_window: u64::from(welcome.limits.window),
             max_frame: welcome.limits.max_frame as usize,
+            uploads: Arc::new(Semaphore::new(MAX_UPLOADS)),
             ended: ended_tx,
             base,
             last_seen,
@@ -444,9 +462,10 @@ impl HubConnection {
         self.incoming.recv().await
     }
 
-    /// The next card (or download) request, or `None` once the connection
-    /// ended (or at once, when the hub opted in to neither
-    /// [`HubOptions::cards`] nor [`HubOptions::downloads`]).
+    /// The next card (download, MCP) request, or `None` once the connection
+    /// ended (or at once, when the hub opted in to none of
+    /// [`HubOptions::cards`], [`HubOptions::downloads`] and
+    /// [`HubOptions::mcp`]).
     pub async fn accept_card(&mut self) -> Option<CardRequest> {
         self.cards.as_mut()?.recv().await
     }
@@ -644,6 +663,8 @@ struct Reader {
     recv_window: u64,
     /// The relay's largest Data payload (`welcome`'s `max_frame`).
     max_frame: usize,
+    /// Room for request bodies still arriving ([`MAX_UPLOADS`]).
+    uploads: Arc<Semaphore>,
     ended: Arc<watch::Sender<Option<Disconnect>>>,
     base: Instant,
     last_seen: Arc<AtomicU64>,
@@ -813,35 +834,45 @@ impl Reader {
             });
             return Ok(());
         };
-        let (handle, _rx) = self.register(stream, window)?;
+        let (handle, rx) = self.register(stream, window)?;
         let reply = CardReply::new(handle.clone(), self.max_frame, window);
         let Ok(head) = serde_json::from_slice::<CardRequestHead>(head) else {
             reply.abort("bad card request head");
             return Ok(());
         };
-        // Only what this hub opted in to: a relay never sends the other.
-        let wanted = if head.is_download() {
-            self.options.downloads
+        // Only what this hub opted in to: a relay never sends the others.
+        let (wanted, refusal) = if head.is_mcp() {
+            (self.options.mcp, "this hub takes no MCP requests")
+        } else if head.is_download() {
+            (self.options.downloads, "this hub takes no downloads")
         } else {
-            self.options.cards
+            (self.options.cards, "this hub takes no cards")
         };
         if !wanted {
-            handle.close_now(
-                close::PROTOCOL,
-                if head.is_download() {
-                    "this hub takes no downloads"
-                } else {
-                    "this hub takes no cards"
-                },
-            );
+            handle.close_now(close::PROTOCOL, refusal);
             drop(reply);
             return Ok(());
         }
+        let is_mcp = head.is_mcp();
         let request = CardRequest {
             head,
             body: Bytes::copy_from_slice(&body),
             reply,
         };
+        if is_mcp {
+            match request.head.mcp_body_len() {
+                Some(total) if total == body.len() => {}
+                // `CardOpen` is full, and the rest follows as data.
+                Some(total) if total > body.len() && body.len() == mcp_opening(total) => {
+                    self.upload(request, total, rx, &handle, cards.clone());
+                    return Ok(());
+                }
+                _ => {
+                    request.reply.abort("bad MCP request length");
+                    return Ok(());
+                }
+            }
+        }
         match cards.try_send(request) {
             Ok(()) => {}
             // Dropping the request aborts its reply (4029 here, said first).
@@ -855,6 +886,46 @@ impl Reader {
             }
         }
         Ok(())
+    }
+
+    /// Puts together an MCP request whose body goes on past `CardOpen`, off
+    /// the reader's task, and hands it on once it is whole. Its place in the
+    /// queue is taken first, so a hub at its limits says so at once.
+    fn upload(
+        &self,
+        mut request: CardRequest,
+        total: usize,
+        rx: mpsc::UnboundedReceiver<Incoming>,
+        handle: &Arc<HubStream>,
+        cards: mpsc::Sender<CardRequest>,
+    ) {
+        let (Ok(room), Ok(place)) = (self.uploads.clone().try_acquire_owned(), cards.try_reserve_owned()) else {
+            // Dropping the request aborts its reply (4029 here, said first).
+            handle.close_now(close::LIMIT, "the hub is busy");
+            return;
+        };
+        let mut rx = FrameRx::Hub {
+            rx,
+            stream: handle.clone(),
+        };
+        tokio::spawn(async move {
+            let mut body = Vec::with_capacity(request.body.len());
+            body.extend_from_slice(&request.body);
+            while body.len() < total {
+                match tokio::time::timeout(UPLOAD_IDLE, rx.recv()).await {
+                    Ok(Some(Incoming::Frame(bytes))) if body.len() + bytes.len() <= total => {
+                        body.extend_from_slice(&bytes);
+                    }
+                    Ok(Some(Incoming::Frame(_))) => return request.reply.abort("more body than its length"),
+                    // The relay ended it (the caller left), or went away.
+                    Ok(Some(Incoming::Closed { .. }) | None) => return,
+                    Err(_) => return request.reply.abort("the request body stopped"),
+                }
+            }
+            drop(room);
+            request.body = Bytes::from(body);
+            place.send(request);
+        });
     }
 
     fn open(&self, stream: u32, window: u32) -> Result<(), &'static str> {
@@ -1011,24 +1082,29 @@ where
     F: Fn(SecureStream) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    // No card handler here: a hub that dialed ?cards=1 (or ?downloads=1)
-    // would leave every request to time out (504). Cards and downloads
-    // take serve_with_cards.
+    // No card handler here: a hub that dialed ?cards=1 (or ?downloads=1,
+    // ?mcp=1) would leave every request to time out (504). Cards, downloads
+    // and MCP requests take serve_with_cards.
     let options = HubOptions {
         cards: false,
         downloads: false,
+        mcp: false,
         ..options
     };
     serve_inner(relay, identity, options, shutdown, Arc::new(handler), None).await
 }
 
 /// The query a hub dials its relay with: what it opts in to (`cards=1`,
-/// `downloads=1`), or `None`.
+/// `downloads=1`, `mcp=1`), or `None`.
 fn connect_query(options: &HubOptions) -> Option<String> {
-    let flags: Vec<&str> = [(options.cards, CARDS_QUERY), (options.downloads, DOWNLOADS_QUERY)]
-        .into_iter()
-        .filter_map(|(on, flag)| on.then_some(flag))
-        .collect();
+    let flags: Vec<&str> = [
+        (options.cards, CARDS_QUERY),
+        (options.downloads, DOWNLOADS_QUERY),
+        (options.mcp, MCP_QUERY),
+    ]
+    .into_iter()
+    .filter_map(|(on, flag)| on.then_some(flag))
+    .collect();
     (!flags.is_empty()).then(|| flags.join("&"))
 }
 
@@ -1050,8 +1126,9 @@ type CardHandler = Arc<dyn Fn(CardRequest) -> Pin<Box<dyn Future<Output = ()> + 
 /// With [`HubOptions::downloads`] on, downloads
 /// (`/d/{hub_id}/{token}[/{filename}]`) come to `cards` too
 /// ([`CardRequestHead::is_download`]), and [`HubOptions::cards`] is taken as
-/// given: a hub that serves downloads only leaves it off. Without
-/// downloads, cards are always turned on.
+/// given: a hub that serves downloads only leaves it off. The same goes for
+/// [`HubOptions::mcp`] and requests for the hub's MCP server
+/// ([`CardRequestHead::is_mcp`]). With neither, cards are always turned on.
 pub async fn serve_with_cards<F, Fut, C, CFut>(
     relay: &str,
     identity: Arc<HubIdentity>,
@@ -1066,7 +1143,7 @@ where
     C: Fn(CardRequest) -> CFut + Send + Sync + 'static,
     CFut: Future<Output = ()> + Send + 'static,
 {
-    if !options.downloads {
+    if !options.downloads && !options.mcp {
         options.cards = true;
     }
     let cards: CardHandler = Arc::new(move |request| Box::pin(cards(request)));
@@ -1103,7 +1180,7 @@ where
                 let since = Instant::now();
                 tracing::info!(hub = connection.welcome().hub_id.short(), "hub connected to the relay");
                 // Cards are waited for only while their queue may still yield.
-                let mut taking_cards = cards.is_some() && (options.cards || options.downloads);
+                let mut taking_cards = cards.is_some() && (options.cards || options.downloads || options.mcp);
                 loop {
                     tokio::select! {
                         next = connection.next_any(taking_cards) => match next {
@@ -1258,17 +1335,21 @@ mod tests {
 
     #[test]
     fn hubs_dial_with_what_they_opt_in_to() {
-        let query = |cards, downloads| {
+        let query = |cards, downloads, mcp| {
             connect_query(&HubOptions {
                 cards,
                 downloads,
+                mcp,
                 ..HubOptions::default()
             })
         };
-        assert_eq!(query(false, false), None);
-        assert_eq!(query(true, false).as_deref(), Some("cards=1"));
-        assert_eq!(query(false, true).as_deref(), Some("downloads=1"));
-        assert_eq!(query(true, true).as_deref(), Some("cards=1&downloads=1"));
+        assert_eq!(query(false, false, false), None);
+        assert_eq!(query(true, false, false).as_deref(), Some("cards=1"));
+        assert_eq!(query(false, true, false).as_deref(), Some("downloads=1"));
+        assert_eq!(query(true, true, false).as_deref(), Some("cards=1&downloads=1"));
+        assert_eq!(query(false, false, true).as_deref(), Some("mcp=1"));
+        assert_eq!(query(true, true, true).as_deref(), Some("cards=1&downloads=1&mcp=1"));
+        assert!(!HubOptions::default().mcp);
         assert!(!HubOptions::default().downloads);
     }
 

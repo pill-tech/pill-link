@@ -112,9 +112,9 @@ pub const LOCKED_PAGE: &str = "<!doctype html><html lang=\"en\"><head><meta char
 <body><h1>Too many attempts</h1><p>Wait a while before trying the password again.</p></body></html>";
 
 /// A card request, as the relay hands it to the hub (`CardOpen`'s head).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardRequestHead {
-    /// `GET`, `HEAD` or `POST`.
+    /// `GET`, `HEAD` or `POST` (or `DELETE`, on an MCP request).
     pub method: String,
     /// The card's token.
     pub token: String,
@@ -127,6 +127,20 @@ pub struct CardRequestHead {
     pub origin: String,
     /// The forwarded request headers, names lowercase, in order.
     pub headers: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for CardRequestHead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The token, the query and header values (`authorization`, `cookie`)
+        // are credentials: never in logs.
+        let names: Vec<&str> = self.headers.iter().map(|(name, _)| name.as_str()).collect();
+        f.debug_struct("CardRequestHead")
+            .field("method", &self.method)
+            .field("path", &self.path)
+            .field("origin", &self.origin)
+            .field("headers", &names)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The hub's answer head (`CardHead`'s JSON).
@@ -393,7 +407,7 @@ impl CardScope {
 
 /// Whether `origin` is a canonical `http(s)://host[:port]` origin, safe
 /// inside a CSP source list.
-fn is_csp_origin(origin: &str) -> bool {
+pub(crate) fn is_csp_origin(origin: &str) -> bool {
     let Some(authority) = origin
         .strip_prefix("https://")
         .or_else(|| origin.strip_prefix("http://"))

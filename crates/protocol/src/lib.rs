@@ -34,6 +34,7 @@ pub mod control;
 pub mod download;
 pub mod frame;
 pub mod ids;
+pub mod mcp;
 pub mod origin;
 pub mod push;
 

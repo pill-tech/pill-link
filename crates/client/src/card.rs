@@ -20,7 +20,8 @@ use crate::transport::{FrameTx, HubStream};
 pub struct CardRequest {
     /// What was asked: method, token, subpath, query, origin, headers.
     pub head: CardRequestHead,
-    /// The request body (a `POST`'s; empty otherwise).
+    /// The whole request body (a `POST`'s; empty otherwise): at most 64 KiB,
+    /// or 4 MiB on an MCP request ([`CardRequestHead::is_mcp`]).
     pub body: Bytes,
     /// Where the answer goes.
     pub reply: CardReply,

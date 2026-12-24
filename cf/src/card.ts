@@ -297,7 +297,7 @@ const LABEL = /^(?!-)[a-z0-9-]{1,63}(?<!-)$/;
 const CARD_BASE = /^\/c\/([^/]*)\/([^/]*)$/;
 
 /** Whether `origin` is a canonical `http(s)://host[:port]` origin, safe inside a CSP source list. */
-function isCspOrigin(origin: string): boolean {
+export function isCspOrigin(origin: string): boolean {
   const scheme = /^https?:\/\//.exec(origin);
   if (!scheme) return false;
   const authority = origin.slice(scheme[0].length);

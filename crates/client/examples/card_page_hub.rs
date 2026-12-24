@@ -15,6 +15,10 @@
 //! password: a 303 to the card's full URL), to the page's own URL, to another
 //! card and to another site. `GET …/assets/stats.json` says how many actions
 //! reached the hub, per token, and unlocks, per `unlock:<token>`.
+//!
+//! Its MCP authorization page (`/mcp/<hub_id>/oauth/authorize?cb=<url>`,
+//! `scripts/mcp-authorize-browser.mjs`) has a form that leads, through a page
+//! that refreshes itself, back to the client at `cb`.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -98,7 +102,43 @@ window.__run = async () => {{
 const DOT: &str =
     r##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="4" height="4" fill="#0a0"/></svg>"##;
 
+/// The authorization page, by its query: `cb=…`, then `wait&cb=…` (after its
+/// form is posted), then `done&cb=…`.
+async fn authorize(request: CardRequest, hub_id: &str) {
+    let CardRequest { head: asked, reply, .. } = request;
+    let own = format!("{}/mcp/{hub_id}/oauth/authorize", asked.origin);
+    let (step, callback) = asked.query.split_once("cb=").unwrap_or(("", ""));
+    let to = |status: u16, url: String| {
+        let mut head = head("text/plain");
+        head.headers.push(("location".to_owned(), url));
+        (status, head, String::new())
+    };
+    let html = |body: String| {
+        (
+            200,
+            head("text/html"),
+            format!("<!doctype html><title>authorize</title>{body}"),
+        )
+    };
+    let (status, head, body) = match (asked.method.as_str(), step) {
+        ("POST", _) => to(303, format!("{own}?wait&cb={callback}")),
+        (_, "wait&") => html(format!(
+            r#"<meta http-equiv="refresh" content="1;url={own}?done&cb={callback}"><p>Waiting"#
+        )),
+        (_, "done&") => to(302, format!("{callback}?code=1")),
+        _ => html(format!(
+            r#"<style>h1 {{ color: rgb(1, 2, 3) }}</style><script>document.title = "script ran"</script><h1>Approve</h1>
+<form id="approve" method="post" action="{own}?cb={callback}"><button>Approve</button></form>
+<form id="away" method="post" action="{callback}"><button>Away</button></form>"#
+        )),
+    };
+    let _ = reply.respond(status, &head, body.as_bytes()).await;
+}
+
 async fn card(request: CardRequest, hub_id: Arc<String>, actions: Arc<Mutex<BTreeMap<String, u32>>>) {
+    if request.head.is_mcp() {
+        return authorize(request, &hub_id).await;
+    }
     let CardRequest { head: asked, reply, .. } = request;
     let abs = format!("{}/c/{hub_id}/{}", asked.origin, asked.token);
     let other = format!("{}/c/{hub_id}/{OTHER_TOKEN}/action", asked.origin);
@@ -149,7 +189,12 @@ async fn main() {
     println!("hub_id={hub_id}");
     let actions = Arc::new(Mutex::new(BTreeMap::new()));
     let (_stop, stopped) = tokio::sync::watch::channel(false);
-    let end = serve_with_cards(&relay, identity, HubOptions::default(), stopped, echo, move |request| {
+    let options = HubOptions {
+        cards: true,
+        mcp: true,
+        ..HubOptions::default()
+    };
+    let end = serve_with_cards(&relay, identity, options, stopped, echo, move |request| {
         card(request, hub_id.clone(), actions.clone())
     })
     .await;

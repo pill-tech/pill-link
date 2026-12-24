@@ -153,10 +153,15 @@ pub(crate) struct HubHandle {
     /// Whether the hub dialed with `?downloads=1`: only then is it sent
     /// downloads (on card streams, apart from `cards`).
     pub downloads: AtomicBool,
+    /// Whether the hub dialed with `?mcp=1`: only then is it sent MCP
+    /// requests (on card streams, apart from `cards`).
+    pub mcp: AtomicBool,
     /// This hub's cards' share of the card budget, apart from `budget`.
     pub card_budget: Arc<Semaphore>,
     /// Cards open to this hub now.
     pub cards_open: AtomicUsize,
+    /// Of those, the MCP requests whose bodies are still on their way to it.
+    pub mcp_uploads: AtomicUsize,
 }
 
 /// Why a stream could not be opened.
@@ -207,8 +212,10 @@ impl HubHandle {
             overflowed: AtomicBool::new(false),
             cards: AtomicBool::new(false),
             downloads: AtomicBool::new(false),
+            mcp: AtomicBool::new(false),
             card_budget: Arc::new(Semaphore::new(max_card_buffer)),
             cards_open: AtomicUsize::new(0),
+            mcp_uploads: AtomicUsize::new(0),
         });
         (handle, rx)
     }
@@ -400,6 +407,8 @@ pub struct Relay {
     pub(crate) rate_secret: RateLimiter<IpAddr>,
     /// Card requests from one address, before the hub id is read.
     pub(crate) rate_card: RateLimiter<IpAddr>,
+    /// MCP requests from one address, before the hub id is read.
+    pub(crate) rate_mcp: RateLimiter<IpAddr>,
     /// Card passwords: lockouts per card and address, and per card.
     pub(crate) card_guard: CardGuard,
     /// Bytes held for cards over every hub, apart from `budget`.
@@ -501,6 +510,7 @@ impl Relay {
             rate_pair: RateLimiter::new(config.rate_pair, KEYS),
             rate_secret: RateLimiter::new(config.rate_secret, KEYS),
             rate_card: RateLimiter::new(config.rate_card, KEYS),
+            rate_mcp: RateLimiter::new(config.rate_mcp, KEYS),
             card_guard: CardGuard::default(),
             card_budget: Arc::new(Semaphore::new(config.card_buffer_budget)),
             rate_stream_open: RateLimiter::new(config.rate_stream_open, KEYS),
@@ -633,6 +643,17 @@ impl Relay {
     pub(crate) async fn charge(&self, hub: &HubHandle, cost: u32) -> Option<BudgetCharge> {
         let hub_share = hub.budget.clone().acquire_many_owned(cost).await.ok()?;
         let relay = self.budget.clone().acquire_many_owned(cost).await.ok()?;
+        Some(BudgetCharge {
+            _hub: hub_share,
+            _relay: relay,
+        })
+    }
+
+    /// [`charge`](Self::charge) from the card budget, as
+    /// [`try_charge_card`](Self::try_charge_card).
+    pub(crate) async fn charge_card(&self, hub: &HubHandle, cost: u32) -> Option<BudgetCharge> {
+        let hub_share = hub.card_budget.clone().acquire_many_owned(cost).await.ok()?;
+        let relay = self.card_budget.clone().acquire_many_owned(cost).await.ok()?;
         Some(BudgetCharge {
             _hub: hub_share,
             _relay: relay,

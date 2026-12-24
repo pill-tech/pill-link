@@ -113,6 +113,10 @@ pub struct Config {
     /// Card requests (`/c/{hub_id}/{token}`) from one address, counted
     /// before the hub id is read.
     pub rate_card: Rate,
+    /// MCP requests (`/mcp/{hub_id}`, its OAuth and discovery routes) from
+    /// one address, counted before the hub id is read. More than cards get:
+    /// a hosted agent makes many calls, all from its provider's addresses.
+    pub rate_mcp: Rate,
     /// Cards open to one hub at once (past it: 503 busy).
     pub max_cards_per_hub: usize,
     /// Bytes one hub's cards may hold at the relay (requests on their way
@@ -123,6 +127,9 @@ pub struct Config {
     pub card_buffer_budget: usize,
     /// How long the hub has to send a card's head.
     pub card_head_timeout: Duration,
+    /// How long the hub has to send an MCP answer's head, once it has the
+    /// whole request.
+    pub mcp_head_timeout: Duration,
     /// How long a card's body may carry nothing from the hub.
     pub card_idle_timeout: Duration,
     /// How long a card's caller may read nothing of a waiting body.
@@ -234,10 +241,12 @@ impl Default for Config {
             rate_push: Rate::new(120, 30),
             rate_push_unconnected: Rate::new(30, 30),
             rate_card: Rate::new(60, 60),
+            rate_mcp: Rate::new(300, 300),
             max_cards_per_hub: 64,
             card_buffer_per_hub: 2 * 1024 * 1024,
             card_buffer_budget: 16 * 1024 * 1024,
             card_head_timeout: Duration::from_millis(pill_link_protocol::card::CARD_HEAD_TIMEOUT_MS),
+            mcp_head_timeout: Duration::from_millis(pill_link_protocol::mcp::MCP_HEAD_TIMEOUT_MS),
             card_idle_timeout: Duration::from_millis(pill_link_protocol::card::CARD_IDLE_TIMEOUT_MS),
             card_drain_timeout: Duration::from_millis(pill_link_protocol::card::CARD_DRAIN_TIMEOUT_MS),
             card_lifetime: Duration::from_millis(pill_link_protocol::card::CARD_LIFETIME_MS),
@@ -291,6 +300,7 @@ impl fmt::Debug for Config {
             .field("downloads_origin", &self.downloads_origin)
             .field("downloads_redirect_relay_origin", &self.downloads_redirect_relay_origin)
             .field("rate_card", &self.rate_card)
+            .field("rate_mcp", &self.rate_mcp)
             .field("max_download_bytes", &self.max_download_bytes)
             .field("public_url", &self.public_url)
             .field("hsts_include_subdomains", &self.hsts_include_subdomains)
@@ -511,6 +521,7 @@ impl Config {
             &mut c.rate_push_unconnected,
         )?;
         rate("PILL_LINK_RATE_CARD", get("PILL_LINK_RATE_CARD"), &mut c.rate_card)?;
+        rate("PILL_LINK_RATE_MCP", get("PILL_LINK_RATE_MCP"), &mut c.rate_mcp)?;
         num(
             "PILL_LINK_MAX_DOWNLOAD_BYTES",
             get("PILL_LINK_MAX_DOWNLOAD_BYTES"),
@@ -640,6 +651,7 @@ impl Config {
             ("write_timeout", self.write_timeout),
             ("header_read_timeout", self.header_read_timeout),
             ("card_head_timeout", self.card_head_timeout),
+            ("mcp_head_timeout", self.mcp_head_timeout),
             ("card_idle_timeout", self.card_idle_timeout),
             ("card_drain_timeout", self.card_drain_timeout),
             ("card_lifetime", self.card_lifetime),
@@ -660,6 +672,7 @@ impl Config {
             ("rate_push", self.rate_push),
             ("rate_push_unconnected", self.rate_push_unconnected),
             ("rate_card", self.rate_card),
+            ("rate_mcp", self.rate_mcp),
         ] {
             if rate.per_minute > MAX_RATE || rate.burst > MAX_RATE {
                 return Err(format!("{name} must be at most {MAX_RATE} a minute and in bursts"));
@@ -896,6 +909,7 @@ mod tests {
             ("PILL_LINK_SECRETS_URL", "https://secrets.example.com/"),
             ("PILL_LINK_RATE_SECRET", "7/3"),
             ("PILL_LINK_RATE_CARD", "9/4"),
+            ("PILL_LINK_RATE_MCP", "11/5"),
             ("PILL_LINK_RATE_PAIR", "8/2"),
             ("PILL_LINK_RATE_PUSH_UNCONNECTED", "6/5"),
             ("PILL_LINK_CARDS_ORIGIN", "https://Cards.Example.com/"),
@@ -906,6 +920,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(c.rate_card, Rate::new(9, 4));
+        assert_eq!(c.rate_mcp, Rate::new(11, 5));
         assert_eq!(c.rate_pair, Rate::new(8, 2));
         assert_eq!(c.rate_push_unconnected, Rate::new(6, 5));
         assert_eq!(c.max_download_bytes, 1_048_576);
@@ -1086,6 +1101,7 @@ mod tests {
             .is_err()
         );
         assert!(local(("PILL_LINK_RATE_CARD", "99999999")).is_err());
+        assert!(local(("PILL_LINK_RATE_MCP", "99999999")).is_err());
         // The download cap: 1 MiB to 16 GiB.
         for bad in ["1048575", "17179869185", "0", "-1", "x", "1e9"] {
             assert!(local(("PILL_LINK_MAX_DOWNLOAD_BYTES", bad)).is_err(), "{bad}");

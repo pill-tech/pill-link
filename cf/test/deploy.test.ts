@@ -99,7 +99,7 @@ test("[env.production] repeats every binding the top level has", () => {
   );
   assert.deepEqual(normal(toml.arrays.get("durable_objects.bindings")), [{ name: '"HUB_RELAY"', class_name: '"HubRelay"' }]);
   assert.deepEqual(normal(toml.arrays.get("env.production.ratelimits")), normal(toml.arrays.get("ratelimits")));
-  assert.equal(toml.arrays.get("ratelimits")?.length, 8);
+  assert.equal(toml.arrays.get("ratelimits")?.length, 9);
   assert.ok(
     normal(toml.arrays.get("env.production.ratelimits")).some(
       (r) => r.name === '"PUSH_LIMITER"' && r.namespace_id === '"7105"' && r.simple === "{limit=120,period=60}",
@@ -140,6 +140,16 @@ test("CARD_LIMITER is bound in both deployments: 60 a minute, namespace 7107", (
     assert.ok(card, `${key}: CARD_LIMITER is bound`);
     assert.equal(card.namespace_id, '"7107"', key);
     assert.equal(card.simple, "{limit=60,period=60}", key);
+  }
+});
+
+test("MCP_LIMITER is bound in both deployments, in a namespace apart from every other", () => {
+  for (const key of ["ratelimits", "env.production.ratelimits"]) {
+    const limiters = normal(toml.arrays.get(key));
+    const mcp = limiters.find((r) => r.name === '"MCP_LIMITER"');
+    assert.ok(mcp, `${key}: MCP_LIMITER is bound`);
+    assert.equal(mcp.simple, "{limit=300,period=60}", key);
+    assert.equal(limiters.filter((r) => r.namespace_id === mcp.namespace_id).length, 1, key);
   }
 });
 

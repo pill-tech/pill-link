@@ -49,6 +49,8 @@ counters! {
     card_unlocks_held_total: "Card unlocks held back by brute-force protection (429).",
     downloads_total: "Download requests passed to a hub.",
     downloads_redirected_total: "Download requests on the relay's own host sent on to the downloads origin (307).",
+    mcp_total: "MCP requests passed to a hub.",
+    mcp_refused_total: "MCP requests answered by the relay itself (hub offline or busy, bad request, limits, timeouts).",
     downloads_refused_total: "Download requests answered by the relay itself (hub offline or busy, bad request, too large, timeouts).",
 }
 

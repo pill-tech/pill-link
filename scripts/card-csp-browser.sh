@@ -2,7 +2,8 @@
 # The card CSP in real Chromium and WebKit: builds the relay and the
 # card_page_hub example, starts the relay twice (cards on its own origin;
 # cards on a separate cards origin, http://localhost:<port>), and runs
-# scripts/card-csp-browser.mjs (Playwright) against both. Needs Node 22+;
+# scripts/card-csp-browser.mjs (Playwright) against both, then
+# scripts/mcp-authorize-browser.mjs (the MCP authorization page). Needs Node 22+;
 # installs Playwright (pinned: PLAYWRIGHT_VERSION, default 1.66.1, i.e.
 # Chromium 161.0.8219.4 and WebKit 27.2) and its browsers into a scratch
 # directory, never into the repository. INSTALL_DEPS=1 also installs the
@@ -43,7 +44,7 @@ mkdir -p "$pw"
     fi
   fi
 )
-cp scripts/card-csp-browser.mjs "$pw/"
+cp scripts/card-csp-browser.mjs scripts/mcp-authorize-browser.mjs "$pw/"
 
 # start <name> <listen port> [env…]: a relay, and a card_page_hub dialed into it; sets hub_id.
 start() {
@@ -84,6 +85,7 @@ stats="http://127.0.0.1:${port}/c/${relay_hub}/${token}/assets/stats.json"
 
 # The cards-origin hub has its own stats: one run per relay.
 cd "$pw"
+AUTHORIZE_URL="http://127.0.0.1:${port}/mcp/${relay_hub}/oauth/authorize" node mcp-authorize-browser.mjs
 CARD_URLS="relay-origin=${relay_card}" STATS_URL="$stats" PROBE_RELAY="http://127.0.0.1:${port}" \
   node card-csp-browser.mjs
 CARD_URLS="cards-origin=${cards_card}" STATS_URL="http://localhost:${cards_port}/c/${cards_hub}/${token}/assets/stats.json" \

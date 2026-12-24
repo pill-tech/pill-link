@@ -11,7 +11,8 @@
 //! It also answers cards (`/c/<hub_id>/<token>`): `POST …/unlock` with the
 //! body `password=open` is `200` and `x-pill-card-auth: ok`, any other
 //! password `401` and `fail`; anything else is a short page echoing the
-//! request (path, query, `range`).
+//! request (path, query, `range`). Requests for its MCP server
+//! (`/mcp/<hub_id>`) are answered with their own body.
 
 use std::sync::Arc;
 
@@ -41,6 +42,12 @@ async fn card(request: CardRequest) {
         body,
         reply,
     } = request;
+    if asked.is_mcp() {
+        let _ = reply
+            .respond(200, &head(&[("content-type", "application/json")]), &body)
+            .await;
+        return;
+    }
     let html = "text/html; charset=utf-8";
     let _ = if asked.method == "POST" && asked.path == "/unlock" {
         if body.as_ref() == b"password=open" {
@@ -91,6 +98,11 @@ async fn main() {
     println!("hub_key={}", identity.hub_key());
     println!("link={}", PairingLink::new(&relay, identity.hub_key(), None).to_url());
     let (_stop, stopped) = tokio::sync::watch::channel(false);
-    let end = serve_with_cards(&relay, identity, HubOptions::default(), stopped, echo, card).await;
+    let options = HubOptions {
+        cards: true,
+        mcp: true,
+        ..HubOptions::default()
+    };
+    let end = serve_with_cards(&relay, identity, options, stopped, echo, card).await;
     eprintln!("echo hub stopped: {end:?}");
 }

@@ -58,12 +58,13 @@ pub(crate) async fn connect(
     upgrade(relay, peer, &headers, ws, None, Takes::from_query(query.as_deref()))
 }
 
-/// What a hub's connect query opts in to: cards (`cards=1`) and downloads
-/// (`downloads=1`), each on its own.
+/// What a hub's connect query opts in to: cards (`cards=1`), downloads
+/// (`downloads=1`) and MCP requests (`mcp=1`), each on its own.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Takes {
     cards: bool,
     downloads: bool,
+    mcp: bool,
 }
 
 impl Takes {
@@ -72,6 +73,7 @@ impl Takes {
         Self {
             cards: has(pill_link_protocol::card::CARDS_QUERY),
             downloads: has(pill_link_protocol::download::DOWNLOADS_QUERY),
+            mcp: has(pill_link_protocol::mcp::MCP_QUERY),
         }
     }
 }
@@ -246,6 +248,7 @@ async fn run(
     );
     handle.cards.store(takes.cards, Ordering::SeqCst);
     handle.downloads.store(takes.downloads, Ordering::SeqCst);
+    handle.mcp.store(takes.mcp, Ordering::SeqCst);
     let replaced = match relay.register(handle.clone()) {
         Ok(replaced) => replaced,
         Err(RegisterError::Full) => {
@@ -601,40 +604,57 @@ mod tests {
     }
 
     #[test]
-    fn hubs_opt_in_to_downloads_apart_from_cards() {
+    fn hubs_opt_in_to_cards_downloads_and_mcp_apart() {
         let takes = |q: Option<&str>| Takes::from_query(q);
         assert_eq!(
             takes(Some("downloads=1")),
             Takes {
                 cards: false,
-                downloads: true
+                downloads: true,
+                mcp: false
             }
         );
         assert_eq!(
             takes(Some("cards=1&downloads=1")),
             Takes {
                 cards: true,
-                downloads: true
+                downloads: true,
+                mcp: false
             }
         );
         assert_eq!(
             takes(Some("downloads=1&cards=1")),
             Takes {
                 cards: true,
-                downloads: true
+                downloads: true,
+                mcp: false
             }
         );
         assert_eq!(
             takes(Some("cards=1")),
             Takes {
                 cards: true,
-                downloads: false
+                downloads: false,
+                mcp: false
             }
         );
         for off in ["downloads=0", "downloads=10", "downloads", "xdownloads=1", ""] {
             assert!(!takes(Some(off)).downloads, "{off}");
         }
         assert_eq!(takes(None), Takes::default());
+        for on in ["mcp=1", "cards=1&mcp=1&downloads=1", "x=2&mcp=1"] {
+            assert!(takes(Some(on)).mcp, "{on}");
+        }
+        for off in ["mcp=0", "mcp=10", "mcp", "xmcp=1", "cards=1&downloads=1", ""] {
+            assert!(!takes(Some(off)).mcp, "{off}");
+        }
+        assert_eq!(
+            takes(Some("mcp=1")),
+            Takes {
+                mcp: true,
+                ..Takes::default()
+            }
+        );
     }
     use crate::config::{Config, Rate};
     use pill_link_protocol::HubId;

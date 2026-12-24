@@ -87,7 +87,36 @@ import {
   takesDownloads,
 } from "./download.ts";
 import { relayOrigin, requestAddressTiers } from "./http.ts";
-import { type Frame, FrameError, HEADER_LEN, dataCost, decode, encode, isSendable, sanitizeReason, sendable } from "./frame.ts";
+import {
+  MAX_MCP_BODY,
+  MAX_MCP_RESPONSE,
+  MAX_MCP_UPLOADS,
+  MCP_HEAD_TIMEOUT_MS,
+  type McpRoute,
+  Pieces,
+  mcpAnswer,
+  mcpAnswerHeaders,
+  mcpBodyLength,
+  mcpBusy,
+  mcpError,
+  mcpHeadRoute,
+  mcpOffline,
+  mcpOpening,
+  takesMcp,
+} from "./mcp.ts";
+import {
+  type Frame,
+  FrameError,
+  HEADER_LEN,
+  MAX_CARD_BODY,
+  MAX_CARD_HEAD,
+  dataCost,
+  decode,
+  encode,
+  isSendable,
+  sanitizeReason,
+  sendable,
+} from "./frame.ts";
 import {
   COUNTRY_HEADER,
   HEARTBEAT_INTERVAL_MS,
@@ -129,6 +158,8 @@ export interface Env {
   SECRET_LIMITER?: RateLimit;
   /** Card requests (`/c/…`) per address, before the hub id is read (src/card.ts). */
   CARD_LIMITER?: RateLimit;
+  /** MCP requests (`/mcp/…`) per address, before the hub id is read (src/mcp.ts); unbound: CARD_LIMITER. */
+  MCP_LIMITER?: RateLimit;
   /**
    * Where cards are served (`https://cards.pill.link`): `/c/…` elsewhere is a
    * 308 there, and that host answers only cards and `/healthz`. Unset: no
@@ -447,6 +478,8 @@ type HubAttachment = {
   cd?: boolean;
   /** The hub dialed with `?downloads=1`: it answers CardOpen for `/d` (apart from cards). Absent: never sent one. */
   dn?: 1;
+  /** The hub dialed with `?mcp=1`: it answers CardOpen for `/mcp` (apart from both). Absent: never sent one. */
+  mc?: 1;
   /** When the hub was last heard (any message), and when a probe Ping was sent (0: none). */
   hd: number;
   pr: number;
@@ -585,8 +618,9 @@ export const GUARD_SWEEP_AGAIN_MS = 5_000;
  */
 type PendingGuard = { record: GuardRecord; stored: boolean; mem: boolean; inflight: number; dirty: boolean };
 
-/** What a card stream is called in the reasons it is ended with: `card`, or `download`. */
-function cardName(card: { download: unknown }): string {
+/** What a card stream is called in the reasons it is ended with: `card`, `download` or `mcp`. */
+function cardName(card: Pick<CardStream, "download" | "mcp">): string {
+  if (card.mcp) return "mcp";
   return card.download ? "download" : "card";
 }
 
@@ -596,7 +630,9 @@ type CardStream = {
   facts: CardRequestFacts;
   /** A download (`/d/…`): its filename segment from the link (null: none). Null: a card. */
   download: { filename: string | null } | null;
-  /** The most its body may carry: MAX_CARD_RESPONSE, or the download cap. */
+  /** An MCP request (`/mcp/…`): its route, its hub and the relay's origin, for the answer's headers. Null: not one. */
+  mcp: { route: McpRoute; hubId: string; origin: string } | null;
+  /** The most its body may carry: MAX_CARD_RESPONSE, MAX_MCP_RESPONSE, or the download cap. */
   maxBody: number;
   /** The hub's credit toward the relay on it (CardOpen's window): CARD_WINDOW, or DOWNLOAD_WINDOW for a download. */
   window: number;
@@ -753,6 +789,8 @@ export class HubRelay extends DurableObject<Env> {
   private readonly cards = new Map<number, CardStream>();
   /** Every card not yet ended, its body's tail still unread included (`cards` lets go at the hub's Close). */
   private readonly liveCards = new Set<CardStream>();
+  /** MCP requests whose bodies are still on their way to the hub. */
+  private mcpUploads = 0;
   /** The guard's storage reads and writes, one after another: parallel unlocks never read a stale record. */
   private guardChain: Promise<unknown> = Promise.resolve();
   /** Guard records past GUARD_MAX_RECORDS, in memory only (lost to a hibernation; never refused an unlock for it). */
@@ -841,6 +879,7 @@ export class HubRelay extends DurableObject<Env> {
     if (path.startsWith("/v1/hub/connect/")) return await this.hubConnect(request, parts[4] ?? "");
     if (path.startsWith("/c/")) return await this.card(request, false);
     if (path.startsWith("/d/")) return await this.card(request, true);
+    if (path.startsWith("/mcp/")) return await this.mcp(request);
     if (path.startsWith("/v1/tunnel/")) {
       const answer = await this.tunnel(request);
       this.maybeHeartbeat();
@@ -890,6 +929,7 @@ export class HubRelay extends DurableObject<Env> {
     };
     if (new URL(request.url).searchParams.get("cards") === "1") att.cd = true;
     if (takesDownloads(new URL(request.url).search)) att.dn = 1;
+    if (takesMcp(new URL(request.url).search)) att.mc = 1;
     if (this.metrics) {
       this.hubId = hubId;
       att.cc = cleanCountry(request.headers.get(COUNTRY_HEADER));
@@ -2039,20 +2079,41 @@ export class HubRelay extends DurableObject<Env> {
       if (guard) this.settleGuard(guard, null);
       return hub && takes(hub.att) ? busy() : offline();
     }
-    const stream = this.nextStreamId(hub.ws, hub.att);
-    const card: CardStream = {
-      stream,
+    const { card, answer } = this.openCard(hub, envelope.head, envelope.body, {
       facts,
       download: isDownload ? { filename: filename || null } : null,
+      mcp: null,
       maxBody: isDownload ? this.cfg.maxDownloadBytes : MAX_CARD_RESPONSE,
       window: isDownload ? DOWNLOAD_WINDOW : CARD_WINDOW,
+      cookieBase: `/c/${hub.att.id}/${head.token}`,
+      servedAt: request.headers.get(CARD_ORIGIN_HEADER),
+      guard,
+    });
+    this.awaitHead(card);
+    // A hub that went quiet may be gone without a close: ask it (its streams, this one too, end if it is).
+    await this.probeIfQuiet(hub.ws, hub.att);
+    return answer;
+  }
+
+  /**
+   * Opens a card stream to `hub` (CardOpen: `head` and `body`) and counts it. Its caller's answer is the hub's head
+   * ({@link cardHead}), or what ends it first ({@link cardAbort}).
+   */
+  private openCard(
+    hub: { ws: WebSocket; att: HubAttachment },
+    head: Uint8Array,
+    body: Uint8Array,
+    init: Pick<CardStream, "facts" | "download" | "mcp" | "maxBody" | "window" | "cookieBase" | "servedAt" | "guard">,
+  ): { card: CardStream; answer: Promise<Response> } {
+    const stream = this.nextStreamId(hub.ws, hub.att);
+    const card: CardStream = {
+      ...init,
+      stream,
       answer: null,
       headTimer: undefined,
       idleTimer: undefined,
       drainTimer: undefined,
       lifeTimer: undefined,
-      cookieBase: `/c/${hub.att.id}/${head.token}`,
-      servedAt: request.headers.get(CARD_ORIGIN_HEADER),
       bodyless: false,
       controller: null,
       queue: [],
@@ -2063,23 +2124,112 @@ export class HubRelay extends DurableObject<Env> {
       total: 0,
       complete: false,
       ended: false,
-      guard,
     };
     const answer = new Promise<Response>((resolve) => {
       card.answer = resolve;
     });
     this.cards.set(stream, card);
     this.liveCards.add(card);
-    card.headTimer = setTimeout(() => this.cardAbort(card, 504, CODE.IDLE_TIMEOUT, "no answer from the hub"), CARD_HEAD_TIMEOUT_MS);
     // However steadily the hub trickles, a card never keeps the object awake (or a dead socket's reset waiting) longer.
     card.lifeTimer = setTimeout(
       () => this.cardAbort(card, 504, CODE.IDLE_TIMEOUT, `${cardName(card)} lifetime`),
-      isDownload ? this.cfg.downloadLifetimeMs : CARD_LIFETIME_MS,
+      card.download ? this.cfg.downloadLifetimeMs : CARD_LIFETIME_MS,
     );
-    safeSend(hub.ws, encode({ kind: "card-open", stream, window: card.window, head: envelope.head, body: envelope.body }));
-    // A hub that went quiet may be gone without a close: ask it (its streams, this one too, end if it is).
+    safeSend(hub.ws, encode({ kind: "card-open", stream, window: card.window, head, body }));
+    return { card, answer };
+  }
+
+  /** The hub has the whole request: starts the clock on its head. */
+  private awaitHead(card: CardStream): void {
+    if (card.answer === null) return;
+    card.headTimer = setTimeout(
+      () => this.cardAbort(card, 504, CODE.IDLE_TIMEOUT, "no answer from the hub"),
+      card.mcp ? MCP_HEAD_TIMEOUT_MS : CARD_HEAD_TIMEOUT_MS,
+    );
+  }
+
+  /**
+   * An MCP request (docs/protocol.md, "MCP"): the Worker checked it and built the head, which holds the caller's
+   * credential. It goes to the hub as a card does; a body longer than CardOpen takes follows as Data frames. Nothing of
+   * it is stored, and nothing outlives the request.
+   */
+  private async mcp(request: Request): Promise<Response> {
+    const pieces = new Pieces(request.body);
+    const prefix = await pieces.take(4);
+    const headLen = prefix.length === 4 ? new DataView(prefix.buffer).getUint32(0) : 0;
+    const headBytes = await pieces.take(Math.min(headLen, MAX_CARD_HEAD));
+    const head = decodeRequestHead(new TextDecoder().decode(headBytes));
+    const total = head ? mcpBodyLength(head.headers) : 0;
+    if (!head || !(total <= MAX_MCP_BODY)) return mcpError("endpoint", 400, "bad MCP request");
+    const route = mcpHeadRoute(head.path);
+    const body = await pieces.take(mcpOpening(total));
+    const rest = total - body.length;
+
+    const hub = this.hub();
+    if (!hub || hub.att.mc !== 1) {
+      pieces.cancel();
+      return mcpOffline(route);
+    }
+    if (this.cardsFull() || (rest > 0 && this.mcpUploads >= MAX_MCP_UPLOADS)) {
+      pieces.cancel();
+      return mcpBusy(route);
+    }
+    const { card, answer } = this.openCard(hub, headBytes, body, {
+      facts: { method: head.method, subpath: head.path, cookie: false },
+      download: null,
+      mcp: { route, hubId: hub.att.id, origin: head.origin },
+      maxBody: MAX_MCP_RESPONSE,
+      window: CARD_WINDOW,
+      cookieBase: "",
+      servedAt: null,
+      guard: null,
+    });
+    if (rest > 0) void this.mcpUpload(hub.ws, card, pieces, rest);
+    else this.awaitHead(card);
     await this.probeIfQuiet(hub.ws, hub.att);
     return answer;
+  }
+
+  /**
+   * Passes on the `left` bytes of a body that did not fit CardOpen. The caller is read only as the hub's socket drains,
+   * so one piece (64 KiB) is held here at most. No credit is counted: a whole body and its frames' overhead fit the
+   * window every stream starts with (MAX_MCP_BODY, WINDOW), so the hub never has to grant any.
+   */
+  private async mcpUpload(ws: WebSocket, card: CardStream, pieces: Pieces, left: number): Promise<void> {
+    this.mcpUploads += 1;
+    let idle: ReturnType<typeof setTimeout> | null = null;
+    // Cancelled, the read that waits for the caller ends too.
+    const stop = (status: number, code: number, reason: string, message = reason) => {
+      this.cardAbort(card, status, code, reason, message);
+      pieces.cancel();
+    };
+    try {
+      while (left > 0) {
+        idle = setTimeout(() => stop(408, CODE.IDLE_TIMEOUT, "the request body stopped"), CARD_IDLE_TIMEOUT_MS);
+        // Whole pieces, however the caller cut its own: a frame's overhead is paid once per 64 KiB.
+        const want = Math.min(left, MAX_CARD_BODY);
+        const piece = await pieces.take(want);
+        clearTimeout(idle);
+        if (piece.length < want) return stop(400, CODE.GOING_AWAY, "the request body was cut short");
+        const until = Date.now() + CARD_IDLE_TIMEOUT_MS;
+        while (!card.ended && !card.complete && !this.hubHasRoom(ws, dataCost(piece.length))) {
+          if (Date.now() >= until) return stop(504, CODE.IDLE_TIMEOUT, "the hub is not reading", "the hub did not answer in time");
+          await new Promise((resolve) => setTimeout(resolve, PUMP_MAX_MS));
+        }
+        // The hub may answer, or end the stream, without the rest.
+        if (card.ended || card.complete) return pieces.cancel();
+        if (!this.fairUse(piece.length, Date.now())) return stop(503, CODE.LIMIT, HUB_RATE_LIMIT);
+        safeSend(ws, encode({ kind: "data", stream: card.stream, payload: piece }));
+        left -= piece.length;
+      }
+      this.awaitHead(card);
+    } catch {
+      // The caller left partway.
+      stop(400, CODE.GOING_AWAY, "the request body was cut short");
+    } finally {
+      if (idle !== null) clearTimeout(idle);
+      this.mcpUploads -= 1;
+    }
   }
 
   /**
@@ -2266,7 +2416,8 @@ export class HubRelay extends DurableObject<Env> {
         if (frame.code === CODE.NORMAL && card.answer === null) return this.cardComplete(card);
         return this.cardAbort(card, 502, null, `the hub ended the ${cardName(card)}`);
       case "window":
-        // The request body went whole in CardOpen: nothing waits for credit toward the hub.
+        // The request body went whole in CardOpen, or fits the window it started with (mcpUpload): nothing waits for
+        // credit toward the hub.
         return;
       case "card-open":
       case "open":
@@ -2282,7 +2433,15 @@ export class HubRelay extends DurableObject<Env> {
     const pairs = decodeAnswerHead(headBytes);
     if (pairs === null || !isCardStatus(status)) return this.cardAbort(card, 502, CODE.PROTOCOL, `bad ${cardName(card)} head`);
     let headers: Headers;
-    if (card.download) {
+    if (card.mcp) {
+      const { route, origin, hubId } = card.mcp;
+      const filtered = mcpAnswerHeaders(pairs, route, origin, hubId);
+      if (filtered === "too-large") {
+        return this.cardAbort(card, 502, CODE.LIMIT, "mcp body too large", "the answer is too large for this relay");
+      }
+      headers = mcpAnswer(filtered, route, origin, hubId);
+      if (isBodyless(card.facts.method, status) && card.facts.method !== "HEAD") headers.delete("content-length");
+    } else if (card.download) {
       // Only what a file transfer needs, always an attachment nothing can run; a declared length past the cap is
       // refused before any of the body.
       const filtered = downloadAnswerHeaders(pairs, card.maxBody, card.download.filename);
@@ -2442,7 +2601,8 @@ export class HubRelay extends DurableObject<Env> {
       const answer = card.answer;
       card.answer = null;
       const said = message ?? (status === 504 ? "the hub did not answer in time" : "bad answer from the hub");
-      answer(card.download ? downloadError(status, said) : cardError(this.env, status, said));
+      if (card.mcp) answer(mcpError(card.mcp.route, status, said));
+      else answer(card.download ? downloadError(status, said) : cardError(this.env, status, said));
     } else {
       try {
         card.controller?.error(new Error(reason));

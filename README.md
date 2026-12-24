@@ -254,6 +254,7 @@ All settings come from environment variables; `pill-link --help` lists them, and
 | `PILL_LINK_RATE_PAIR` | `60/20` | pairing links opened per minute per address |
 | `PILL_LINK_RATE_SECRET` | `60/20` | secret links opened per minute per address |
 | `PILL_LINK_RATE_CARD` | `60/60` | card and download requests (`/c/…`, `/d/…`) per minute per address, counted before the hub id is read |
+| `PILL_LINK_RATE_MCP` | `300/300` | MCP requests (`/mcp/…` and its `/.well-known/` documents) per minute per address, counted before the hub id is read |
 | `PILL_LINK_MAX_DOWNLOAD_BYTES` | `2147483648` | the largest download body (`/d/{hub_id}/{token}`), in bytes (1 MiB to 16 GiB): a longer declared length is a 502, a longer stream is cut off. Streamed through a window of `min(1 MiB, card share / 8)` (256 KiB at the default 2 MiB per-hub card share), never held whole: about `window / RTT` of throughput per download |
 | `PILL_LINK_DOWNLOAD_LIFETIME_SECS` | `1800` | the longest a download may be open, in whole seconds (60 to 14400), however steadily it moves |
 | `PILL_LINK_RATE_STREAM_OPEN` | `600/120` | new streams per minute per address per hub; a hub takes ten times that from all addresses |
@@ -271,6 +272,8 @@ All settings come from environment variables; `pill-link --help` lists them, and
 | `GET /secret/{hub_id}` | where secret-intake links land: 303 to the secret form, no-store, strict CSP, rate-limited (the fragment never reaches the relay; never claimed by the mobile apps) |
 | `GET`/`HEAD`/`POST /c/{hub_id}/{token}[/…]` | cards (off until a cards origin is set, or `PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN=1`): plain HTTP a hub that opted in answers through its connection (not end-to-end encrypted: cards are public links), sandboxed CSP, brute-force protection on `/unlock`, a static 503 when the hub is offline ([`docs/protocol.md`](docs/protocol.md#cards-chub_idtoken)) |
 | `GET`/`HEAD /d/{hub_id}/{token}[/{filename}]` | one-shot downloads: a hub that dialed `?downloads=1` streams a file through its connection, always as an attachment nothing can run (sandboxed CSP, `nosniff`, `private, no-store`), on `PILL_LINK_DOWNLOADS_ORIGIN` when it is set, else the relay's own origin, up to `PILL_LINK_MAX_DOWNLOAD_BYTES` ([`docs/protocol.md`](docs/protocol.md#downloads-dhub_idtokenfilename)) |
+| `GET`/`POST`/`DELETE /mcp/{hub_id}[/…]`, `GET /.well-known/oauth-*/mcp/{hub_id}` | the MCP server of a hub that dialed `?mcp=1`, for agents that can only be given a URL: plain HTTPS passed on, not end-to-end encrypted, never stored or logged ([`docs/protocol.md`](docs/protocol.md#mcp-mcphub_id)) |
+| `GET /agent/SKILL.md`, `/agent/pill-agent.mjs` | the skill for external agents, static |
 | `GET /metrics` | Prometheus text, with the bearer token only |
 | `WS /v1/hub/connect/{hub_id}` | hubs (the legacy `/v1/hub/connect` still works here, for older hubs) |
 | `WS /v1/tunnel/{hub_id}` | screens and nodes |

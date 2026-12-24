@@ -23,6 +23,8 @@ speak the same protocol to the same clients.
 | `src/frame.ts` | the binary frame codec, byte for byte as `crates/protocol/src/frame.rs` |
 | `src/http.ts` | pure HTTP helpers shared by both, `secretRedirect` (where `/secret` sends a browser) among them |
 | `src/address.ts` | the prefixes an address counts under (IPv4; IPv6 /64, /56, /48) and which pending hub a full room gives up |
+| `src/mcp.ts` | the MCP bridge's rules: paths, headers both ways, the authorization page's CSP, request bodies in pieces (see [MCP](#mcp)) |
+| `src/agent_skill.ts` | `/agent/SKILL.md` and `/agent/pill-agent.mjs`, bundled |
 | `src/well_known.ts` | the mobile apps' claim on `/pair/*`: `apple-app-site-association` and `assetlinks.json` (see [App links](#app-links)) |
 | `src/metrics.ts` | optional zero-knowledge lifecycle metrics to Workers Analytics Engine (see [Metrics](#metrics)) |
 
@@ -240,6 +242,23 @@ byte; a larger stream is cut off (4029). Every answer carries
 hub's cookies, redirects or links; an active or malformed `Content-Type` (HTML, XML, SVG, scripts,
 `multipart/*`, several types) goes out as `application/octet-stream`, and anything but an
 `attachment` disposition as `attachment` (with the link's filename). Nothing is stored.
+
+## MCP
+
+`/mcp/{hub_id}`, the OAuth endpoints below it and its two discovery documents under `/.well-known/`
+are a hub's MCP server, for agents that can only be given a URL (docs/protocol.md, "MCP"), always on,
+on the relay's own host alone. The Worker limits them per address (`MCP_LIMITER`, 300 a minute;
+`CARD_LIMITER` while it is unbound), answers preflights and refuses what the protocol does not allow
+without waking the hub. Only hubs that dialed with `?mcp=1` are asked.
+
+A body's first 64 KiB goes in `CardOpen`; the rest is streamed through the Worker and the object, a
+64 KiB piece at a time and only as the hub's socket drains, so a 4 MiB upload never waits in memory
+whole. Answers wait in the cards' 8 MiB budget. The caller's `Authorization` is in the request head
+the object passes on, and nowhere else.
+
+`/agent/SKILL.md` and `/agent/pill-agent.mjs` are static files bundled in
+`src/agent_skill_assets.ts`. After changing them in `crates/server/agent-skill/`, or to take new ones
+from Pill's `pill/agent-skill`, run `node scripts/sync-agent-skill.mjs [<dir>]`.
 
 ## Differences from the Rust relay
 

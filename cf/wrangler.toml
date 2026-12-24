@@ -118,6 +118,15 @@ name = "CARD_LIMITER"
 namespace_id = "7107"
 simple = { limit = 60, period = 60 }
 
+# /mcp/{hub_id}… and its discovery documents (src/mcp.ts): 300 a minute per
+# address, before the hub id is read, as the Rust relay's PILL_LINK_RATE_MCP.
+# More than cards get: a hosted agent makes many calls, all from its
+# provider's few addresses. Unbound, CARD_LIMITER counts them.
+[[ratelimits]]
+name = "MCP_LIMITER"
+namespace_id = "7109"
+simple = { limit = 300, period = 60 }
+
 # Push relay (docs/push-protocol.md): optional. Without the secrets below,
 # /v1/push/send answers 503 push_not_configured for that provider. Set them
 # with `npx wrangler secret put` (add `--env production` for pill.link):
@@ -239,6 +248,11 @@ simple = { limit = 60, period = 60 }
 name = "CARD_LIMITER"
 namespace_id = "7107"
 simple = { limit = 60, period = 60 }
+
+[[env.production.ratelimits]]
+name = "MCP_LIMITER"
+namespace_id = "7109"
+simple = { limit = 300, period = 60 }
 
 # Optional zero-knowledge metrics (src/metrics.ts, cf/README.md "Metrics"):
 # lifecycle points to Workers Analytics Engine, keyed by a peppered cohort

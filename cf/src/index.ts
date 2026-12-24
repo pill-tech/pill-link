@@ -50,6 +50,20 @@
 //                                  takes no downloads. Every answer is an attachment
 //                                  nothing can run (sandbox CSP, nosniff, private,
 //                                  no-store), at most PILL_LINK_MAX_DOWNLOAD_BYTES.
+//   GET|POST|DELETE /mcp/{hub_id}[/…]
+//   GET|HEAD /.well-known/oauth-{authorization-server,protected-resource}/mcp/{hub_id}
+//                                  a hub's MCP server (src/mcp.ts, docs/protocol.md "MCP"),
+//                                  its OAuth endpoints and discovery documents: answered by a
+//                                  hub that dialed ?mcp=1 over a card stream. 429 past
+//                                  MCP_LIMITER (CARD_LIMITER when it is unbound), per
+//                                  address, before the id is read; a browser's preflight is
+//                                  answered here; 404, 405, 411, 413 (4 MiB), 414 and 431
+//                                  without waking the hub; 503 when it is offline or takes
+//                                  none. The caller's Authorization passes through, never
+//                                  stored or logged. Always no-store; only
+//                                  /mcp/{hub_id}/oauth/authorize may be a page, sandboxed.
+//   GET /agent/SKILL.md, /agent/pill-agent.mjs
+//                                  the external agent skill (src/agent_skill.ts): static
 //   GET /.well-known/apple-app-site-association
 //   GET /.well-known/assetlinks.json
 //                                  the mobile apps' claim on /pair/* (src/well_known.ts):
@@ -60,6 +74,7 @@
 // The legacy /v1/hub/connect (no id) is refused with 400: a relay that
 // routes by id before reading a byte needs the id up front.
 
+import { agentSkill } from "./agent_skill.ts";
 import { canonicalOrigin, isHubId } from "./auth.ts";
 import {
   CARD_PREFIX,
@@ -108,6 +123,21 @@ import {
   withSecurityHeaders,
 } from "./http.ts";
 import { type Env, HubRelay } from "./hub_relay.ts";
+import {
+  declaredLength,
+  isMcpRoute,
+  MAX_MCP_QUERY,
+  MCP_PREFIX,
+  mcpAllow,
+  mcpError,
+  mcpForwardBody,
+  mcpMethodAllowed,
+  mcpPreflight,
+  mcpRequestHeaders,
+  openMcpBody,
+  parseMcpPath,
+  Pieces,
+} from "./mcp.ts";
 import { edgeCountry, emitHubMetric, isPairVisit, metricsEnabled, withEdgeCountry } from "./metrics.ts";
 import { handlePush, PUSH_PATH, pushDeps, type PushEnv } from "./push.ts";
 import { type WellKnownEnv, wellKnown } from "./well_known.ts";
@@ -345,6 +375,62 @@ async function download(request: Request, env: WorkerEnv, url: URL): Promise<Res
   return stub(env, target.hubId).fetch(forward);
 }
 
+/**
+ * `/mcp/{hub_id}[/…]` and its discovery documents: limited per address before anything is read (MCP_LIMITER, else
+ * CARD_LIMITER), checked against the protocol's paths, methods and sizes (all without waking the hub), then handed to the
+ * hub's object as a fresh request: the head it builds, and the body, streamed past its first 64 KiB. The caller's
+ * Authorization is in that head and nowhere else.
+ */
+async function mcp(request: Request, env: WorkerEnv, url: URL): Promise<Response> {
+  const target = parseMcpPath(url.pathname);
+  const route = target?.route ?? "endpoint";
+  if (!(await allowed(env.MCP_LIMITER ?? env.CARD_LIMITER, request))) {
+    return mcpError(route, 429, "too many requests", { "Retry-After": String(CARD_LIMITER_RETRY_AFTER_S) });
+  }
+  if (!target) return mcpError(route, 404, "not found");
+  const preflight = request.method === "OPTIONS" ? mcpPreflight(route) : null;
+  if (preflight) return preflight;
+  if (!mcpMethodAllowed(route, request.method)) return mcpError(route, 405, "method not allowed", { Allow: mcpAllow(route) });
+  const query = url.search.startsWith("?") ? url.search.slice(1) : url.search;
+  if (new TextEncoder().encode(query).length > MAX_MCP_QUERY) return mcpError(route, 414, "query too long");
+  const headers = mcpRequestHeaders(request.headers, MAX_CARD_HEADER_VALUE);
+  if (!headers) return mcpError(route, 431, "request headers too large");
+  const post = request.method === "POST";
+  const pieces = new Pieces(post ? request.body : null);
+  try {
+    const body = await openMcpBody(pieces, post ? declaredLength(request.headers) : null);
+    if ("error" in body) {
+      pieces.cancel();
+      return mcpError(route, body.status, body.error);
+    }
+    // Counted here, never copied from the caller's own header.
+    if (post) headers.push(["content-length", String(body.total)]);
+    const head = encodeRequestHead({
+      method: request.method,
+      token: "",
+      path: target.path,
+      query,
+      origin: relayOrigin(env, request),
+      headers,
+    });
+    if (new TextEncoder().encode(head).length > MAX_CARD_HEAD_JSON) {
+      pieces.cancel();
+      return mcpError(route, 431, "request headers too large");
+    }
+    // `duplex` is Node's (cf/test): its fetch asks for it with a streamed body. Workers ignore it.
+    const init: RequestInit & { duplex: "half" } = {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: mcpForwardBody(encodeCardEnvelope(head, body.opening), pieces, body.total - body.opening.length),
+      duplex: "half",
+    };
+    return await stub(env, target.hubId).fetch(new Request(`https://do${MCP_PREFIX}${target.hubId}`, init));
+  } catch {
+    // The caller left partway, or the hub's object could not answer: a script still gets CORS with it.
+    return mcpError(route, 503, "relay unavailable");
+  }
+}
+
 function stub(env: Env, hubId: string): DurableObjectStub<HubRelay> {
   return env.HUB_RELAY.get(env.HUB_RELAY.idFromName(hubId));
 }
@@ -375,7 +461,9 @@ async function route(request: Request, env: WorkerEnv, ctx: ExecutionContext): P
   if (isCardPath(path)) return await card(request, env, url);
   // Downloads answer 405 themselves (with their own headers).
   if (isDownloadRoute(path)) return await download(request, env, url);
-  // The one route that takes a body: it answers 405 to anything but POST itself.
+  // MCP requests answer 405 themselves, and a browser's preflight.
+  if (isMcpRoute(path)) return await mcp(request, env, url);
+  // Pushes answer 405 to anything but POST themselves.
   if (path === PUSH_PATH) {
     return await handlePush(request, env, ctx, pushDeps((hubId) => hubConnected(env, hubId)));
   }
@@ -387,6 +475,7 @@ async function route(request: Request, env: WorkerEnv, ctx: ExecutionContext): P
   }
   if (parts.length === 3 && parts[1] === "pair") return await pair(env, request, parts[2] ?? "", ctx);
   if (parts.length === 3 && parts[1] === "secret") return await secret(env, request, parts[2] ?? "");
+  if (parts[1] === "agent") return agentSkill(path) ?? text("not found\n", 404);
   if (parts[1] === ".well-known") return wellKnown(path, env) ?? text("not found\n", 404);
 
   // /v1/hub/{hub_id}/status

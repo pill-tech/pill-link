@@ -427,35 +427,52 @@ fn forwarded_headers(headers: &HeaderMap) -> Vec<(String, String)> {
     out
 }
 
+/// A place under one of a hub's caps, counted by the counter it names and
+/// given back when dropped.
+pub(crate) struct Slot {
+    hub: Arc<HubHandle>,
+    counter: fn(&HubHandle) -> &AtomicUsize,
+}
+
+impl Slot {
+    // `fetch_update` is deprecated for `try_update`, which Rust 1.85 (`rust-version`) lacks.
+    #[allow(deprecated)]
+    pub(crate) fn take(hub: &Arc<HubHandle>, counter: fn(&HubHandle) -> &AtomicUsize, max: usize) -> Option<Self> {
+        counter(hub)
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < max).then_some(n + 1))
+            .ok()
+            .map(|_| Slot {
+                hub: hub.clone(),
+                counter,
+            })
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        (self.counter)(&self.hub).fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// A place among a hub's open cards ([`Config::max_cards_per_hub`]), given
 /// back when the card's state goes.
 ///
 /// [`Config::max_cards_per_hub`]: crate::Config::max_cards_per_hub
-pub(crate) struct CardSlot(Arc<HubHandle>);
+pub(crate) struct CardSlot(#[allow(dead_code)] Slot);
 
 impl CardSlot {
-    // `fetch_update` is deprecated for `try_update`, which Rust 1.85 (`rust-version`) lacks.
-    #[allow(deprecated)]
     pub(crate) fn take(hub: &Arc<HubHandle>, max: usize) -> Option<Self> {
-        let open: &AtomicUsize = &hub.cards_open;
-        open.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < max).then_some(n + 1))
-            .ok()
-            .map(|_| CardSlot(hub.clone()))
+        Slot::take(hub, |h| &h.cards_open, max).map(CardSlot)
     }
 }
 
-impl Drop for CardSlot {
-    fn drop(&mut self) {
-        self.0.cards_open.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-/// What a card stream carries: a card (`/c/…`) or a download (`/d/…`), for
-/// what it is called when it is cut off.
+/// What a card stream carries: a card (`/c/…`), a download (`/d/…`) or an
+/// MCP request (`/mcp/…`), for what it is called when it is cut off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Stream {
     Card,
     Download,
+    Mcp,
 }
 
 impl Stream {
@@ -463,6 +480,7 @@ impl Stream {
         match self {
             Stream::Card => "card",
             Stream::Download => "download",
+            Stream::Mcp => "mcp",
         }
     }
 }
@@ -544,7 +562,11 @@ impl CardState {
     /// stream has ended.
     pub(crate) async fn first_head(&self) -> Result<(u16, CardResponseHead), HeadFailure> {
         let relay = &self.relay;
-        let head_wait = relay.config.card_head_timeout.min(self.lifetime);
+        let head_wait = match self.kind {
+            Stream::Card | Stream::Download => relay.config.card_head_timeout,
+            Stream::Mcp => relay.config.mcp_head_timeout,
+        }
+        .min(self.lifetime);
         let first = {
             let mut rx = self.rx.lock().await;
             tokio::time::timeout(head_wait, rx.recv()).await

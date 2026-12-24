@@ -19,6 +19,7 @@ against it.
 - [Device tunnel](#device-tunnel-v1tunnelhub_id)
 - [End-to-end encryption](#end-to-end-encryption)
 - [Cards](#cards-chub_idtoken)
+- [MCP](#mcp-mcphub_id)
 - [Pairing links](#pairing-links)
 - [HTTP endpoints](#http-endpoints)
 - [Close codes](#close-codes)
@@ -854,6 +855,102 @@ and `304` end the stream once the head is passed on; a `GET` answered
 nothing to storage (there is no `/unlock`), and the relay logs neither
 tokens nor filenames.
 
+## MCP (`/mcp/{hub_id}`)
+
+A hub can offer its **MCP server** to agents that can only be given a URL
+(a "custom connector"): the Streamable HTTP endpoint, the OAuth endpoints
+below it, and the two discovery documents OAuth clients look for.
+
+```text
+https://<relay>/mcp/<hub_id>
+https://<relay>/mcp/<hub_id>/oauth/{register,authorize,token}
+https://<relay>/.well-known/oauth-authorization-server/mcp/<hub_id>
+https://<relay>/.well-known/oauth-protected-resource/mcp/<hub_id>
+```
+
+**MCP requests are not end-to-end encrypted.** The relay reads them, the
+caller's `Authorization` included, as any HTTPS proxy would; it holds them
+only while it passes them on, and never checks, stores, counts or logs
+them. An agent with a shell of its own should dial a
+[device tunnel](#device-tunnel-v1tunnelhub_id) instead.
+
+### Who gets MCP requests
+
+A hub opts in by dialing with `?mcp=1`, apart from `cards=1` and
+`downloads=1` (`pill-link-client`: `HubOptions { mcp: true, .. }`). One that
+is not connected, or did not opt in, gets `503` with `Retry-After: 30`. The
+relay authenticates nobody: **the hub must check every request.**
+
+### Requests
+
+| | |
+| --- | --- |
+| Paths | `/mcp/<hub_id>` (one trailing `/` allowed), up to 16 segments below it (each as an asset segment under cards), and the two discovery paths. Anything else under them → `404`. The hub is sent the path **without its id**, as it serves it directly: `/mcp`, `/mcp/oauth/token`, `/.well-known/oauth-protected-resource/mcp` |
+| Methods | `GET`, `POST`, `DELETE`; on `oauth/authorize` `GET` and `POST`; on discovery `GET` and `HEAD`. Otherwise `405` with `Allow` |
+| Preflights | `OPTIONS` is answered by the relay (`204`), never by the hub; `405` on `oauth/authorize` |
+| Query | at most 8,192 bytes (`414`), passed on |
+| Headers passed on | `accept`, `accept-language`, `authorization`, `content-type`, `last-event-id`, `mcp-method`, `mcp-name`, `mcp-protocol-version`, `mcp-session-id`, `origin`, `user-agent`, in that order. One over 4,096 bytes is a `431`, never dropped. Never a cookie, a referrer or the caller's address |
+| Body | `POST` only, at most 4 MiB (`413`). One over 64 KiB must have a `Content-Length` (`411`). Cut short: `400`; nothing for 30 s: `408` |
+| Rate | 300 a minute per address, before the hub id is read (`MCP_LIMITER` on Cloudflare, `CARD_LIMITER` while it is unbound; `PILL_LINK_RATE_MCP` on the Rust relay): `429`, `Retry-After: 60` |
+| Hosts | the relay's own only: `404` on the cards and downloads origins |
+
+### On the wire
+
+A request is a card stream, with an empty `token` and a path disjoint from
+every card and download subpath (`CardRequestHead::is_mcp`). On a `POST` the
+head's last header is `content-length`, the whole body's length as the relay
+counted it. `CardOpen` carries the body's first 64 KiB; **the rest follows
+as `Data` frames, relay → hub**, on the same stream, within the `window` of
+`welcome` and the hub's `Window` grants. The hub has the request once it has
+that many bytes. (`pill-link-client` hands on whole requests only, and ends
+a stream that carries more.) No other card stream has `Data` in this
+direction.
+
+```json
+{"method":"POST","token":"","path":"/mcp","query":"","origin":"https://pill.link","headers":[["authorization","Bearer …"],["content-length","70000"]]}
+```
+
+### Answers
+
+The hub's `allow`, `content-language`, `content-length`,
+`mcp-protocol-version`, `mcp-session-id`, `retry-after` and every
+`www-authenticate` pass, with `content-type`; nothing else does (so an answer
+must not be compressed). Every answer, the relay's own included, carries:
+
+```text
+Cache-Control: no-store
+Referrer-Policy: no-referrer
+X-Content-Type-Options: nosniff
+X-Robots-Tag: noindex, nofollow
+Content-Security-Policy: sandbox; default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+Access-Control-Allow-Origin: *
+Access-Control-Expose-Headers: Mcp-Protocol-Version, Mcp-Session-Id, Retry-After, WWW-Authenticate
+```
+
+A type a browser may render or run goes out as `application/octet-stream`.
+The relay's own refusals are `{"error":"…"}`.
+
+**The authorization page** (`oauth/authorize`) is the exception, being on the
+origin every pairing link uses. It may be `text/html`, has no CORS headers,
+and alone may send a `location`: to the client (`https:`, `http:` on
+`localhost`, `127.0.0.1` or `[::1]`, or an app's own scheme), or below the
+hub's own `/mcp/<hub_id>`. Its CSP lets it be styled, show `data:` images and
+post forms below `/mcp/<hub_id>/oauth/`; **no script runs in it**. To wait
+for an approval, answer the form with a `303` back to the page and poll with
+`<meta http-equiv="refresh">`; redirect to the client from that `GET`, never
+from the form's `POST` (browsers hold a form's redirects to `form-action`
+too). `scripts/card-csp-browser.sh` checks this in Chromium and WebKit.
+
+### Limits
+
+| | |
+| --- | --- |
+| Answer | at most 16 MiB: declared longer, `502`; streamed longer, cut off (4029) |
+| Head | within 60 s of the whole request (`504`, 4008) |
+| Idle | 30 s with nothing from the hub (4008): an event stream needs a comment more often than that |
+| Lifetime | 5 minutes in all (4008); an event stream's client then reconnects |
+| Per hub | MCP requests count as cards (64 at most); of them, 8 may have a body past 64 KiB on its way at once. Past either, `503` busy |
+
 ## Pairing links
 
 ```text
@@ -897,6 +994,8 @@ https://<relay>/pair/<hub_id>#k=<hub_key>&t=<token>
 | `GET /secret/{hub_id}` | redirect or script-free page, as above; `no-store`, `Content-Security-Policy: default-src 'none'; …`, rate-limited per address |
 | `GET`/`HEAD`/`POST /c/{hub_id}/{token}[/…]` | a card, answered by the hub ([above](#cards-chub_idtoken)); rate-limited per address |
 | `GET`/`HEAD /d/{hub_id}/{token}[/{filename}]` | a one-shot download, streamed from the hub as a non-executable attachment ([above](#downloads-dhub_idtokenfilename)); on the downloads origin when one is set, else the relay's own; rate-limited per address with cards |
+| `GET`/`POST`/`DELETE /mcp/{hub_id}[/…]`, `GET /.well-known/oauth-{authorization-server,protected-resource}/mcp/{hub_id}` | the hub's MCP server ([above](#mcp-mcphub_id)); rate-limited per address |
+| `GET /agent/SKILL.md`, `GET /agent/pill-agent.mjs` | the skill for external agents: static files, `Access-Control-Allow-Origin: *`, `public, max-age=300` |
 | `GET /metrics` | Prometheus text, only with `Authorization: Bearer $PILL_LINK_METRICS_TOKEN`; 404 when no token is configured |
 
 Every answer carries `X-Content-Type-Options: nosniff`,
@@ -951,6 +1050,7 @@ All configurable (see the README). The defaults:
 | hub takeovers | 12 a minute per hub, bursts of 6 |
 | status lookups | 60 a minute per address, bursts of 20 |
 | card requests | 60 a minute per address, bursts of 60 |
+| MCP requests | 300 a minute per address, in bursts of 300 |
 | card unlocks | per card and address: locked 60 s at 5 failures, 15 min at 10, 1 h at 15, 24 h from 20; per card: a 15 min cooldown after 30 failures in 15 min |
 | card answers | head within 30 s, body idle at most 30 s, at most 64 MiB |
 | downloads | as card answers, but a larger window (1 MiB on Cloudflare; `min(1 MiB, card share / 8)` on Rust), at most `PILL_LINK_MAX_DOWNLOAD_BYTES` (2 GiB; 1 MiB to 16 GiB) and open at most `PILL_LINK_DOWNLOAD_LIFETIME_SECS` (30 min; 1 min to 4 h) |
@@ -1065,6 +1165,11 @@ network):**
   connection, plus pending one-shot alarms. Cloudflare itself sees every
   request (full hub ids in URLs) and may keep platform logs and analytics
   outside the relay's control.
+- *What is not a tunnel*: [cards](#cards-chub_idtoken),
+  [downloads](#downloads-dhub_idtokenfilename) and [MCP requests](#mcp-mcphub_id)
+  are plain HTTPS to the relay, which could read or change them. A hostile
+  relay could keep an MCP caller's credential and act with it until the hub
+  revokes it.
 - *Device authentication*: the handshake authenticates the hub only. The hub
   authenticates devices inside the stream with Pill's own pairing and device
   tokens (bound to `session_id` if it wishes), exactly as it does on any

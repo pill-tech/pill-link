@@ -16,6 +16,11 @@
 //! `/d/{hub_id}/{token}[/{filename}]`, on the downloads origin when one is
 //! set, else the relay's own: streamed over the same card streams, always
 //! as attachments nothing can run (`docs/protocol.md`, "Downloads").
+//! A hub that dials with `?mcp=1` answers agents at its MCP server,
+//! `/mcp/{hub_id}` with its OAuth and discovery routes, the same way
+//! (`docs/protocol.md`, "MCP"). `/agent/SKILL.md` and
+//! `/agent/pill-agent.mjs` are the skill for agents that dial a tunnel
+//! instead.
 //!
 //! Hubs also post signed pushes to `POST /v1/push/send`; the relay checks
 //! them and hands the opaque envelope to a [`PushDispatcher`] (APNs, FCM),
@@ -32,12 +37,14 @@
 //! # }
 //! ```
 
+mod agent_skill;
 mod card;
 mod config;
 mod download;
 mod http;
 mod hub;
 mod limit;
+mod mcp;
 mod metrics;
 pub mod push;
 mod relay;
@@ -86,6 +93,15 @@ pub fn router(relay: Arc<Relay>) -> Router {
         .route("/d", any(download::download))
         .route("/d/", any(download::download))
         .route("/d/{*download}", any(download::download))
+        .route("/mcp", any(mcp::mcp))
+        .route("/mcp/", any(mcp::mcp))
+        .route("/mcp/{*rest}", any(mcp::mcp))
+        .route("/.well-known/oauth-authorization-server/", any(mcp::mcp))
+        .route("/.well-known/oauth-authorization-server/{*rest}", any(mcp::mcp))
+        .route("/.well-known/oauth-protected-resource/", any(mcp::mcp))
+        .route("/.well-known/oauth-protected-resource/{*rest}", any(mcp::mcp))
+        .route("/agent/SKILL.md", get(agent_skill::skill))
+        .route("/agent/pill-agent.mjs", get(agent_skill::client))
         .layer(axum::middleware::from_fn_with_state(
             relay.clone(),
             card::user_content_hosts_only,
