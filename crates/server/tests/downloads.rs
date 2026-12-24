@@ -30,6 +30,7 @@ const MIB: u64 = 1024 * 1024;
 
 fn download_config() -> Config {
     Config {
+        cards_allow_relay_origin: true,
         rate_card: Rate::UNLIMITED,
         ..config()
     }

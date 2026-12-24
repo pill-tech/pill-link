@@ -27,8 +27,8 @@ const HUB = "a".repeat(32);
 const TOKEN = "Q2FyZHNBcmVQdWJsaWNMaW5r";
 const CARD = `/c/${HUB}/${TOKEN}`;
 const APP = "https://app.pill.link";
-/** The relay's own card pages (and this stub object's answers): no scripts, `connect-src 'none'`. */
-const CSP = `sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src 'none'; frame-ancestors 'self' ${APP}; base-uri 'none'`;
+/** The relay's own card pages (and this stub object's answers): no scripts or forms, `'none'` for both. */
+const CSP = `sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src 'none'; form-action 'none'; frame-ancestors 'self' ${APP}; base-uri 'none'`;
 const ctx = { waitUntil: () => {}, passThroughOnException: () => {} };
 
 /** A HUB_RELAY namespace whose object records what it is handed and answers `answer`. */

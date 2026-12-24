@@ -68,9 +68,11 @@ pub const FORWARDED_REQUEST_HEADERS: &[&str] = &[
 ];
 
 /// The only response headers the relay passes on from a hub (lowercase),
-/// `set-cookie` after [`rewrite_set_cookie`]. An allowlist: every hub's
-/// cards share one origin, and headers such as `NEL`, `Report-To` or
-/// `Clear-Site-Data` would reach every other card on it.
+/// `set-cookie` after [`rewrite_set_cookie`] and `location` after
+/// [`rewrite_location`]. An allowlist: every hub's cards share one origin,
+/// and headers such as `NEL`, `Report-To` or `Clear-Site-Data` would reach
+/// every other card on it. Never `link`: a preload or preconnect in it is
+/// fetched outside what the card's own CSP allows its scripts.
 pub const ANSWER_HEADERS: &[&str] = &[
     "content-type",
     "content-length",
@@ -84,7 +86,6 @@ pub const ANSWER_HEADERS: &[&str] = &[
     "expires",
     "vary",
     "location",
-    "link",
     "set-cookie",
 ];
 /// The longest cookie `Path` browsers honour (RFC 6265bis): a longer one is
@@ -329,6 +330,32 @@ fn path_within(path: &str, base: &str) -> bool {
         .is_some_and(|rest| !rest.split('/').any(|s| s == "." || s == ".."))
 }
 
+/// A hub's `location` value, made safe for an origin every hub's cards share
+/// (`docs/protocol.md`, "Redirects"), or `None` when it must be dropped. A
+/// card may only redirect within itself: `base` (`/c/<hub_id>/<token>`) or a
+/// subpath of it the protocol allows ([`parse_card_path`]), with any query
+/// or fragment. It is written as an absolute path, or as a full URL on
+/// `origin`, where the card is served (what a hub makes from its request
+/// head's `origin`); it always goes out as the path alone. Everything else
+/// is dropped: another card, the relay's own routes, another site
+/// (`https://…`, `//…`), a path relative to the page, a dot segment, a
+/// backslash (browsers read it as `/`), anything but visible ASCII. The
+/// Cloudflare relay's `rewriteLocation` gives the same bytes.
+pub fn rewrite_location(value: &str, origin: &str, base: &str) -> Option<String> {
+    let value = trim_wsp(value);
+    let to = value
+        .strip_prefix(origin)
+        .filter(|rest| rest.starts_with('/'))
+        .unwrap_or(value);
+    if !to.bytes().all(|b| b.is_ascii_graphic() && b != b'\\') {
+        return None;
+    }
+    let path = to.split(['?', '#']).next()?;
+    parse_card_path(path)?;
+    let below = path.strip_prefix(base)?;
+    (below.is_empty() || below.starts_with('/')).then(|| to.to_owned())
+}
+
 /// Whether a `content-length` value is a plain number.
 pub fn is_plain_length(value: &str) -> bool {
     !value.is_empty() && value.len() <= 20 && value.bytes().all(|b| b.is_ascii_digit())
@@ -341,10 +368,11 @@ pub fn is_plain_length(value: &str) -> bool {
 /// trailing `/` keeps a card's direct fetches to this card (`/action`,
 /// `/unlock`, `/assets/…`), never another card on a shared cards origin.
 ///
-/// It constrains direct fetches only: CSP ignores a source's path once a
-/// request has been redirected, and `allow-forms` (with no `form-action`)
-/// still lets a card's forms navigate anywhere, `POST` included. The path
-/// is defence in depth, not a boundary between cards.
+/// It also bounds where the card's forms may go ([`card_csp`]). CSP ignores
+/// a source's path once a request has been redirected, but a card can only
+/// redirect within itself ([`rewrite_location`]). A card's links and scripts
+/// may still navigate it anywhere, by `GET`: the path is defence in depth,
+/// not a boundary between cards.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CardScope(String);
 
@@ -429,6 +457,12 @@ fn is_card_base(base: &str) -> bool {
 /// carry it, the relay's own pages (no scripts) `connect-src 'none'`. The
 /// card's own subresources (`assets/…`) load under `default-src 'self'`,
 /// which WebKit does match for them (only `fetch` it refuses).
+///
+/// `form-action` names the card's URL too, without and with its trailing `/`
+/// (a card is opened at either, and a form with no `action` goes back to
+/// it): a card's form reaches this card (`/unlock`), never another card, the
+/// relay or another site. `'self'` would allow every other card on a shared
+/// cards origin. The relay's own pages have no forms: `form-action 'none'`.
 pub fn card_csp(app_origin: Option<&str>, scope: Option<&CardScope>) -> String {
     let ancestors = match app_origin {
         Some(origin) => format!("'self' {origin}"),
@@ -438,8 +472,12 @@ pub fn card_csp(app_origin: Option<&str>, scope: Option<&CardScope>) -> String {
         || "'none'".to_owned(),
         |scope| format!("{} data: blob:", scope.as_str()),
     );
+    let forms = scope.map_or_else(
+        || "'none'".to_owned(),
+        |scope| format!("{} {}", scope.as_str().trim_end_matches('/'), scope.as_str()),
+    );
     format!(
-        "sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src {connect}; frame-ancestors {ancestors}; base-uri 'none'"
+        "sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src {connect}; form-action {forms}; frame-ancestors {ancestors}; base-uri 'none'"
     )
 }
 
@@ -648,12 +686,12 @@ mod tests {
         assert_eq!(
             card_csp(Some("https://app.pill.link"), Some(&scope)),
             format!(
-                "sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src https://cards.pill.link{base}/ data: blob:; frame-ancestors 'self' https://app.pill.link; base-uri 'none'"
+                "sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src https://cards.pill.link{base}/ data: blob:; form-action https://cards.pill.link{base} https://cards.pill.link{base}/; frame-ancestors 'self' https://app.pill.link; base-uri 'none'"
             )
         );
         assert_eq!(
             card_csp(Some("https://app.pill.link"), None),
-            "sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src 'none'; frame-ancestors 'self' https://app.pill.link; base-uri 'none'"
+            "sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src 'none'; form-action 'none'; frame-ancestors 'self' https://app.pill.link; base-uri 'none'"
         );
         assert!(card_csp(None, None).contains("frame-ancestors 'self'; base-uri"));
         // Never `allow-same-origin`: the card must stay in an opaque origin.
@@ -784,6 +822,80 @@ mod tests {
         )
         .unwrap();
         assert_eq!(card_auth(&answer), Some(CardAuth::Fail));
+    }
+
+    #[test]
+    fn a_card_redirects_only_within_itself() {
+        let origin = "https://cards.pill.link";
+        let base = format!("/c/{HUB}/{TOKEN}");
+        let rw = |v: &str| rewrite_location(v, origin, &base);
+        // The same cases as cf/test/card.test.ts. What a hub sends after an
+        // unlock is a full URL on the origin the card is served at.
+        for (value, to) in [
+            (format!("{origin}{base}/"), format!("{base}/")),
+            (format!("{origin}{base}"), base.clone()),
+            (format!("{base}/"), format!("{base}/")),
+            (format!(" {base}/\t"), format!("{base}/")),
+            (format!("{base}?t=a/b"), format!("{base}?t=a/b")),
+            (format!("{base}/#top"), format!("{base}/#top")),
+            (format!("{base}/og.png?v=2"), format!("{base}/og.png?v=2")),
+            (format!("{base}/unlock"), format!("{base}/unlock")),
+            (format!("{base}/assets/a/b.css"), format!("{base}/assets/a/b.css")),
+            (
+                format!("{base}/?next=https://evil.example/"),
+                format!("{base}/?next=https://evil.example/"),
+            ),
+        ] {
+            assert_eq!(rw(&value), Some(to), "{value:?}");
+        }
+        let other = "b".repeat(32);
+        for bad in [
+            String::new(),
+            "/".into(),
+            "https://evil.example/".into(),
+            format!("https://evil.example{base}/"),
+            format!("http://cards.pill.link{base}/"),
+            format!("HTTPS://CARDS.pill.link{base}/"),
+            format!("https://cards.pill.link.evil.example{base}/"),
+            format!("https://cards.pill.link@evil.example{base}/"),
+            format!("https://cards.pill.link:8443{base}/"),
+            format!("{origin}{origin}{base}/"),
+            format!("{origin}//evil.example/"),
+            origin.to_owned(),
+            "//evil.example/".into(),
+            format!("//evil.example{base}/"),
+            format!("/\\evil.example{base}/"),
+            format!("\\\\evil.example{base}/"),
+            "javascript:alert(1)".into(),
+            "data:text/html,x".into(),
+            // Relative to the page: never resolved, so never passed.
+            "./".into(),
+            "assets/a.css".into(),
+            "?t=1".into(),
+            "#top".into(),
+            // Another card, another hub, the relay's own routes.
+            format!("/c/{HUB}/AnotherCardsTokenNotThisOne/"),
+            format!("/c/{other}/{TOKEN}/"),
+            format!("{base}x/"),
+            format!("/pair/{HUB}"),
+            format!("/d/{HUB}/{TOKEN}"),
+            // Paths the protocol does not have, dot segments included.
+            format!("{base}/other"),
+            format!("{base}//evil.example/"),
+            format!("{base}/../AnotherCardsTokenNotThisOne/"),
+            format!("{base}/assets/../../AnotherCardsTokenNotThisOne/"),
+            format!("{base}/assets/%2e%2E/x"),
+            format!("{base}/assets/..%2f..%2fx"),
+            format!("{base}/assets/a\\b"),
+            format!("{base}/?a\\b"),
+            format!("{base}/ x"),
+            format!("{base}/?a\r\nset-cookie: a=1"),
+            format!("{base}/?\u{e9}"),
+            format!("\u{a0}{base}/"),
+        ] {
+            assert_eq!(rw(&bad), None, "{bad:?}");
+        }
+        assert!(!response_header_allowed("link") && !response_header_allowed("Link"));
     }
 
     #[test]

@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pill_link_client::{
-    HubIdentity, PushEnvironment, PushParams, PushPriority, PushProvider, PushSigner, post_push, send_push,
+    HubConnection, HubIdentity, PushEnvironment, PushParams, PushPriority, PushProvider, PushSigner, post_push,
+    send_push,
 };
 use pill_link_protocol::unix_ms;
 use pill_link_server::push::PushFuture;
@@ -174,6 +175,35 @@ async fn pushes_are_limited_per_address() {
         (second.status, second.response.error.as_deref()),
         (429, Some("rate_limited"))
     );
+    relay.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_connected_hub_is_not_held_to_the_unconnected_allowance() {
+    let relay = relay_with(Some(recorder(PushOutcome::Delivered)), |c| {
+        c.rate_push_unconnected = Rate::new(1, 1);
+    })
+    .await;
+    let push = async |identity: &HubIdentity| {
+        let reply = send_push(&relay.url(), identity, &params()).await.unwrap();
+        (reply.status, reply.response.error)
+    };
+    let refused = (429, Some("rate_limited".to_owned()));
+    // One push from any hub that is not connected spends the address's.
+    assert_eq!(push(&HubIdentity::generate()).await, (200, None));
+    assert_eq!(push(&HubIdentity::generate()).await, refused);
+    // A hub that proves its key by connecting has its own, for as long as it stays.
+    let identity = Arc::new(HubIdentity::generate());
+    assert_eq!(push(&identity).await, refused);
+    let connection = HubConnection::connect(&relay.url(), identity.clone()).await.unwrap();
+    for _ in 0..3 {
+        assert_eq!(push(&identity).await, (200, None));
+    }
+    connection.close().await;
+    let hub_id = identity.hub_id();
+    let gone = || relay.relay().hubs_online() == 0;
+    common::eventually(&format!("{hub_id} is gone"), gone).await;
+    assert_eq!(push(&identity).await, refused);
     relay.shutdown().await.unwrap();
 }
 

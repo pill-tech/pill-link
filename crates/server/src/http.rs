@@ -124,8 +124,19 @@ fn percent_encode(text: &str) -> String {
 /// `/pair/{hub_id}`: where a pairing link through the relay lands. The
 /// fragment (`#k=<hub_key>&t=<token>`) never reaches the relay. A browser
 /// keeps it across the redirect to the Pill app, which reads it there.
-pub(crate) async fn pair(State(relay): State<Arc<Relay>>, Path(raw): Path<String>, headers: HeaderMap) -> Response {
-    let Ok(hub_id) = HubId::parse(&raw) else {
+/// Limited per address before the id is read, one that is not UTF-8 included
+/// (as [`secret`]).
+pub(crate) async fn pair(
+    State(relay): State<Arc<Relay>>,
+    raw: Result<Path<String>, PathRejection>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if !relay.rate_pair.check(&client_ip(&relay.config, &headers, peer)) {
+        Metrics::inc(&relay.metrics.rate_limited_total);
+        return no_store((StatusCode::TOO_MANY_REQUESTS, "too many pairing requests").into_response());
+    }
+    let Some(Ok(hub_id)) = raw.ok().map(|Path(raw)| HubId::parse(&raw)) else {
         return (StatusCode::BAD_REQUEST, "bad hub id").into_response();
     };
     let relay_origin = origin(&relay.config, &headers);

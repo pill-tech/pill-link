@@ -6,7 +6,9 @@
 // fetch('{base}/action', { mode: 'no-cors', method: 'POST', … }) must reach
 // the hub, and fetch() of a data: and a blob: URL must work, with no CSP
 // violation but the one expected: another card's action on the same origin
-// is refused.
+// is refused. Its forms must reach the card itself (an unlock, answered by a
+// 303 back to the card; a form with no action, from the card's URL with and
+// without its trailing `/`), and never another card or another site.
 //
 // Env: CARD_URLS (space-separated `mode=url` pairs, each a card page ending
 // in `/`), STATS_URL (the hub's per-token action counts, fetched directly),
@@ -48,6 +50,27 @@ async function visit(browser, url) {
   return { csp, result, console: console_ };
 }
 
+/** Submits the form `id` of the card at `url`: where the page ended, and the CSP directives that refused something. */
+async function submit(browser, url, id) {
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await page.goto(url, { waitUntil: "load" });
+  const started = page.url();
+  const sent = [];
+  page.on("request", (r) => r.isNavigationRequest() && sent.push(`${r.method()} ${r.url()}`));
+  await page.evaluate((form) => document.getElementById(form).requestSubmit(), id);
+  // Either it navigates, or the browser reports the refusal.
+  await Promise.race([
+    page.waitForURL((to) => to.href !== started, { timeout: 5000 }),
+    page.waitForFunction(() => window.__v.some((v) => String(v.directive).startsWith("form-action")), null, { timeout: 5000 }),
+  ]).catch(() => {});
+  await page.waitForLoadState("load").catch(() => {});
+  const refused = await page.evaluate(() => (window.__v ?? []).map((v) => v.directive)).catch(() => []);
+  const ended = page.url();
+  await context.close();
+  return { started, ended, sent, refused };
+}
+
 const proven = {};
 
 for (const [name, launcher] of Object.entries(browsers)) {
@@ -73,6 +96,25 @@ for (const [name, launcher] of Object.entries(browsers)) {
     check(result.otherCard.startsWith("blocked"), `${what}: another card's action is refused (${result.otherCard})`);
     const unexpected = result.violations.filter((v) => !String(v.uri).includes("AnotherCardsToken"));
     check(unexpected.length === 0, `${what}: 0 CSP violations besides the other card (${JSON.stringify(result.violations)})`);
+    const unlocks = async (t) => (await stats())[`unlock:${t}`] ?? 0;
+    const unlocked = await unlocks(token);
+    const base = url.replace(/\/$/, "");
+    const forms = await Promise.all(
+      [
+        ["unlock", url, `${url}?unlocked=1`],
+        ["own", url, `${url}?q=1`],
+        ["own", base, `${base}?q=1`],
+        ["other", url, null],
+        ["away", url, null],
+      ].map(async ([id, from, to]) => ({ id, to, ...(await submit(browser, from, id)) })),
+    );
+    for (const { id, to, started, ended, sent, refused } of forms) {
+      const how = `${what}: form #${id} from ${started.endsWith("/") ? ".../" : "..."}`;
+      if (to !== null) check(ended === to && refused.length === 0, `${how} arrives (${ended}${refused.length ? `, refused by ${refused}` : ""})`);
+      else check(ended === started && refused.includes("form-action"), `${how} is refused (${ended}, ${JSON.stringify(refused)}, sent ${JSON.stringify(sent)})`);
+    }
+    check((await unlocks(token)) - unlocked === 1, `${what}: 1 unlock reached the hub`);
+    check((await unlocks("AnotherCardsTokenNotThisOne")) === 0, `${what}: no unlock reached the other card`);
     proven[`${name} ${mode}`] = { csp, ...result };
   }
   await browser.close();
@@ -88,8 +130,10 @@ if (probeRelay && cardUrls.length > 0) {
     "old (default-src 'self' only)": () => "sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; base-uri 'none'",
     "connect-src origin only": (origin) =>
       `sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src ${origin}; base-uri 'none'`,
-    "connect-src card path data: blob: (shipped)": (origin, base) =>
-      `sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src ${origin}${base}/ data: blob:; base-uri 'none'`,
+    "form-action 'self'": (origin, base) =>
+      `sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src ${origin}${base}/ data: blob:; form-action 'self'; base-uri 'none'`,
+    "card path in connect-src, form-action (shipped)": (origin, base) =>
+      `sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src ${origin}${base}/ data: blob:; form-action ${origin}${base} ${origin}${base}/; base-uri 'none'`,
   };
   let variant = null;
   const relay = new URL(probeRelay);
@@ -125,9 +169,14 @@ if (probeRelay && cardUrls.length > 0) {
     for (const key of Object.keys(variants)) {
       variant = key;
       const { result } = await visit(browser, url);
+      const went = async (id) => {
+        const { started, ended, refused } = await submit(browser, url, id);
+        return refused.includes("form-action") ? "blocked" : ended === started ? "stayed" : "sent";
+      };
+      const [own, other] = await Promise.all([went("own"), went("other")]);
       const loaded = ["inline", "relJs", "absJs", "relCss", "absCss", "relImg", "absImg"].filter((k) => result[k]).length;
       rows.push(
-        `${name.padEnd(8)} | ${key.padEnd(44)} | assets ${loaded}/7 | action ${result.action.slice(0, 7).padEnd(7)} | ?t= ${result.actionQuery.slice(0, 7).padEnd(7)} | relative ${result.relAction.slice(0, 7).padEnd(7)} | data: ${result.dataFetch.slice(0, 7).padEnd(7)} | blob: ${result.blobFetch.slice(0, 7).padEnd(7)} | other card ${result.otherCard.slice(0, 7).padEnd(7)} | violations ${result.violations.length}`,
+        `${name.padEnd(8)} | ${key.padEnd(48)} | assets ${loaded}/7 | action ${result.action.slice(0, 7).padEnd(7)} | ?t= ${result.actionQuery.slice(0, 7).padEnd(7)} | relative ${result.relAction.slice(0, 7).padEnd(7)} | data: ${result.dataFetch.slice(0, 7).padEnd(7)} | blob: ${result.blobFetch.slice(0, 7).padEnd(7)} | other card ${result.otherCard.slice(0, 7).padEnd(7)} | own form ${own.padEnd(7)} | other card's form ${other.padEnd(7)} | violations ${result.violations.length}`,
       );
     }
     await browser.close();

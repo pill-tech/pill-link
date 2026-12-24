@@ -396,6 +396,7 @@ pub struct Relay {
     pub(crate) rate_hub_connect: RateLimiter<IpAddr>,
     pub(crate) rate_hub_takeover: RateLimiter<HubId>,
     pub(crate) rate_status: RateLimiter<IpAddr>,
+    pub(crate) rate_pair: RateLimiter<IpAddr>,
     pub(crate) rate_secret: RateLimiter<IpAddr>,
     /// Card requests from one address, before the hub id is read.
     pub(crate) rate_card: RateLimiter<IpAddr>,
@@ -411,6 +412,8 @@ pub struct Relay {
     /// Pushes from one address, and (after the signature) from one hub.
     pub(crate) rate_push: RateLimiter<IpAddr>,
     pub(crate) rate_push_hub: RateLimiter<HubId>,
+    /// Pushes from one address by hubs not connected here.
+    pub(crate) rate_push_unconnected: RateLimiter<IpAddr>,
     /// Who delivers pushes: the configured dispatcher, or one that answers
     /// 503 `push_not_configured`.
     pub(crate) push: std::sync::Arc<dyn crate::push::PushDispatcher>,
@@ -495,6 +498,7 @@ impl Relay {
             rate_hub_connect: RateLimiter::new(config.rate_hub_connect, KEYS),
             rate_hub_takeover: RateLimiter::new(config.rate_hub_takeover, KEYS),
             rate_status: RateLimiter::new(config.rate_status, KEYS),
+            rate_pair: RateLimiter::new(config.rate_pair, KEYS),
             rate_secret: RateLimiter::new(config.rate_secret, KEYS),
             rate_card: RateLimiter::new(config.rate_card, KEYS),
             card_guard: CardGuard::default(),
@@ -502,6 +506,7 @@ impl Relay {
             rate_stream_open: RateLimiter::new(config.rate_stream_open, KEYS),
             rate_push: RateLimiter::new(config.rate_push, KEYS),
             rate_push_hub: RateLimiter::new(config.rate_push, KEYS),
+            rate_push_unconnected: RateLimiter::new(config.rate_push_unconnected, KEYS),
             push: config
                 .push
                 .clone()

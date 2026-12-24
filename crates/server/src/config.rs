@@ -104,6 +104,8 @@ pub struct Config {
     pub rate_hub_takeover: Rate,
     /// Status lookups from one address.
     pub rate_status: Rate,
+    /// Pairing links (`/pair/{hub_id}`) opened from one address.
+    pub rate_pair: Rate,
     /// Secret-intake links (`/secret/{hub_id}`) opened from one address.
     pub rate_secret: Rate,
     /// New streams to one hub.
@@ -138,6 +140,9 @@ pub struct Config {
     /// Pushes (`POST /v1/push/send`) per address, and the same again per
     /// hub.
     pub rate_push: Rate,
+    /// Pushes per address, over every hub not connected to this relay as it
+    /// pushes (a hub key costs nothing to make).
+    pub rate_push_unconnected: Rate,
     /// APNs topics (bundle ids) a push may name; the first is the default.
     pub push_topics: Vec<String>,
     /// Who delivers pushes to APNs and FCM. None: the relay checks each
@@ -162,8 +167,13 @@ pub struct Config {
     /// The origin cards are served on (`https://cards.pill.link`). When
     /// set, a card asked for on any other host is redirected there (308),
     /// and that origin answers nothing but cards and `/healthz`. When unset,
-    /// cards are served on the relay's own origin (always sandboxed).
+    /// cards are off (404), unless `cards_allow_relay_origin`.
     pub cards_origin: Option<String>,
+    /// With no cards origin set, serves cards on the relay's own origin
+    /// (`PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN`), always sandboxed. Off by
+    /// default: any hub's pages would appear on the origin every pairing
+    /// link uses.
+    pub cards_allow_relay_origin: bool,
     /// The origin downloads are served on (`https://dl.example.com`), on a
     /// host of its own, on any port: never the relay's, the app's, the cards
     /// origin's or the secret form's.
@@ -218,9 +228,11 @@ impl Default for Config {
             rate_hub_connect: Rate::new(30, 10),
             rate_hub_takeover: Rate::new(12, 6),
             rate_status: Rate::new(60, 20),
+            rate_pair: Rate::new(60, 20),
             rate_secret: Rate::new(60, 20),
             rate_stream_open: Rate::new(600, 120),
             rate_push: Rate::new(120, 30),
+            rate_push_unconnected: Rate::new(30, 30),
             rate_card: Rate::new(60, 60),
             max_cards_per_hub: 64,
             card_buffer_per_hub: 2 * 1024 * 1024,
@@ -238,6 +250,7 @@ impl Default for Config {
             app_url: None,
             secrets_url: None,
             cards_origin: None,
+            cards_allow_relay_origin: false,
             downloads_origin: None,
             downloads_redirect_relay_origin: false,
             public_url: None,
@@ -274,6 +287,7 @@ impl fmt::Debug for Config {
             .field("app_url", &self.app_url)
             .field("secrets_url", &self.secrets_url)
             .field("cards_origin", &self.cards_origin)
+            .field("cards_allow_relay_origin", &self.cards_allow_relay_origin)
             .field("downloads_origin", &self.downloads_origin)
             .field("downloads_redirect_relay_origin", &self.downloads_redirect_relay_origin)
             .field("rate_card", &self.rate_card)
@@ -281,6 +295,7 @@ impl fmt::Debug for Config {
             .field("public_url", &self.public_url)
             .field("hsts_include_subdomains", &self.hsts_include_subdomains)
             .field("rate_push", &self.rate_push)
+            .field("rate_push_unconnected", &self.rate_push_unconnected)
             .field("push_topics", &self.push_topics)
             .field("push", &self.push.as_ref().map(|_| "<dispatcher>"))
             .finish_non_exhaustive()
@@ -478,6 +493,7 @@ impl Config {
             get("PILL_LINK_RATE_STATUS"),
             &mut c.rate_status,
         )?;
+        rate("PILL_LINK_RATE_PAIR", get("PILL_LINK_RATE_PAIR"), &mut c.rate_pair)?;
         rate(
             "PILL_LINK_RATE_SECRET",
             get("PILL_LINK_RATE_SECRET"),
@@ -489,6 +505,11 @@ impl Config {
             &mut c.rate_stream_open,
         )?;
         rate("PILL_LINK_RATE_PUSH", get("PILL_LINK_RATE_PUSH"), &mut c.rate_push)?;
+        rate(
+            "PILL_LINK_RATE_PUSH_UNCONNECTED",
+            get("PILL_LINK_RATE_PUSH_UNCONNECTED"),
+            &mut c.rate_push_unconnected,
+        )?;
         rate("PILL_LINK_RATE_CARD", get("PILL_LINK_RATE_CARD"), &mut c.rate_card)?;
         num(
             "PILL_LINK_MAX_DOWNLOAD_BYTES",
@@ -525,6 +546,19 @@ impl Config {
         c.app_url = get("PILL_LINK_APP_URL").map(|u| u.trim_end_matches('/').to_owned());
         c.secrets_url = get("PILL_LINK_SECRETS_URL").map(|u| u.trim_end_matches('/').to_owned());
         c.cards_origin = get("PILL_LINK_CARDS_ORIGIN").map(|u| u.trim_end_matches('/').to_owned());
+        if let Some(value) = get("PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN") {
+            // On for exactly what turns it on at the Worker; anything unclear
+            // is refused rather than taken for off.
+            c.cards_allow_relay_origin = match value.to_ascii_lowercase().as_str() {
+                "1" | "true" => true,
+                "0" | "false" => false,
+                _ => {
+                    return Err(format!(
+                        "PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN: expected 1 or 0, got {value:?}"
+                    ));
+                }
+            };
+        }
         c.downloads_origin = get("PILL_LINK_DOWNLOADS_ORIGIN").map(|u| u.trim_end_matches('/').to_owned());
         if let Some(value) = get("PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN") {
             // On for exactly what turns it on at the Worker; anything unclear
@@ -620,9 +654,11 @@ impl Config {
             ("rate_hub_connect", self.rate_hub_connect),
             ("rate_hub_takeover", self.rate_hub_takeover),
             ("rate_status", self.rate_status),
+            ("rate_pair", self.rate_pair),
             ("rate_secret", self.rate_secret),
             ("rate_stream_open", self.rate_stream_open),
             ("rate_push", self.rate_push),
+            ("rate_push_unconnected", self.rate_push_unconnected),
             ("rate_card", self.rate_card),
         ] {
             if rate.per_minute > MAX_RATE || rate.burst > MAX_RATE {
@@ -685,6 +721,9 @@ impl Config {
             }
             if self.public_url.as_deref().and_then(|u| parse_origin(u).ok()).as_deref() == Some(origin.as_str()) {
                 return Err("PILL_LINK_CARDS_ORIGIN must not be the relay's own origin".into());
+            }
+            if self.app_origin().as_deref() == Some(origin.as_str()) {
+                return Err("PILL_LINK_CARDS_ORIGIN must not be the Pill app's origin".into());
             }
         }
         if let Some(url) = &self.downloads_origin {
@@ -750,6 +789,12 @@ impl Config {
     /// The canonical cards origin, if one is set.
     pub fn cards_origin(&self) -> Option<String> {
         self.cards_origin.as_deref().and_then(|u| parse_origin(u).ok())
+    }
+
+    /// Whether this relay serves cards at all: with a cards origin, or when
+    /// it opted in to serving them on its own.
+    pub fn cards_enabled(&self) -> bool {
+        self.cards_origin().is_some() || self.cards_allow_relay_origin
     }
 
     /// The canonical downloads origin, if one is set.
@@ -845,6 +890,8 @@ mod tests {
             ("PILL_LINK_SECRETS_URL", "https://secrets.example.com/"),
             ("PILL_LINK_RATE_SECRET", "7/3"),
             ("PILL_LINK_RATE_CARD", "9/4"),
+            ("PILL_LINK_RATE_PAIR", "8/2"),
+            ("PILL_LINK_RATE_PUSH_UNCONNECTED", "6/5"),
             ("PILL_LINK_CARDS_ORIGIN", "https://Cards.Example.com/"),
             ("PILL_LINK_DOWNLOADS_ORIGIN", "https://DL.Example.net:443/"),
             ("PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN", "1"),
@@ -853,6 +900,8 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(c.rate_card, Rate::new(9, 4));
+        assert_eq!(c.rate_pair, Rate::new(8, 2));
+        assert_eq!(c.rate_push_unconnected, Rate::new(6, 5));
         assert_eq!(c.max_download_bytes, 1_048_576);
         assert_eq!(c.download_lifetime, Duration::from_secs(3600));
         assert_eq!(Config::default().max_download_bytes, 2_147_483_648);
@@ -911,6 +960,32 @@ mod tests {
     }
 
     #[test]
+    fn cards_are_off_until_an_origin_or_an_opt_in() {
+        let local = |extra: &[(&str, &str)]| from(&[&[("PILL_LINK_LISTEN", "127.0.0.1:0")], extra].concat());
+        let opt_in = "PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN";
+        assert!(!Config::default().cards_enabled());
+        assert!(!local(&[]).unwrap().cards_enabled());
+        for off in ["0", "false"] {
+            assert!(!local(&[(opt_in, off)]).unwrap().cards_enabled(), "{off}");
+        }
+        for on in ["1", "true", "TRUE"] {
+            assert!(local(&[(opt_in, on)]).unwrap().cards_enabled(), "{on}");
+        }
+        for unclear in ["yes", "on", "2"] {
+            assert!(local(&[(opt_in, unclear)]).is_err(), "{unclear}");
+        }
+        let origin = ("PILL_LINK_CARDS_ORIGIN", "https://cards.example.com");
+        assert!(local(&[origin]).unwrap().cards_enabled());
+        assert!(local(&[origin, (opt_in, "0")]).unwrap().cards_enabled());
+        // An embedder's unusable cards origin is no origin.
+        let unusable = Config {
+            cards_origin: Some("cards".into()),
+            ..Config::default()
+        };
+        assert!(!unusable.cards_enabled());
+    }
+
+    #[test]
     fn bad_values_are_refused() {
         let local = |extra: (&str, &str)| from(&[("PILL_LINK_LISTEN", "127.0.0.1:0"), extra]);
         // Durations that would panic or make no sense.
@@ -942,7 +1017,13 @@ mod tests {
                 assert!(local((name, good)).is_ok(), "{name}={good}");
             }
         }
-        assert!(local(("PILL_LINK_RATE_SECRET", "99999999")).is_err());
+        for name in [
+            "PILL_LINK_RATE_PAIR",
+            "PILL_LINK_RATE_SECRET",
+            "PILL_LINK_RATE_PUSH_UNCONNECTED",
+        ] {
+            assert!(local((name, "99999999")).is_err(), "{name}");
+        }
         assert!(local(("PILL_LINK_PUBLIC_URL", "https://pill.link/base")).is_err());
         assert!(local(("PILL_LINK_PUBLIC_URL", "https://user@pill.link")).is_err());
         assert!(local(("PILL_LINK_MAX_HUBS_PER_IP", "0")).is_err());
@@ -957,6 +1038,16 @@ mod tests {
         assert!(local(("PILL_LINK_CARDS_ORIGIN", "javascript:alert(1)")).is_err());
         assert!(local(("PILL_LINK_CARDS_ORIGIN", "https://cards.example.com.")).is_err());
         assert!(local(("PILL_LINK_CARDS_ORIGIN", "https://cards.example.com")).is_ok());
+        // Nor the Pill app's, as the Worker takes one for unset.
+        let app = |cards: &str| {
+            from(&[
+                ("PILL_LINK_LISTEN", "127.0.0.1:0"),
+                ("PILL_LINK_APP_URL", "https://app.example.com/x"),
+                ("PILL_LINK_CARDS_ORIGIN", cards),
+            ])
+        };
+        assert!(app("https://APP.example.com/").is_err());
+        assert!(app("https://cards.example.com").is_ok());
         assert!(
             from(&[
                 ("PILL_LINK_LISTEN", "127.0.0.1:0"),

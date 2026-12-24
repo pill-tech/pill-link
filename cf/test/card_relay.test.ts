@@ -237,7 +237,7 @@ const SCOPE = `https://pill.link/c/${HUB}/${TOKEN}/`;
 function assertCardHeaders(answer: Response, scope: string | null = null): void {
   assert.equal(
     answer.headers.get("content-security-policy"),
-    `sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src ${scope ? `${scope} data: blob:` : "'none'"}; frame-ancestors 'self' ${APP}; base-uri 'none'`,
+    `sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src ${scope ? `${scope} data: blob:` : "'none'"}; form-action ${scope ? `${scope.slice(0, -1)} ${scope}` : "'none'"}; frame-ancestors 'self' ${APP}; base-uri 'none'`,
   );
   assert.equal(answer.headers.get("referrer-policy"), "no-referrer");
   assert.equal(answer.headers.get("x-robots-tag"), "noindex, nofollow");
@@ -342,6 +342,48 @@ test("a hub's answer names its own card in connect-src; a missing or malformed s
     await send({ kind: "close", stream, code: 1000, reason: "" });
     assert.equal(await body, "");
   }
+});
+
+test("a hub's redirect goes out only within its own card, as a path, and its link never", async (t) => {
+  const { ask, opens, head } = setup(t);
+  const base = `/c/${HUB}/${TOKEN}`;
+  const cases: [string, string | null, string | null][] = [
+    // What a hub answers an unlock with: a full URL on the origin the card is served at.
+    [`https://cards.pill.link${base}/`, "https://cards.pill.link", `${base}/`],
+    [`${base}/`, "https://cards.pill.link", `${base}/`],
+    [`https://pill.link${base}/`, "https://cards.pill.link", null],
+    ["https://evil.example/", "https://cards.pill.link", null],
+    ["//evil.example/", "https://cards.pill.link", null],
+    [`/c/${HUB}/AnotherCardsTokenNotThisOne/`, "https://cards.pill.link", null],
+    [`/pair/${HUB}`, "https://cards.pill.link", null],
+    [`https://cards.pill.link${base}/`, null, null],
+  ];
+  for (const [i, [to, servedAt, want]] of cases.entries()) {
+    const pending = ask({ path: "/action", method: "POST", body: "{}", servedAt });
+    await settle();
+    await head(opens()[i]!.stream, 303, [["Location", to], ["Link", "<https://evil.example>; rel=preconnect"]]);
+    const answer = await pending;
+    assert.equal(answer.status, 303, to);
+    assert.equal(answer.headers.get("location"), want, to);
+    assert.equal(answer.headers.get("link"), null, to);
+  }
+});
+
+test("/connected says whether the hub is, and neither probes nor stores anything", async (t) => {
+  const it = setup(t);
+  const { hub, sockets, puts, alarm } = it;
+  const ask = async () => (await it.relay.fetch(new Request(`https://do/v1/hub/${HUB}/connected`))).json();
+  // Quiet for longer than a ping interval: a status lookup would probe it.
+  t.mock.timers.tick(60_000);
+  assert.deepEqual(await ask(), { connected: true });
+  assert.equal(hub.sent.length, 0);
+  // A hub that has not proved its key is not connected.
+  hub.serializeAttachment({ ...(hub.deserializeAttachment() as object), s: "pending" });
+  it.revive();
+  assert.deepEqual(await ask(), { connected: false });
+  sockets.length = 0;
+  assert.deepEqual(await ask(), { connected: false });
+  assert.deepEqual([puts, alarm()], [[], null]);
 });
 
 test("credit goes back to the hub as the caller reads, coalesced", async (t) => {

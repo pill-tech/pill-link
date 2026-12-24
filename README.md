@@ -227,7 +227,8 @@ All settings come from environment variables; `pill-link --help` lists them, and
 | `PILL_LINK_PUBLIC_URL` | required beyond loopback | this relay's origin: signed by hubs, and used for links it hands out |
 | `PILL_LINK_APP_URL` | unset (shows a short page) | where `/pair/{hub_id}` sends browsers, and `/secret/{hub_id}` to its `/secret` (no `#` fragment) |
 | `PILL_LINK_SECRETS_URL` | unset (`PILL_LINK_APP_URL/secret`) | where `/secret/{hub_id}` sends browsers first, as `<url>/{hub_id}?relay=…` (no `#` fragment) |
-| `PILL_LINK_CARDS_ORIGIN` | unset (cards on the relay's own origin) | the origin cards (`/c/{hub_id}/{token}`) are served on, such as `https://cards.pill.link`: other hosts 308 there, and it answers nothing but cards and `/healthz` |
+| `PILL_LINK_CARDS_ORIGIN` | unset (cards off: 404) | the origin cards (`/c/{hub_id}/{token}`) are served on, such as `https://cards.pill.link`: other hosts 308 there, and it answers nothing but cards and `/healthz`; never the relay's own origin or the app's |
+| `PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN` | `0` | `1`: with no cards origin set, serve cards on the relay's own origin, sandboxed. Any hub's pages then appear on the domain your pairing links use: for a relay whose hubs are all yours. **Before this setting existed, that was the default:** a relay that serves cards with no cards origin must now set one of the two |
 | `PILL_LINK_DOWNLOADS_ORIGIN` | unset (downloads on the relay's own origin) | the origin downloads (`/d/{hub_id}/{token}`) are served on, such as `https://dl.example.com`, best on a separate registrable domain; never on the hostname of the relay, the app, the cards origin or the secret form. It answers nothing but downloads and `/healthz`, and the relay's own origin then serves none: `/d/…` there is a 404 |
 | `PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN` | `0` | `1`: with a downloads origin set, `/d/…` on the relay's own origin is a 307 there instead of a 404, for links handed out before |
 | `PILL_LINK_CLIENT_IP_HEADER` | unset (peer address) | client address header from a trusted proxy, such as `fly-client-ip` |
@@ -250,6 +251,7 @@ All settings come from environment variables; `pill-link --help` lists them, and
 | `PILL_LINK_RATE_HUB_CONNECT` | `30/10` | hub connections per minute per address |
 | `PILL_LINK_RATE_HUB_TAKEOVER` | `12/6` | reconnects per minute per hub |
 | `PILL_LINK_RATE_STATUS` | `60/20` | status lookups per minute per address |
+| `PILL_LINK_RATE_PAIR` | `60/20` | pairing links opened per minute per address |
 | `PILL_LINK_RATE_SECRET` | `60/20` | secret links opened per minute per address |
 | `PILL_LINK_RATE_CARD` | `60/60` | card and download requests (`/c/…`, `/d/…`) per minute per address, counted before the hub id is read |
 | `PILL_LINK_MAX_DOWNLOAD_BYTES` | `2147483648` | the largest download body (`/d/{hub_id}/{token}`), in bytes (1 MiB to 16 GiB): a longer declared length is a 502, a longer stream is cut off. Streamed through a window of `min(1 MiB, card share / 8)` (256 KiB at the default 2 MiB per-hub card share), never held whole: about `window / RTT` of throughput per download |
@@ -265,9 +267,9 @@ All settings come from environment variables; `pill-link --help` lists them, and
 | --- | --- |
 | `GET /healthz` | health and counts, no identifiers |
 | `GET /v1/hub/{hub_id}/status` | `{"online":bool}`, rate-limited |
-| `GET /pair/{hub_id}` | where pairing links land (the `#k=…&t=…` fragment never reaches the relay) |
+| `GET /pair/{hub_id}` | where pairing links land, rate-limited (the `#k=…&t=…` fragment never reaches the relay) |
 | `GET /secret/{hub_id}` | where secret-intake links land: 303 to the secret form, no-store, strict CSP, rate-limited (the fragment never reaches the relay; never claimed by the mobile apps) |
-| `GET`/`HEAD`/`POST /c/{hub_id}/{token}[/…]` | cards: plain HTTP a hub that opted in answers through its connection (not end-to-end encrypted: cards are public links), sandboxed CSP, brute-force protection on `/unlock`, a static 503 when the hub is offline ([`docs/protocol.md`](docs/protocol.md#cards-chub_idtoken)) |
+| `GET`/`HEAD`/`POST /c/{hub_id}/{token}[/…]` | cards (off until a cards origin is set, or `PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN=1`): plain HTTP a hub that opted in answers through its connection (not end-to-end encrypted: cards are public links), sandboxed CSP, brute-force protection on `/unlock`, a static 503 when the hub is offline ([`docs/protocol.md`](docs/protocol.md#cards-chub_idtoken)) |
 | `GET`/`HEAD /d/{hub_id}/{token}[/{filename}]` | one-shot downloads: a hub that dialed `?downloads=1` streams a file through its connection, always as an attachment nothing can run (sandboxed CSP, `nosniff`, `private, no-store`), on `PILL_LINK_DOWNLOADS_ORIGIN` when it is set, else the relay's own origin, up to `PILL_LINK_MAX_DOWNLOAD_BYTES` ([`docs/protocol.md`](docs/protocol.md#downloads-dhub_idtokenfilename)) |
 | `GET /metrics` | Prometheus text, with the bearer token only |
 | `WS /v1/hub/connect/{hub_id}` | hubs (the legacy `/v1/hub/connect` still works here, for older hubs) |

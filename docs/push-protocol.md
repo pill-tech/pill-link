@@ -23,6 +23,9 @@ encrypted envelope to Apple (APNs) or Google (FCM). The relay is
   and write no point.
 - **Signed.** Every request carries the hub's Ed25519 signature over
   everything that decides where the push goes and what it says.
+- **Bounded.** A hub's key costs nothing to make, so a signature alone earns
+  little: only a hub connected to the relay as it pushes has an allowance of
+  its own ([Limits](#limits)).
 
 Implementations: `cf/src/push.ts` (pill.link, Cloudflare Workers),
 `crates/protocol/src/push.rs` (types, signing, checks),
@@ -126,16 +129,39 @@ Every answer is JSON with `Cache-Control: no-store`.
 | 410 | `{"ok":false,"error":"invalid_token","drop_token":true}` | The provider says the token is dead (uninstalled app, expired token, another app's token). **Forget it.** Only answers that are about the token itself give this (below); a credentials or configuration problem on the relay never does. |
 | 413 | `too_large`, `payload_too_large` | The body is over 8 KiB, or the envelope does not fit the provider's 4 KiB. |
 | 415 | `unsupported_media_type` | The body is not `application/json`. |
-| 429 | `rate_limited`, `provider_throttled` | The relay's limit (per address, then per hub) or the provider's. Honour `Retry-After` when it is present. |
+| 429 | `rate_limited`, `provider_throttled` | One of the relay's [limits](#limits) or the provider's. Honour `Retry-After` when it is present. |
 | 502 | `provider_unavailable`, `provider_rejected`, `provider_auth` | The provider failed or refused. `reason` holds its reason word when it gave one, never free text. |
 | 503 | `push_not_configured` | This relay has no credentials for that provider. |
+| 503 | `limiter_unavailable` | The Cloudflare relay could not ask one of its limiters. Honour `Retry-After`. |
 
 Errors have the shape `{"ok":false,"error":"<code>"}`, with
 `"drop_token":true` and `"reason":"<word>"` added when they apply. The
 relay checks in this order: version, origin, clock, key, nonce, signature
 encoding, TTL, token, ciphertext, collapse id, topic format, signature, topic
-allowlist, per-hub limit, provider. The per-address limit runs before the
-body is read. A forged push never spends a hub's allowance.
+allowlist, per-hub limit, unconnected limit, provider. The per-address limit
+runs before the body is read. A forged push never spends a hub's allowance.
+
+### Limits
+
+| | Default, a minute | Counted by |
+| --- | --- | --- |
+| Per address | 120 | the caller's IPv4 address or IPv6 /64 |
+| Per hub | 120 | the hub id, once the signature checks out |
+| Unconnected | 30 | the caller's address, over **every** hub not connected to this relay |
+
+Anyone can make a new hub key for every push, so the limit per hub alone
+bounds nobody. A hub that holds an authenticated connection to the relay
+(`docs/protocol.md`) proved its key within the connection limits, and is held
+to the first two rows alone. Every other hub at an address shares the third.
+Such a push is not refused outright: a hub between connections (its network
+changed, the relay was just deployed) still has notifications to send. The
+relay asks only whether the hub is connected now, and keeps nothing.
+
+On Cloudflare these limits **fail closed**, unlike the relay's others: with a
+limiter unbound, or a call to it failing, the push is 503
+`limiter_unavailable`, as nothing else bounds what is spent of the relay's
+Apple and Google credentials. A hub whose connection cannot be looked up
+counts as unconnected.
 
 ## What the providers get
 
@@ -212,7 +238,9 @@ npx wrangler secret put FCM_PROJECT_ID --env production
 
 `APNS_ALLOWED_TOPICS` (a var) is a comma-separated list of bundle ids. The
 default is `dev.pill.app`. `PUSH_LIMITER` (namespace `7105`) allows 120 a
-minute, counted per address and, separately, per hub. Without a provider's
+minute, counted per address and, separately, per hub;
+`PUSH_UNCONNECTED_LIMITER` (`7108`) 30 a minute per address
+([Limits](#limits)). A push needs both bound. Without a provider's
 secrets, that provider answers 503 `push_not_configured`.
 
 > **APNs needs HTTP/2.** Reports from workerd maintainers and users say
@@ -222,7 +250,8 @@ secrets, that provider answers 503 `push_not_configured`.
 > relying on it.
 
 **Self-hosted Rust relay (`pill-link-server`).** It checks every push the
-same way (`PILL_LINK_RATE_PUSH`, `PILL_LINK_PUSH_TOPICS`). It has no APNs or
+same way (`PILL_LINK_RATE_PUSH`, `PILL_LINK_RATE_PUSH_UNCONNECTED`,
+`PILL_LINK_PUSH_TOPICS`). It has no APNs or
 FCM sender of its own: it hands checked pushes to a `PushDispatcher` set by
 an embedder (`Config::push`). Without one, it answers 503
 `push_not_configured` once the signature checks out. `DiscardPushes`

@@ -74,6 +74,27 @@ test("the limiters fail open: unbound, or a binding that throws, lets /pair thro
   assert.equal((await worker.fetch(pairRequest(), { ...base, PAIR_LIMITER: broken }, ctx)).status, 303);
 });
 
+test("/pair takes only an app URL a redirect can use, as /secret does; any other counts as unset", async () => {
+  const pairAt = (app: string) => worker.fetch(pairRequest(), { PILL_LINK_PUBLIC_URL: "https://pill.link", PILL_LINK_APP_URL: app }, ctx);
+  const query = `relay=https%3A%2F%2Fpill.link&hub=${HUB_ID}`;
+  for (const [app, to] of [
+    [`${APP}/`, `${APP}?${query}`],
+    [` ${APP}/connect/ `, `${APP}/connect?${query}`],
+    [`${APP}/connect?a=1`, `${APP}/connect?a=1&${query}`],
+  ] as const) {
+    const answer = await pairAt(app);
+    assert.equal(answer.status, 303, app);
+    assert.equal(answer.headers.get("location"), to, app);
+  }
+  // A fragment would replace the link's own `#k=…&t=…`.
+  for (const app of ["", "app.pill.link", "javascript:alert(1)", "//evil.example", "https:///x", "https://", `${APP}/#k=evil`, `${APP}/a b`]) {
+    const answer = await pairAt(app);
+    assert.equal(answer.status, 200, app);
+    assert.equal(answer.headers.get("location"), null, app);
+    assert.match(await answer.text(), /Open this link in Pill/, app);
+  }
+});
+
 test("PAIR_LIMITER limits /pair only", async () => {
   const pair = limiter(false);
   const env = { PILL_LINK_PUBLIC_URL: "https://pill.link", PILL_LINK_APP_URL: APP, PAIR_LIMITER: pair };

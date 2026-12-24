@@ -51,9 +51,10 @@ export const CARD_REQUEST_HEADERS: readonly string[] = [
 ];
 
 /**
- * The only answer headers passed on (docs/protocol.md, "Answers"), `set-cookie` as rewritten besides. An allowlist:
- * every hub's cards share one origin, and headers such as `NEL`, `Report-To`, `Clear-Site-Data` or `Set-Login` would
- * reach every other card on it.
+ * The only answer headers passed on as they are (docs/protocol.md, "Answers"); `set-cookie` and `location` pass only as
+ * rewritten ({@link rewriteSetCookie}, {@link rewriteLocation}). An allowlist: every hub's cards share one origin, and
+ * headers such as `NEL`, `Report-To`, `Clear-Site-Data` or `Set-Login` would reach every other card on it. Never
+ * `link`: a preload or preconnect in it is fetched outside what the card's own CSP allows its scripts.
  */
 export const ALLOWED_ANSWER_HEADERS: ReadonlySet<string> = new Set([
   "content-type",
@@ -67,8 +68,6 @@ export const ALLOWED_ANSWER_HEADERS: ReadonlySet<string> = new Set([
   "last-modified",
   "expires",
   "vary",
-  "location",
-  "link",
 ]);
 
 /** The hub's verdict on a password (`x-pill-card-auth`), stripped before the answer goes out. */
@@ -327,9 +326,9 @@ function isCspOrigin(origin: string): boolean {
  * `/unlock`, `/assets/…`), never another card on a shared cards origin. As `CardScope` in
  * crates/protocol/src/card.rs.
  *
- * It constrains direct fetches only: CSP ignores a source's path once a request has been redirected, and
- * `allow-forms` (with no `form-action`) still lets a card's forms navigate anywhere, `POST` included. The path is
- * defence in depth, not a boundary between cards.
+ * It also bounds where the card's forms may go ({@link cardCsp}). CSP ignores a source's path once a request has been
+ * redirected, but a card can only redirect within itself ({@link rewriteLocation}). A card's links and scripts may
+ * still navigate it anywhere, by `GET`: the path is defence in depth, not a boundary between cards.
  */
 export function cardScope(origin: string | null | undefined, base: string | null | undefined): string | null {
   if (typeof origin !== "string" || typeof base !== "string" || !isCspOrigin(origin)) return null;
@@ -342,15 +341,19 @@ export function cardScope(origin: string | null | undefined, base: string | null
  * The card CSP: scripts run sandboxed in an opaque origin (no `allow-same-origin`), so a card can never read the
  * relay's or the app's storage, wherever it is served; only the relay itself and the Pill app may frame it. A hub's
  * answer names its card's {@link cardScope} (the card's origin and path) in `connect-src`, with `data:` and `blob:` as
- * `default-src` allows them (WebKit matches `'self'` for a sandboxed card's subresources, never for its `fetch`). The
- * relay's own pages (no scripts), and anything without a well-formed origin and card path, get `connect-src 'none'`.
+ * `default-src` allows them (WebKit matches `'self'` for a sandboxed card's subresources, never for its `fetch`).
+ * `form-action` names the card's URL the same way, without and with its trailing `/` (a card is opened at either, and a
+ * form with no `action` goes back to it): a card's form reaches this card (`/unlock`), never another card, the relay or
+ * another site. `'self'` would allow every other card on a shared cards origin. The relay's own pages (no scripts, no
+ * forms), and anything without a well-formed origin and card path, get `connect-src 'none'` and `form-action 'none'`.
  */
 export function cardCsp(appUrl: string | undefined, cardOrigin: string | null = null, cardBase: string | null = null): string {
   const app = appOrigin(appUrl);
   const ancestors = app ? `'self' ${app}` : "'self'";
   const scope = cardScope(cardOrigin, cardBase);
   const connect = scope ? `${scope} data: blob:` : "'none'";
-  return `sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src ${connect}; frame-ancestors ${ancestors}; base-uri 'none'`;
+  const forms = scope ? `${scope.slice(0, -1)} ${scope}` : "'none'";
+  return `sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src ${connect}; form-action ${forms}; frame-ancestors ${ancestors}; base-uri 'none'`;
 }
 
 /**
@@ -454,19 +457,43 @@ export function rewriteSetCookie(value: string, base: string): string | null {
 }
 
 /**
+ * A hub's `location`, made safe for an origin every hub's cards share (docs/protocol.md, "Redirects"), or null when it
+ * is dropped. A card may only redirect within itself: `base` (`/c/<hub_id>/<token>`) or a subpath of it the protocol
+ * allows ({@link parseCardPath}), with any query or fragment. It is written as an absolute path, or as a full URL on
+ * `origin`, where the card is served (what a hub makes from its request head's `origin`); it always goes out as the
+ * path alone. Everything else is dropped: another card, the relay's own routes, another site (`https://…`, `//…`), a
+ * path relative to the page, a dot segment, a backslash (browsers read it as `/`), anything but visible ASCII. As
+ * `rewrite_location` in crates/protocol/src/card.rs.
+ */
+export function rewriteLocation(value: string, origin: string | null | undefined, base: string): string | null {
+  let to = trimWsp(value);
+  if (origin && to.startsWith(`${origin}/`)) to = to.slice(origin.length);
+  if (!/^[\x21-\x7e]+$/.test(to) || to.includes("\\")) return null;
+  const target = parseCardPath(to.split(/[?#]/, 1)[0]!);
+  return target !== null && `${CARD_PREFIX}${target.hubId}/${target.token}` === base ? to : null;
+}
+
+/**
  * Filters the hub's answer headers: passes only {@link ALLOWED_ANSWER_HEADERS}
  * (reading `x-pill-card-auth` and `x-pill-card-private` first, then dropping
  * them with every other header), never a `content-length` that is not a plain
  * number, nor anything that is not a valid header (a name with odd
  * characters, a value with a line break).
  * `set-cookie` passes only as {@link rewriteSetCookie} makes it, at most
- * {@link MAX_CARD_COOKIES} of them, for the card at `cookieBase`.
+ * {@link MAX_CARD_COOKIES} of them, for the card at `cardBase`; `location`
+ * only as {@link rewriteLocation} makes it for that card, served at
+ * `cardOrigin`, and only the first that passes.
  */
-export function filterAnswerHeaders(pairs: readonly (readonly [string, string])[], cookieBase: string): FilteredAnswer {
+export function filterAnswerHeaders(
+  pairs: readonly (readonly [string, string])[],
+  cardBase: string,
+  cardOrigin: string | null = null,
+): FilteredAnswer {
   const headers: [string, string][] = [];
   let auth: CardAuth | null = null;
   let marked = false;
   let cookies = 0;
+  let located = false;
   for (const [rawName, value] of pairs) {
     if (typeof rawName !== "string" || typeof value !== "string") continue;
     const name = rawName.toLowerCase();
@@ -483,11 +510,20 @@ export function filterAnswerHeaders(pairs: readonly (readonly [string, string])[
       }
       continue;
     }
+    if (name === "location") {
+      // Only within this card: never another card, the relay's own routes or another site.
+      const to = located ? null : rewriteLocation(value, cardOrigin, cardBase);
+      if (to !== null) {
+        located = true;
+        headers.push([name, to]);
+      }
+      continue;
+    }
     if (name !== "set-cookie" && !ALLOWED_ANSWER_HEADERS.has(name)) continue;
     if (name === "content-length" && !/^\d+$/.test(value.trim())) continue;
     if (name === "set-cookie") {
       // Only for this card, host-only, and a few: never another hub's card, the relay or the app.
-      const cookie = cookies < MAX_CARD_COOKIES ? rewriteSetCookie(value, cookieBase) : null;
+      const cookie = cookies < MAX_CARD_COOKIES ? rewriteSetCookie(value, cardBase) : null;
       if (cookie !== null) {
         cookies += 1;
         headers.push([name, cookie]);

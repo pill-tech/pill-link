@@ -55,9 +55,16 @@ SETTINGS (environment):
     PILL_LINK_RATE_HUB_CONNECT       per minute[/burst] per address (default 30/10)
     PILL_LINK_RATE_HUB_TAKEOVER      per minute[/burst] per hub (default 12/6)
     PILL_LINK_RATE_STATUS            per minute[/burst] per address (default 60/20)
+    PILL_LINK_RATE_PAIR              pairing links opened, per minute[/burst] per address (default 60/20)
     PILL_LINK_RATE_SECRET            secret links opened, per minute[/burst] per address (default 60/20)
     PILL_LINK_RATE_STREAM_OPEN       per minute[/burst] per address per hub, 10x per hub (default 600/120)
     PILL_LINK_RATE_PUSH              per minute[/burst] per address, and per hub (default 120/30)
+    PILL_LINK_RATE_PUSH_UNCONNECTED  per minute[/burst] per address, over every hub not connected to
+                                     this relay as it pushes (default 30/30)
+    PILL_LINK_CARDS_ORIGIN           origin /c/ cards are served on, and nowhere else, e.g.
+                                     https://cards.example.com (default: none, cards are off)
+    PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN  1 serves cards on this relay's own origin when no cards
+                                     origin is set (default 0: /c/ answers 404)
     PILL_LINK_DOWNLOADS_ORIGIN       origin /d/ downloads are served on, and nowhere else, e.g.
                                      https://dl.example.com (default: this relay's own origin)
     PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN  1 sends /d/ on this relay's own origin there (307)

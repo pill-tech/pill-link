@@ -10,8 +10,11 @@
 //! scripts, stylesheets and images under `assets/` (relative, and absolute
 //! on the origin the relay says it serves the card at), and a
 //! `window.__run()` that `POST`s to the card's `/action` the way a card's
-//! `window.pillCard.action(…)` does. `GET …/assets/stats.json` says how many
-//! actions reached the hub, per token.
+//! `window.pillCard.action(…)` does. Its forms (`#unlock`, `#own`, `#other`,
+//! `#away`) go to the card's `/unlock` (answered as Pill's hub answers a right
+//! password: a 303 to the card's full URL), to the page's own URL, to another
+//! card and to another site. `GET …/assets/stats.json` says how many actions
+//! reached the hub, per token, and unlocks, per `unlock:<token>`.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -44,6 +47,7 @@ fn head(content_type: &str) -> CardResponseHead {
 /// The card page. `abs` is the card's absolute base on the origin the relay
 /// serves it at; `other` another card's action on the same origin.
 fn page(abs: &str, other: &str) -> String {
+    let other_unlock = other.replace("/action", "/unlock");
     format!(
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>card csp</title>
 <script>
@@ -56,6 +60,10 @@ window.__inline = true;
 <script src="assets/card.js?t=cap"></script>
 <script src="{abs}/assets/abs.js?t=cap"></script>
 </head><body>
+<form id="unlock" method="post" action="{abs}/unlock"><input name="password" value="open"></form>
+<form id="own"><input name="q" value="1"></form>
+<form id="other" method="post" action="{other_unlock}"><input name="password" value="stolen"></form>
+<form id="away" method="post" action="http://127.0.0.1:9/away"><input name="password" value="stolen"></form>
 <img id="rel" alt="" src="assets/dot.svg?t=cap"><img id="abs" alt="" src="{abs}/assets/dot.svg?t=abs">
 <script>
 window.__run = async () => {{
@@ -94,12 +102,19 @@ async fn card(request: CardRequest, hub_id: Arc<String>, actions: Arc<Mutex<BTre
     let CardRequest { head: asked, reply, .. } = request;
     let abs = format!("{}/c/{hub_id}/{}", asked.origin, asked.token);
     let other = format!("{}/c/{hub_id}/{OTHER_TOKEN}/action", asked.origin);
+    let mut location = None;
     let (status, content_type, body): (u16, &str, Vec<u8>) = match (asked.method.as_str(), asked.path.as_str()) {
         ("POST", "/action") => {
             let mut actions = actions.lock().unwrap();
             *actions.entry(asked.token.clone()).or_default() += 1;
             println!("action token={} query={}", asked.token, asked.query);
             (200, "text/plain; charset=utf-8", b"ok".to_vec())
+        }
+        ("POST", "/unlock") => {
+            let mut actions = actions.lock().unwrap();
+            *actions.entry(format!("unlock:{}", asked.token)).or_default() += 1;
+            location = Some(format!("{abs}/?unlocked=1"));
+            (303, "text/plain; charset=utf-8", Vec::new())
         }
         (_, "/assets/stats.json") => {
             let json = serde_json::to_vec(&*actions.lock().unwrap()).unwrap_or_default();
@@ -113,7 +128,9 @@ async fn card(request: CardRequest, hub_id: Arc<String>, actions: Arc<Mutex<BTre
         (_, "/") => (200, "text/html; charset=utf-8", page(&abs, &other).into_bytes()),
         _ => (404, "text/plain; charset=utf-8", b"not found".to_vec()),
     };
-    let _ = reply.respond(status, &head(content_type), &body).await;
+    let mut head = head(content_type);
+    head.headers.extend(location.map(|to| ("location".to_owned(), to)));
+    let _ = reply.respond(status, &head, &body).await;
 }
 
 #[tokio::main]

@@ -30,6 +30,7 @@ pub fn config() -> Config {
         rate_hub_connect: Rate::UNLIMITED,
         rate_hub_takeover: Rate::UNLIMITED,
         rate_status: Rate::UNLIMITED,
+        rate_pair: Rate::UNLIMITED,
         rate_secret: Rate::UNLIMITED,
         rate_stream_open: Rate::UNLIMITED,
         ..Config::default()

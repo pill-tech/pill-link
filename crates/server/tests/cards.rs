@@ -20,12 +20,16 @@ use tokio::net::TcpStream;
 
 const TOKEN: &str = "Q2FyZHNBcmVQdWJsaWNMaW5r";
 /// The card CSP: `scope` (`{origin}/c/<hub_id>/<token>/`) on a hub's
-/// answers, where the card's scripts may connect; `None` on the relay's own
-/// pages (`connect-src 'none'`).
+/// answers, where the card's scripts may connect and its forms may go;
+/// `None` on the relay's own pages (`'none'` for both).
 fn csp(scope: Option<&str>) -> String {
     let connect = scope.map_or_else(|| "'none'".to_owned(), |scope| format!("{scope} data: blob:"));
+    let forms = scope.map_or_else(
+        || "'none'".to_owned(),
+        |scope| format!("{} {scope}", scope.trim_end_matches('/')),
+    );
     format!(
-        "content-security-policy: sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src {connect}; frame-ancestors 'self' https://app.pill.link; base-uri 'none'"
+        "content-security-policy: sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src {connect}; form-action {forms}; frame-ancestors 'self' https://app.pill.link; base-uri 'none'"
     )
     .to_ascii_lowercase()
 }
@@ -34,6 +38,7 @@ const BIG: usize = 300 * 1024;
 fn card_config() -> Config {
     Config {
         app_url: Some("https://app.pill.link".into()),
+        cards_allow_relay_origin: true,
         rate_card: Rate::UNLIMITED,
         ..config()
     }
@@ -150,6 +155,17 @@ async fn answer(request: CardRequest, seen: Arc<Seen>) {
             let _ = reply.respond(200, &answer_head(&html), said.as_bytes()).await;
         }
         ("POST", "/action") => reply.abort("the action failed"),
+        // Redirects to its query, as the test wrote it, with a `link` no
+        // card may set.
+        (_, "/assets/redirect") => {
+            let to = head.query.replace("{origin}", &head.origin);
+            let head = answer_head(&[
+                ("link", "<https://evil.example>; rel=preconnect"),
+                ("Location", &to),
+                ("location", "/c/second/one"),
+            ]);
+            let _ = reply.respond(303, &head, b"").await;
+        }
         (_, "/assets/cookies") => {
             let head = answer_head(&[
                 ("content-type", "text/plain"),
@@ -618,6 +634,59 @@ async fn the_cards_origin_isolates_cards() {
     let (status, _, _) = http(relay.addr(), "GET", &format!("/pair/{}", identity.hub_id()), &host, b"").await;
     assert_eq!(status, 404);
     assert_eq!(http(relay.addr(), "GET", "/", &host, b"").await.0, 404);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_card_redirects_only_within_itself_and_sends_no_link() {
+    let relay = relay(card_config()).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let (_seen, _hub) = card_hub(&relay, &identity).await;
+    let base = card_url(&identity, "");
+    let own = format!("{base}/");
+    for (to, want) in [
+        // What a hub sends after an unlock: its card on the origin it was asked at.
+        (format!("{{origin}}{base}/"), Some(own.as_str())),
+        (own.clone(), Some(own.as_str())),
+        ("https://evil.example/".into(), None),
+        ("//evil.example/".into(), None),
+        (format!("https://evil.example{base}/"), None),
+        (card_url(&HubIdentity::generate(), "/"), None),
+        (format!("/pair/{}", identity.hub_id()), None),
+        (format!("{base}/../x"), None),
+    ] {
+        let path = card_url(&identity, &format!("/assets/redirect?{to}"));
+        let (status, head, _) = http(relay.addr(), "GET", &path, &[], b"").await;
+        assert_eq!(status, 303, "{to}");
+        // The test client lower-cases the head.
+        let want = want.map(str::to_ascii_lowercase);
+        assert_eq!(header(&head, "location"), want.as_deref(), "{to}");
+        assert!(head.matches("\nlocation:").count() <= 1, "{head}");
+        assert_eq!(header(&head, "link"), None, "{to}");
+        assert!(!head.contains("evil.example"), "{head}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cards_are_a_404_without_a_cards_origin_or_an_opt_in() {
+    let mut config = card_config();
+    config.cards_allow_relay_origin = false;
+    // Not even an address's allowance is spent on one.
+    config.rate_card = Rate::new(1, 1);
+    let relay = relay(config).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let (seen, _hub) = card_hub(&relay, &identity).await;
+    for (method, path) in [
+        ("GET", card_url(&identity, "")),
+        ("GET", card_url(&identity, "/og.png")),
+        ("POST", card_url(&identity, "/unlock")),
+        ("GET", "/c/garbage/x".to_owned()),
+    ] {
+        let (status, head, body) = http(relay.addr(), method, &path, &[], b"").await;
+        assert_eq!((status, body.as_slice()), (404, b"not found\n".as_slice()), "{path}");
+        assert_card_headers(&head, None);
+        assert_eq!(header(&head, "cache-control"), Some("no-store"));
+    }
+    assert_eq!(seen.requests.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

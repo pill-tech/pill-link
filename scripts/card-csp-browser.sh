@@ -71,7 +71,7 @@ start() {
   done
 }
 
-start relay "$port" PILL_LINK_APP_URL=https://app.pill.link
+start relay "$port" PILL_LINK_APP_URL=https://app.pill.link PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN=1
 relay_hub="$hub_id"
 start cards "$cards_port" PILL_LINK_APP_URL=https://app.pill.link \
   "PILL_LINK_PUBLIC_URL=http://127.0.0.1:${cards_port}" "PILL_LINK_CARDS_ORIGIN=http://localhost:${cards_port}"

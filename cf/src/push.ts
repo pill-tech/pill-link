@@ -78,7 +78,10 @@ export interface PushLimiter {
 
 /** What the push relay reads from the Worker's environment. All optional: without credentials a provider answers 503. */
 export interface PushEnv extends MetricsEnv, OriginEnv {
+  /** Per address, and per hub. Needed: with it unset, or failing, every push is a 503. */
   PUSH_LIMITER?: PushLimiter;
+  /** Per address, over every hub that is not connected to this relay as it pushes. Needed too, for those. */
+  PUSH_UNCONNECTED_LIMITER?: PushLimiter;
   /** The APNs auth key (.p8, PKCS#8 PEM), its key id and the team id. */
   APNS_KEY_P8?: string;
   APNS_KEY_ID?: string;
@@ -96,16 +99,18 @@ export interface PushContext {
   waitUntil(promise: Promise<unknown>): void;
 }
 
-/** Hooks for tests: the network and the clock. */
+/** What a push needs beyond its request: the network, the clock and who is connected (tests bring their own). */
 export interface PushDeps {
   fetch: (input: string, init: RequestInit) => Promise<Response>;
   now: () => number;
+  /** Whether a hub holds an authenticated connection to this relay now; may throw. */
+  hubConnected: (hubId: string) => Promise<boolean>;
 }
 
-const defaultDeps: PushDeps = {
-  fetch: (input, init) => fetch(input, init),
-  now: () => Date.now(),
-};
+/** The Worker's: the real network and clock, and `hubConnected` as src/index.ts asks the hub's object. */
+export function pushDeps(hubConnected: PushDeps["hubConnected"]): PushDeps {
+  return { fetch: (input, init) => fetch(input, init), now: () => Date.now(), hubConnected };
+}
 
 /** The request body, as crates/protocol/src/push.rs PushSendRequest. */
 export interface PushSendRequest {
@@ -654,13 +659,28 @@ function respond(result: PushResult): Response {
 const refuse = (status: number, error: string, headers: Record<string, string> = {}) =>
   json({ ok: false, error }, status, { ...NO_STORE, ...headers });
 
-/** Whether a limiter lets `key` through; fails open as the Worker's other limits (src/index.ts). */
-async function allowed(limiter: PushLimiter | undefined, key: string): Promise<boolean> {
-  if (!limiter) return true;
+/** What a push refused because a limiter could not be asked says to wait, in seconds. */
+export const LIMITER_RETRY_AFTER_S = 30;
+
+/**
+ * Null when `limiter` lets `key` through, else the refusal. Fails closed, unlike the Worker's other limits
+ * (src/index.ts): a push spends this relay's Apple and Google credentials, and nothing behind it bounds how many.
+ */
+async function limited(limiter: PushLimiter | undefined, key: string): Promise<Response | null> {
   try {
-    return (await limiter.limit({ key })).success;
+    if (limiter) return (await limiter.limit({ key })).success ? null : refuse(429, "rate_limited");
   } catch {
-    return true;
+    // As an unbound one.
+  }
+  return refuse(503, "limiter_unavailable", { "Retry-After": String(LIMITER_RETRY_AFTER_S) });
+}
+
+/** Whether the hub is connected; one whose object cannot say counts as not. */
+async function connected(deps: PushDeps, hubId: string): Promise<boolean> {
+  try {
+    return await deps.hubConnected(hubId);
+  } catch {
+    return false;
   }
 }
 
@@ -687,12 +707,14 @@ async function readLimited(request: Request, max: number): Promise<Uint8Array | 
 
 /**
  * POST /v1/push/send. Per-address limit first (before reading a byte), then
- * the body, its checks and the signature, then a per-hub limit, then the
- * provider. Nothing is stored and nothing is logged.
+ * the body, its checks and the signature, then a per-hub limit, then, for a
+ * hub not connected to this relay, a small one its whole address shares, then
+ * the provider. Nothing is stored and nothing is logged.
  */
-export async function handlePush(request: Request, env: PushEnv, ctx: PushContext, deps: PushDeps = defaultDeps): Promise<Response> {
+export async function handlePush(request: Request, env: PushEnv, ctx: PushContext, deps: PushDeps): Promise<Response> {
   if (request.method !== "POST") return refuse(405, "method_not_allowed", { Allow: "POST" });
-  if (!(await allowed(env.PUSH_LIMITER, addressKey(request)))) return refuse(429, "rate_limited");
+  const byAddress = await limited(env.PUSH_LIMITER, addressKey(request));
+  if (byAddress) return byAddress;
   const type = (request.headers.get("Content-Type") ?? "").split(";")[0]!.trim().toLowerCase();
   if (type !== "application/json") return refuse(415, "unsupported_media_type");
   const bytes = await readLimited(request, MAX_PUSH_BODY);
@@ -709,7 +731,16 @@ export async function handlePush(request: Request, env: PushEnv, ctx: PushContex
   const topics = allowedTopics(env);
   if (check.topic !== null && !topics.includes(check.topic)) return refuse(403, "topic_not_allowed");
   // Keyed by hub as well as by address: one hub cannot spray from many addresses.
-  if (!(await allowed(env.PUSH_LIMITER, `hub:${check.hubId}`))) return refuse(429, "rate_limited");
+  const byHub = await limited(env.PUSH_LIMITER, `hub:${check.hubId}`);
+  if (byHub) return byHub;
+  // A hub's key costs nothing to make, so a limit per hub alone is evaded by signing each push with a new one. Only a
+  // hub that is connected here (it proved its key, within the connection limits) has an allowance of its own; all
+  // others at one address share a small one. Not refused outright: a hub between connections (its network changed, this
+  // relay was just deployed) still has notifications to send.
+  if (!(await connected(deps, check.hubId))) {
+    const unconnected = await limited(env.PUSH_UNCONNECTED_LIMITER, addressKey(request));
+    if (unconnected) return unconnected;
+  }
   const delivery: Delivery = {
     hubId: check.hubId,
     request: parsed,

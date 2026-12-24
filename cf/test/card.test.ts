@@ -22,6 +22,7 @@ import {
   encodeCardEnvelope,
   encodeRequestHead,
   filterAnswerHeaders,
+  rewriteLocation,
   guardCharge,
   guardEmpty,
   guardExpiry,
@@ -153,8 +154,6 @@ test("answer headers are an allowlist: origin-wide headers never reach the share
     ["last-modified", "Wed, 21 Oct 2026 07:28:00 GMT"],
     ["expires", "0"],
     ["vary", "Cookie"],
-    ["location", "/c/x/y/og.png"],
-    ["link", "</c/x/y/assets/a.css>; rel=preload"],
   ];
   const dropped: [string, string][] = [
     ["NEL", '{"report_to":"g","max_age":31536000,"success_fraction":1}'],
@@ -168,6 +167,8 @@ test("answer headers are an allowlist: origin-wide headers never reach the share
     ["Critical-CH", "Sec-CH-UA-Full-Version-List"],
     ["X-Foo", "bar"],
     ["Server", "hub"],
+    // Fetched outside what the card's CSP allows its scripts.
+    ["Link", "<https://evil.example>; rel=preconnect"],
     ["Refresh", "0; url=https://evil.example"],
     ["Permissions-Policy", "camera=*"],
     // accept-encoding is never passed to the hub, and the Worker would encode the body again.
@@ -222,15 +223,87 @@ test("answer headers: framing, relay-set, CORS and x-pill-* are dropped; the aut
   }
 });
 
+test("a card redirects only within itself, as a path (the same cases as crates/protocol/src/card.rs)", () => {
+  const origin = "https://cards.pill.link";
+  const hub = "a".repeat(32);
+  const base = `/c/${hub}/${TOKEN}`;
+  const kept: [string, string][] = [
+    // What a hub sends after an unlock: a full URL on the origin the card is served at.
+    [`${origin}${base}/`, `${base}/`],
+    [`${origin}${base}`, base],
+    [`${base}/`, `${base}/`],
+    [` ${base}/\t`, `${base}/`],
+    [`${base}?t=a/b`, `${base}?t=a/b`],
+    [`${base}/#top`, `${base}/#top`],
+    [`${base}/og.png?v=2`, `${base}/og.png?v=2`],
+    [`${base}/unlock`, `${base}/unlock`],
+    [`${base}/assets/a/b.css`, `${base}/assets/a/b.css`],
+    [`${base}/?next=https://evil.example/`, `${base}/?next=https://evil.example/`],
+  ];
+  for (const [value, to] of kept) assert.equal(rewriteLocation(value, origin, base), to, JSON.stringify(value));
+  const dropped = [
+    "",
+    "/",
+    "https://evil.example/",
+    `https://evil.example${base}/`,
+    `http://cards.pill.link${base}/`,
+    `HTTPS://CARDS.pill.link${base}/`,
+    `https://cards.pill.link.evil.example${base}/`,
+    `https://cards.pill.link@evil.example${base}/`,
+    `https://cards.pill.link:8443${base}/`,
+    `${origin}${origin}${base}/`,
+    `${origin}//evil.example/`,
+    origin,
+    "//evil.example/",
+    `//evil.example${base}/`,
+    `/\\evil.example${base}/`,
+    `\\\\evil.example${base}/`,
+    "javascript:alert(1)",
+    "data:text/html,x",
+    "./",
+    "assets/a.css",
+    "?t=1",
+    "#top",
+    `/c/${hub}/AnotherCardsTokenNotThisOne/`,
+    `/c/${"b".repeat(32)}/${TOKEN}/`,
+    `${base}x/`,
+    `/pair/${hub}`,
+    `/d/${hub}/${TOKEN}`,
+    `${base}/other`,
+    `${base}//evil.example/`,
+    `${base}/../AnotherCardsTokenNotThisOne/`,
+    `${base}/assets/../../AnotherCardsTokenNotThisOne/`,
+    `${base}/assets/%2e%2E/x`,
+    `${base}/assets/..%2f..%2fx`,
+    `${base}/assets/a\\b`,
+    `${base}/?a\\b`,
+    `${base}/ x`,
+    `${base}/?a\r\nset-cookie: a=1`,
+    `${base}/?\u00e9`,
+    `\u00a0${base}/`,
+  ];
+  for (const value of dropped) assert.equal(rewriteLocation(value, origin, base), null, JSON.stringify(value));
+  // With no served origin known, only a path is taken.
+  assert.equal(rewriteLocation(`${base}/`, null, base), `${base}/`);
+  assert.equal(rewriteLocation(`${origin}${base}/`, null, base), null);
+
+  // In an answer: the first that passes, and only that one.
+  const located = (...values: string[]) =>
+    filterAnswerHeaders(values.map((v): [string, string] => ["Location", v]), base, origin).headers;
+  assert.deepEqual(located(`${origin}${base}/`), [["location", `${base}/`]]);
+  assert.deepEqual(located("https://evil.example/", `${base}/`, `${base}/unlock`), [["location", `${base}/`]]);
+  assert.deepEqual(located("https://evil.example/"), []);
+});
+
 test("the card CSP: sandboxed scripts, framed by the relay and the Pill app only", () => {
   assert.equal(
     cardCsp("https://app.pill.link"),
-    "sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src 'none'; frame-ancestors 'self' https://app.pill.link; base-uri 'none'",
+    "sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src 'none'; form-action 'none'; frame-ancestors 'self' https://app.pill.link; base-uri 'none'",
   );
   const base = `/c/${"a".repeat(32)}/Q2FyZHNBcmVQdWJsaWNMaW5r`;
   assert.equal(
     cardCsp("https://app.pill.link", "https://cards.pill.link", base),
-    `sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src https://cards.pill.link${base}/ data: blob:; frame-ancestors 'self' https://app.pill.link; base-uri 'none'`,
+    `sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' data: blob:; connect-src https://cards.pill.link${base}/ data: blob:; form-action https://cards.pill.link${base} https://cards.pill.link${base}/; frame-ancestors 'self' https://app.pill.link; base-uri 'none'`,
   );
   assert.equal(cardCsp("https://app.pill.link", "https://cards.pill.link", null), cardCsp("https://app.pill.link"));
   assert.ok(!cardCsp("https://app.pill.link", "https://cards.pill.link", base).includes("allow-same-origin"));
@@ -292,7 +365,7 @@ test("card scopes: only a canonical http(s) origin and an exact card path ever r
     "https://cards.pill.link ",
   ]) {
     assert.equal(cardScope(origin, base), null, JSON.stringify(origin));
-    assert.match(cardCsp("https://app.pill.link", origin, base), /; connect-src 'none'; /, JSON.stringify(origin));
+    assert.match(cardCsp("https://app.pill.link", origin, base), /; connect-src 'none'; form-action 'none'; /, JSON.stringify(origin));
   }
   for (const bad of [
     "",

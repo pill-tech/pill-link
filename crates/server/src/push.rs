@@ -4,7 +4,8 @@
 //! The relay holds nothing: no device token, ciphertext or hub id is kept
 //! or logged. It checks the request exactly as the Cloudflare relay does
 //! (`pill_link_protocol::push`, `cf/src/push.ts`): the origin, the clock,
-//! the fields, the signature, then the topic allowlist and a per-hub limit.
+//! the fields, the signature, then the topic allowlist, a per-hub limit and,
+//! for a hub not connected here, a small one its whole address shares.
 //!
 //! A self-hosted relay has no APNs or FCM credentials of its own: without a
 //! dispatcher ([`crate::Config::push`]) every well-formed push is answered
@@ -12,7 +13,7 @@
 //! (`cf/`) sends to Apple and Google itself.
 
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -151,11 +152,11 @@ pub(crate) async fn send(
         Ok(Err(_)) => return refuse(&relay, StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
         Err(_) => return refuse(&relay, StatusCode::REQUEST_TIMEOUT, "timeout"),
     };
-    handle(&relay, &bytes, unix_ms()).await
+    handle(&relay, ip, &bytes, unix_ms()).await
 }
 
-/// Checks a push body at `now_ms` and dispatches it.
-pub(crate) async fn handle(relay: &Relay, body: &[u8], now_ms: u64) -> Response {
+/// Checks a push body from `ip` at `now_ms` and dispatches it.
+pub(crate) async fn handle(relay: &Relay, ip: IpAddr, body: &[u8], now_ms: u64) -> Response {
     let Ok(request) = serde_json::from_slice::<PushSendRequest>(body) else {
         return refuse(relay, StatusCode::BAD_REQUEST, "malformed");
     };
@@ -173,6 +174,15 @@ pub(crate) async fn handle(relay: &Relay, body: &[u8], now_ms: u64) -> Response 
     };
     // Per hub as well as per address: one hub cannot spray from many addresses.
     if !relay.rate_push_hub.check(&verified.hub_id) {
+        Metrics::inc(&relay.metrics.rate_limited_total);
+        return refuse(relay, StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    }
+    // A hub's key costs nothing to make, so a limit per hub alone is evaded
+    // by signing each push with a new one. Only a hub that is connected here
+    // (it proved its key, within the connection limits) has an allowance of
+    // its own; all others at one address share a small one. Not refused
+    // outright: a hub between connections still has notifications to send.
+    if relay.hub(&verified.hub_id).is_none() && !relay.rate_push_unconnected.check(&ip) {
         Metrics::inc(&relay.metrics.rate_limited_total);
         return refuse(relay, StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     }
@@ -232,6 +242,7 @@ mod tests {
     use crate::config::Rate;
 
     const ORIGIN: &str = "https://pill.link";
+    const IP: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 9));
     const NOW: u64 = 1_797_282_000_000;
 
     /// A dispatcher that records what it was given and answers `outcome`.
@@ -300,7 +311,7 @@ mod tests {
         let (relay, recorder) = relay_with(Some(PushOutcome::Delivered), |_| {});
         let key = hub(1);
         let request = sign_push(key.signing_key(), ORIGIN, &params(), NOW);
-        let (status, json, headers) = read(handle(&relay, &body(&request), NOW).await).await;
+        let (status, json, headers) = read(handle(&relay, IP, &body(&request), NOW).await).await;
         assert_eq!((status, json), (200, serde_json::json!({ "ok": true })));
         assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
         let seen = recorder.unwrap().seen.lock().unwrap().clone();
@@ -343,14 +354,14 @@ mod tests {
             ),
         ];
         for (bytes, now, want_status, want_error) in cases {
-            let (status, json, _) = read(handle(&relay, &bytes, now).await).await;
+            let (status, json, _) = read(handle(&relay, IP, &bytes, now).await).await;
             assert_eq!(status, want_status, "{want_error}");
             assert_eq!(json, serde_json::json!({ "ok": false, "error": want_error }));
         }
         assert!(recorder.as_ref().unwrap().seen.lock().unwrap().is_empty());
         let mut voip = params();
         voip.topic = Some("dev.pill.app.voip".into());
-        let (status, _, _) = read(handle(&relay, &body(&sign_push(key, ORIGIN, &voip, NOW)), NOW).await).await;
+        let (status, _, _) = read(handle(&relay, IP, &body(&sign_push(key, ORIGIN, &voip, NOW)), NOW).await).await;
         assert_eq!(status, 200);
         assert_eq!(recorder.unwrap().seen.lock().unwrap()[0].topic, "dev.pill.app.voip");
     }
@@ -359,7 +370,7 @@ mod tests {
     async fn without_a_dispatcher_every_push_is_503() {
         let (relay, _) = relay_with(None, |_| {});
         let request = sign_push(hub(1).signing_key(), ORIGIN, &params(), NOW);
-        let (status, json, _) = read(handle(&relay, &body(&request), NOW).await).await;
+        let (status, json, _) = read(handle(&relay, IP, &body(&request), NOW).await).await;
         assert_eq!(status, 503);
         assert_eq!(json, serde_json::json!({ "ok": false, "error": "push_not_configured" }));
     }
@@ -405,7 +416,7 @@ mod tests {
         for (outcome, want_status, want_json, want_retry) in cases {
             let (relay, _) = relay_with(Some(outcome.clone()), |_| {});
             let request = sign_push(hub(1).signing_key(), ORIGIN, &params(), NOW);
-            let (status, json, headers) = read(handle(&relay, &body(&request), NOW).await).await;
+            let (status, json, headers) = read(handle(&relay, IP, &body(&request), NOW).await).await;
             assert_eq!((status, json), (want_status, want_json), "{outcome:?}");
             assert_eq!(
                 headers.get(header::RETRY_AFTER).map(|v| v.to_str().unwrap()),
@@ -416,22 +427,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_new_key_for_every_push_gets_no_new_allowance() {
+        let (relay, recorder) = relay_with(Some(PushOutcome::Delivered), |c| {
+            c.rate_push_unconnected = Rate::new(1, 2);
+        });
+        let push = |seed: u8| body(&sign_push(hub(seed).signing_key(), ORIGIN, &params(), NOW));
+        for seed in 1..=2 {
+            assert_eq!(handle(&relay, IP, &push(seed), NOW).await.status(), 200);
+        }
+        for seed in 3..=10 {
+            let (status, json, _) = read(handle(&relay, IP, &push(seed), NOW).await).await;
+            assert_eq!(
+                (status, json),
+                (429, serde_json::json!({ "ok": false, "error": "rate_limited" })),
+                "{seed}"
+            );
+        }
+        assert_eq!(recorder.unwrap().seen.lock().unwrap().len(), 2);
+        // Another address has its own.
+        let other = "198.51.100.7".parse().unwrap();
+        assert_eq!(handle(&relay, other, &push(3), NOW).await.status(), 200);
+    }
+
+    #[tokio::test]
     async fn each_hub_has_its_own_allowance() {
         let (relay, _) = relay_with(Some(PushOutcome::Delivered), |c| c.rate_push = Rate::new(1, 1));
         let one = sign_push(hub(1).signing_key(), ORIGIN, &params(), NOW);
         let two = sign_push(hub(2).signing_key(), ORIGIN, &params(), NOW);
-        assert_eq!(handle(&relay, &body(&one), NOW).await.status(), 200);
-        let (status, json, _) = read(handle(&relay, &body(&one), NOW).await).await;
+        assert_eq!(handle(&relay, IP, &body(&one), NOW).await.status(), 200);
+        let (status, json, _) = read(handle(&relay, IP, &body(&one), NOW).await).await;
         assert_eq!(
             (status, json),
             (429, serde_json::json!({ "ok": false, "error": "rate_limited" }))
         );
-        assert_eq!(handle(&relay, &body(&two), NOW).await.status(), 200);
+        assert_eq!(handle(&relay, IP, &body(&two), NOW).await.status(), 200);
         // A forged push never spends a hub's allowance.
         let mut forged = sign_push(hub(3).signing_key(), ORIGIN, &params(), NOW);
         forged.ttl_secs += 1;
-        assert_eq!(handle(&relay, &body(&forged), NOW).await.status(), 401);
+        assert_eq!(handle(&relay, IP, &body(&forged), NOW).await.status(), 401);
         let three = sign_push(hub(3).signing_key(), ORIGIN, &params(), NOW);
-        assert_eq!(handle(&relay, &body(&three), NOW).await.status(), 200);
+        assert_eq!(handle(&relay, IP, &body(&three), NOW).await.status(), 200);
     }
 }

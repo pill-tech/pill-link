@@ -610,7 +610,7 @@ type CardStream = {
   lifeTimer: ReturnType<typeof setTimeout> | undefined;
   /** `/c/<hub_id>/<token>`: the only path the hub's cookies may be set for, and the card its CSP names. */
   cookieBase: string;
-  /** The origin the card is served at (the Worker's {@link CARD_ORIGIN_HEADER}), for its CSP; null: `connect-src 'none'`. */
+  /** The origin the card is served at (the Worker's {@link CARD_ORIGIN_HEADER}), for its CSP and redirects; null: `connect-src 'none'`. */
   servedAt: string | null;
   /** HEAD, 204, 205, 304: whatever body the hub sends is dropped. */
   bodyless: boolean;
@@ -837,7 +837,7 @@ export class HubRelay extends DurableObject<Env> {
   override async fetch(request: Request): Promise<Response> {
     const path = new URL(request.url).pathname;
     const parts = path.split("/");
-    // /v1/hub/connect/{id}, /v1/tunnel/{id}, /v1/hub/{id}/status (checked by the Worker).
+    // /v1/hub/connect/{id}, /v1/tunnel/{id}, /v1/hub/{id}/status, /v1/hub/{id}/connected (checked by the Worker).
     if (path.startsWith("/v1/hub/connect/")) return await this.hubConnect(request, parts[4] ?? "");
     if (path.startsWith("/c/")) return await this.card(request, false);
     if (path.startsWith("/d/")) return await this.card(request, true);
@@ -846,6 +846,8 @@ export class HubRelay extends DurableObject<Env> {
       this.maybeHeartbeat();
       return answer;
     }
+    // Whether the hub is connected, for a push it signed (src/push.ts): nothing is probed, stored or kept.
+    if (path.endsWith("/connected")) return Response.json({ connected: this.hub() !== null });
     if (path.endsWith("/status")) {
       const hub = this.hub();
       if (hub) await this.probeIfQuiet(hub.ws, hub.att);
@@ -2291,7 +2293,7 @@ export class HubRelay extends DurableObject<Env> {
       // A GET answered 204, 205 or 304 carries no body: no length is claimed for one. HEAD keeps the file's length.
       if (isBodyless(card.facts.method, status) && card.facts.method !== "HEAD") headers.delete("content-length");
     } else {
-      const filtered = filterAnswerHeaders(pairs, card.cookieBase);
+      const filtered = filterAnswerHeaders(pairs, card.cookieBase, card.servedAt);
       if (card.guard) {
         this.settleGuard(card.guard, filtered.auth);
         card.guard = null;

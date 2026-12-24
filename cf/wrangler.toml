@@ -63,8 +63,8 @@ tag = "v1"
 new_sqlite_classes = ["HubRelay"]
 
 # Per-address limits at the edge, as the Rust relay's defaults (a minute's
-# allowance; bursts are Cloudflare's to shape). Optional: the code runs
-# without them.
+# allowance; bursts are Cloudflare's to shape). Optional, the code runs
+# without them, but for the two PUSH_ ones: without those a push is a 503.
 [[ratelimits]]
 name = "HUB_CONNECT_LIMITER"
 namespace_id = "7101"
@@ -93,6 +93,13 @@ simple = { limit = 60, period = 60 }
 name = "PUSH_LIMITER"
 namespace_id = "7105"
 simple = { limit = 120, period = 60 }
+
+# The same, for hubs not connected to this relay as they push (a new key for
+# every push, or a hub reconnecting): 30 a minute per address, over all of them.
+[[ratelimits]]
+name = "PUSH_UNCONNECTED_LIMITER"
+namespace_id = "7108"
+simple = { limit = 30, period = 60 }
 
 # GET /secret/{hub_id}: secret-intake links, 60 a minute per address, as the
 # Rust relay's PILL_LINK_RATE_SECRET. A namespace of its own, so opening
@@ -216,6 +223,11 @@ simple = { limit = 60, period = 60 }
 name = "PUSH_LIMITER"
 namespace_id = "7105"
 simple = { limit = 120, period = 60 }
+
+[[env.production.ratelimits]]
+name = "PUSH_UNCONNECTED_LIMITER"
+namespace_id = "7108"
+simple = { limit = 30, period = 60 }
 
 [[env.production.ratelimits]]
 name = "SECRET_LIMITER"

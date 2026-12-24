@@ -19,7 +19,9 @@
 //   WS  /v1/tunnel/{hub_id}        a device
 //   POST /v1/push/send             a hub's signed, end-to-end encrypted push to
 //                                  APNs or FCM (src/push.ts); stateless, nothing
-//                                  stored or logged (429 past PUSH_LIMITER)
+//                                  stored or logged (429 past PUSH_LIMITER, and past
+//                                  PUSH_UNCONNECTED_LIMITER for a hub not connected here;
+//                                  503 when a limiter is unbound or fails)
 //   GET|HEAD|POST /c/{hub_id}/{token}[/og.png|/unlock|/action|/assets/…]
 //                                  a card (src/card.ts, docs/protocol.md "Cards"): the
 //                                  hub answers over its connection (CardOpen/CardHead),
@@ -98,6 +100,7 @@ import {
   json,
   onHostOf,
   percentEncode,
+  redirectBase,
   relayOrigin,
   type SecretEnv,
   secretRedirect,
@@ -106,7 +109,7 @@ import {
 } from "./http.ts";
 import { type Env, HubRelay } from "./hub_relay.ts";
 import { edgeCountry, emitHubMetric, isPairVisit, metricsEnabled, withEdgeCountry } from "./metrics.ts";
-import { handlePush, PUSH_PATH, type PushEnv } from "./push.ts";
+import { handlePush, PUSH_PATH, pushDeps, type PushEnv } from "./push.ts";
 import { type WellKnownEnv, wellKnown } from "./well_known.ts";
 
 export { HubRelay };
@@ -168,7 +171,9 @@ async function pair(env: Env, request: Request, hubId: string, ctx: ExecutionCon
   }
   const origin = relayOrigin(env, request);
   const headers = { "Content-Security-Policy": PAIR_CSP, "Cache-Control": "no-store" };
-  const app = env.PILL_LINK_APP_URL;
+  // As /secret's: a setting no redirect can use (another scheme, a fragment that would replace the link's own
+  // `#k=…&t=…`) counts as unset.
+  const app = redirectBase(env.PILL_LINK_APP_URL);
   if (app) {
     const separator = app.includes("?") ? "&" : "?";
     return new Response(null, {
@@ -192,7 +197,9 @@ async function pair(env: Env, request: Request, hubId: string, ctx: ExecutionCon
  * limits are a first line against floods, not a security boundary: every
  * path behind them is bounded on its own (the Durable Object's caps and
  * buckets, signature checks), and a Rate Limiting outage must not take
- * pairing, status and tunnels down with it (cf/README.md).
+ * pairing, status and tunnels down with it (cf/README.md). Pushes are the
+ * exception: they spend this relay's Apple and Google credentials, so their
+ * limits fail closed (src/push.ts).
  */
 async function allowed(limiter: RateLimit | undefined, request: Request): Promise<boolean> {
   if (!limiter) return true;
@@ -342,6 +349,13 @@ function stub(env: Env, hubId: string): DurableObjectStub<HubRelay> {
   return env.HUB_RELAY.get(env.HUB_RELAY.idFromName(hubId));
 }
 
+/** Whether the hub `hubId` holds an authenticated connection to this relay now. Throws when its object cannot say. */
+async function hubConnected(env: Env, hubId: string): Promise<boolean> {
+  const answer = await stub(env, hubId).fetch(`https://do/v1/hub/${hubId}/connected`);
+  if (!answer.ok) throw new Error(`status ${answer.status}`);
+  return ((await answer.json()) as { connected?: unknown }).connected === true;
+}
+
 async function route(request: Request, env: WorkerEnv, ctx: ExecutionContext): Promise<Response> {
   const url = new URL(request.url);
   const path = url.pathname;
@@ -362,7 +376,9 @@ async function route(request: Request, env: WorkerEnv, ctx: ExecutionContext): P
   // Downloads answer 405 themselves (with their own headers).
   if (isDownloadRoute(path)) return await download(request, env, url);
   // The one route that takes a body: it answers 405 to anything but POST itself.
-  if (path === PUSH_PATH) return await handlePush(request, env, ctx);
+  if (path === PUSH_PATH) {
+    return await handlePush(request, env, ctx, pushDeps((hubId) => hubConnected(env, hubId)));
+  }
   if (request.method !== "GET" && request.method !== "HEAD") return text("method not allowed\n", 405);
 
   if (path === "/") return text(ROOT_TEXT);

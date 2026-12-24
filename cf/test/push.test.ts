@@ -159,6 +159,7 @@ const FCM_KEY = pem(await crypto.subtle.exportKey("pkcs8", fcmKeys.privateKey), 
 
 const configured = (over: Partial<PushEnv> = {}): PushEnv => ({
   PILL_LINK_PUBLIC_URL: ORIGIN,
+  PUSH_LIMITER: { limit: async () => ({ success: true }) },
   APNS_KEY_P8: APNS_P8,
   APNS_KEY_ID: "KEY1234567",
   APNS_TEAM_ID: "TEAM123456",
@@ -180,6 +181,7 @@ function network(reply: (call: Call) => Response | Promise<Response>, clock = { 
   const calls: Call[] = [];
   const deps: PushDeps = {
     now: () => clock.now,
+    hubConnected: async () => true,
     fetch: async (url, init) => {
       const headers = Object.fromEntries(new Headers(init.headers).entries());
       const call = { url, init, headers, body: String(init.body ?? "") };
@@ -497,7 +499,7 @@ test("topics: only the relay's allowlist, the first being the default", async ()
 
 test("unconfigured providers answer 503 push_not_configured, after the signature is checked", async () => {
   const net = network(() => ok());
-  const env: PushEnv = { PILL_LINK_PUBLIC_URL: ORIGIN };
+  const env: PushEnv = { PILL_LINK_PUBLIC_URL: ORIGIN, PUSH_LIMITER: configured().PUSH_LIMITER };
   for (const req of [await signed(), await signed({ provider: "fcm", device_token: FCM_TOKEN })]) {
     const answer = await handlePush(post(req), env, ctx(), net.deps);
     assert.equal(answer.status, 503);
@@ -520,7 +522,7 @@ test("unconfigured providers answer 503 push_not_configured, after the signature
 
 // ---------------------------------------------------------------- rate limits
 
-test("PUSH_LIMITER: per address before the body is read, then per hub; fails open", async () => {
+test("PUSH_LIMITER: per address before the body is read, then per hub; fails closed", async () => {
   const keys: string[] = [];
   const limiter = (deny: (key: string) => boolean) => ({
     async limit({ key }: { key: string }) {
@@ -548,13 +550,58 @@ test("PUSH_LIMITER: per address before the body is read, then per hub; fails ope
   await handlePush(post({ ...req, ttl_secs: 1 }), configured({ PUSH_LIMITER: limiter(() => false) }), ctx(), net.deps);
   assert.deepEqual(keys, ["203.0.113.9"]);
 
+  // Failing, or not bound at all: refused, for the address and for the hub alike, and no provider is called.
   const broken = {
-    limit: async () => {
-      throw new Error("rate limiting unavailable");
+    limit: async ({ key }: { key: string }) => {
+      if (key.startsWith("hub:")) throw new Error("rate limiting unavailable");
+      return { success: true };
     },
   };
-  assert.equal((await handlePush(post(req), configured({ PUSH_LIMITER: broken }), ctx(), net.deps)).status, 200);
+  const down = { limit: async () => Promise.reject(new Error("rate limiting unavailable")) };
+  for (const PUSH_LIMITER of [broken, down, undefined]) {
+    const answer = await handlePush(post(req), configured({ PUSH_LIMITER }), ctx(), net.deps);
+    assert.equal(answer.status, 503);
+    assert.equal(answer.headers.get("retry-after"), "30");
+    assert.deepEqual(await answer.json(), { ok: false, error: "limiter_unavailable" });
+  }
+  assert.equal(net.calls.length, 0);
   assert.equal((await handlePush(post(req), configured(), ctx(), net.deps)).status, 200);
+});
+
+test("PUSH_UNCONNECTED_LIMITER: a new key for every push gets no new allowance; a connected hub is not held to it", async () => {
+  const left = new Map<string, number>();
+  const keys: string[] = [];
+  const PUSH_UNCONNECTED_LIMITER = {
+    async limit({ key }: { key: string }) {
+      keys.push(key);
+      const n = left.get(key) ?? 2;
+      left.set(key, n - 1);
+      return { success: n > 0 };
+    },
+  };
+  const env = configured({ PUSH_UNCONNECTED_LIMITER });
+  const net = network(() => ok());
+  const connected = new Set([(await hub(9)).hubId]);
+  const deps: PushDeps = { ...net.deps, hubConnected: async (hubId) => connected.has(hubId) };
+  const push = async (seed: number, headers = {}) => (await handlePush(post(await signed({}, seed), headers), env, ctx(), deps)).status;
+  assert.deepEqual([await push(1), await push(2), await push(3), await push(4)], [200, 200, 429, 429]);
+  assert.deepEqual(new Set(keys), new Set(["203.0.113.9"]), "one allowance for the address, whatever the hub");
+  assert.deepEqual([await push(9), await push(9), await push(9)], [200, 200, 200]);
+  assert.equal(keys.length, 4, "never asked about a connected hub");
+  assert.equal(await push(5, { "CF-Connecting-IP": "198.51.100.7" }), 200);
+  assert.equal(net.calls.length, 6);
+
+  // An object that cannot say: held to the smaller allowance, never let past it.
+  const unsure: PushDeps = { ...net.deps, hubConnected: async () => Promise.reject(new Error("overloaded")) };
+  assert.equal((await handlePush(post(await signed({}, 9)), env, ctx(), unsure)).status, 429);
+  // Unbound or failing, it lets nobody through but connected hubs.
+  for (const limiter of [undefined, { limit: async () => Promise.reject(new Error("unavailable")) }]) {
+    const bare = configured({ PUSH_UNCONNECTED_LIMITER: limiter });
+    const refused = await handlePush(post(await signed({}, 6)), bare, ctx(), deps);
+    assert.equal(refused.status, 503);
+    assert.deepEqual(await refused.json(), { ok: false, error: "limiter_unavailable" });
+    assert.equal((await handlePush(post(await signed({}, 9)), bare, ctx(), deps)).status, 200);
+  }
 });
 
 // ---------------------------------------------------------------- APNs
@@ -1018,7 +1065,19 @@ test("push_wake: tagged with the hub's channel from its User-Agent; dev, QA and 
 
 test("the Worker routes POST /v1/push/send to the push relay and keeps every other route GET/HEAD only", async () => {
   const wctx = { waitUntil: () => {}, passThroughOnException: () => {} };
-  const env = { PILL_LINK_PUBLIC_URL: ORIGIN };
+  const asked: string[] = [];
+  let connected = true;
+  const hubs = {
+    idFromName: (name: string) => name,
+    get: (name: string) => ({
+      fetch: async (url: string) => {
+        asked.push(`${name} ${url}`);
+        return Response.json({ connected });
+      },
+    }),
+  };
+  const limiter = (success: boolean) => ({ limit: async () => ({ success }) });
+  const env = { PILL_LINK_PUBLIC_URL: ORIGIN, HUB_RELAY: hubs, PUSH_LIMITER: limiter(true), PUSH_UNCONNECTED_LIMITER: limiter(false) };
   // The Worker runs on the real clock.
   const answer = await worker.fetch(post(await signed({ ts: Date.now() })), env, wctx);
   assert.equal(answer.status, 503, "no credentials bound");
@@ -1032,8 +1091,15 @@ test("the Worker routes POST /v1/push/send to the push relay and keeps every oth
     const other = await worker.fetch(new Request(`${ORIGIN}${path}`, { method: "POST", body: "{}" }), env, wctx);
     assert.equal(other.status, 405, path);
   }
-  const limited = await worker.fetch(post(await signed({ ts: Date.now() })), { ...env, PUSH_LIMITER: { limit: async () => ({ success: false }) } }, wctx);
+  const limited = await worker.fetch(post(await signed({ ts: Date.now() })), { ...env, PUSH_LIMITER: limiter(false) }, wctx);
   assert.equal(limited.status, 429);
+  // The hub's own object was asked, once, whether it is connected; it is held to the smaller allowance when not.
+  const { hubId } = await hub(1);
+  assert.deepEqual(asked, [`${hubId} https://do/v1/hub/${hubId}/connected`]);
+  connected = false;
+  assert.equal((await worker.fetch(post(await signed({ ts: Date.now() })), env, wctx)).status, 429);
+  // Nobody else can ask that.
+  assert.equal((await worker.fetch(new Request(`${ORIGIN}/v1/hub/${hubId}/connected`), env, wctx)).status, 404);
 });
 
 test("pemToDer reads PEM with real or escaped newlines, and refuses anything else", () => {

@@ -99,12 +99,18 @@ test("[env.production] repeats every binding the top level has", () => {
   );
   assert.deepEqual(normal(toml.arrays.get("durable_objects.bindings")), [{ name: '"HUB_RELAY"', class_name: '"HubRelay"' }]);
   assert.deepEqual(normal(toml.arrays.get("env.production.ratelimits")), normal(toml.arrays.get("ratelimits")));
-  assert.equal(toml.arrays.get("ratelimits")?.length, 7);
+  assert.equal(toml.arrays.get("ratelimits")?.length, 8);
   assert.ok(
     normal(toml.arrays.get("env.production.ratelimits")).some(
       (r) => r.name === '"PUSH_LIMITER"' && r.namespace_id === '"7105"' && r.simple === "{limit=120,period=60}",
     ),
     "PUSH_LIMITER is bound in production too",
+  );
+  assert.ok(
+    normal(toml.arrays.get("env.production.ratelimits")).some(
+      (r) => r.name === '"PUSH_UNCONNECTED_LIMITER"' && r.namespace_id === '"7108"' && r.simple === "{limit=30,period=60}",
+    ),
+    "and PUSH_UNCONNECTED_LIMITER: without it a hub between connections gets a 503",
   );
   assert.deepEqual(normal(toml.arrays.get("env.production.analytics_engine_datasets")), [
     { binding: '"RELAY_ANALYTICS"', dataset: '"pill_relay_analytics"' },

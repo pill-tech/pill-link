@@ -2,9 +2,10 @@
 //! its relay connection (`docs/protocol.md`, "Cards"). Plain HTTP, not
 //! end-to-end encrypted: cards are for whoever holds the link.
 //!
-//! The order matters: the per-address card rate first (before the hub id is
-//! even read), the cards origin, the request's shape, the hub, then for an
-//! unlock the brute-force guard, and only then a stream to the hub.
+//! The order matters: whether this relay serves cards at all, the
+//! per-address card rate (before the hub id is even read), the cards
+//! origin, the request's shape, the hub, then for an unlock the brute-force
+//! guard, and only then a stream to the hub.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -20,7 +21,8 @@ use pill_link_protocol::card::{
     BUSY_PAGE, CacheFacts, CardAuth, CardRequestHead, CardResponseHead, CardScope, CardSubpath, LOCKED_PAGE,
     MAX_CARD_BODY, MAX_CARD_HEAD, MAX_CARD_HEADER_VALUE, MAX_CARD_QUERY, MAX_CARD_RESPONSE, MAX_SET_COOKIES,
     OFFLINE_PAGE, allow_header, card_auth, card_csp, card_path, is_plain_length, is_private, method_allowed,
-    must_not_store, parse_card_path, request_header_forwarded, response_header_allowed, rewrite_set_cookie,
+    must_not_store, parse_card_path, request_header_forwarded, response_header_allowed, rewrite_location,
+    rewrite_set_cookie,
 };
 use pill_link_protocol::download::is_download_route;
 use pill_link_protocol::frame::data_cost;
@@ -34,7 +36,7 @@ use crate::relay::{DeviceOut, Grant, HubHandle, OpenError, Relay, StreamParts};
 
 /// The card CSP if the real one could not be a header value: nothing runs,
 /// loads or connects.
-const FALLBACK_CSP: &str = "sandbox; default-src 'none'; connect-src 'none'; base-uri 'none'";
+const FALLBACK_CSP: &str = "sandbox; default-src 'none'; connect-src 'none'; form-action 'none'; base-uri 'none'";
 
 /// The card security headers, on every card answer (the relay's own too).
 /// `scope` is the card a hub's answer is for, where its scripts may connect
@@ -163,6 +165,12 @@ pub(crate) async fn card(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     request: Request,
 ) -> Response {
+    // Cards are off unless this relay has a cards origin or opted in to
+    // serving them on its own: nothing is read, limited or asked of a hub
+    // for them then.
+    if !relay.config.cards_enabled() {
+        return own(&relay, StatusCode::NOT_FOUND, "not found\n", false);
+    }
     let ip = client_ip(&relay.config, request.headers(), peer);
     if !relay.rate_card.check(&ip) {
         Metrics::inc(&relay.metrics.rate_limited_total);
@@ -334,6 +342,7 @@ pub(crate) async fn card(
     let base = card_path(&hub_id, card.token);
     let out = response.headers_mut();
     let mut cookies = 0;
+    let mut located = false;
     for (name, value) in &answer.headers {
         if !response_header_allowed(name) {
             continue;
@@ -351,6 +360,13 @@ pub(crate) async fn card(
                 continue;
             };
             cookie
+        } else if name.eq_ignore_ascii_case("location") {
+            // Only within this card, and only one (docs/protocol.md,
+            // "Redirects").
+            let to = rewrite_location(value, &served_at, &base).filter(|_| !located);
+            let Some(to) = to else { continue };
+            located = true;
+            to
         } else {
             value.clone()
         };
@@ -754,7 +770,9 @@ mod tests {
         let text = value.to_str().unwrap();
         assert!(text.starts_with("sandbox;"), "{text}");
         assert!(
-            text.contains("default-src 'none'") && text.contains("connect-src 'none'"),
+            text.contains("default-src 'none'")
+                && text.contains("connect-src 'none'")
+                && text.contains("form-action 'none'"),
             "{text}"
         );
         assert!(!text.contains("allow-"), "{text}");

@@ -305,6 +305,30 @@ async fn status_is_rate_limited() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pairing_links_are_limited_per_address_before_the_id_is_read() {
+    let mut config = config();
+    config.app_url = Some("https://app.pill.link".into());
+    config.rate_pair = Rate::new(1, 3);
+    let relay = relay(config).await;
+    let hub = HubIdentity::generate().hub_id();
+    let path = format!("/pair/{hub}");
+    assert_eq!(get(relay.addr(), &path, &[]).await.0, 303);
+    assert_eq!(get(relay.addr(), "/pair/NOPE", &[]).await.0, 400);
+    // Not UTF-8 once decoded: still this route's 400, and still counted.
+    assert_eq!(get(relay.addr(), "/pair/%FF", &[]).await.0, 400);
+    for path in [path.as_str(), "/pair/NOPE", "/pair/%FF"] {
+        let (status, head, body) = get(relay.addr(), path, &[]).await;
+        assert_eq!((status, body.as_str()), (429, "too many pairing requests"), "{path}");
+        assert!(head.contains("cache-control: no-store"), "{head}");
+        assert!(!head.contains("location:"), "{head}");
+    }
+    // Its own allowance: secret links and status lookups still answer.
+    assert_eq!(get(relay.addr(), &format!("/secret/{hub}"), &[]).await.0, 303);
+    assert_eq!(get(relay.addr(), &format!("/v1/hub/{hub}/status"), &[]).await.0, 200);
+    relay.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pairing_links_land_without_the_fragment() {
     let identity = HubIdentity::generate();
     let path = format!("/pair/{}", identity.hub_id());
