@@ -224,6 +224,15 @@ export PILL_LINK_PUBLIC_URL=https://relay.example.com PILL_LINK_PORT=18091
 compose "$P" config >"$WORK/cfg" 2>&1 || fail "compose config" "$WORK/cfg"
 grep -q 'PILL_LINK_APP_URL: https://app.pill.link' "$WORK/cfg" || fail "compose defaults PILL_LINK_APP_URL" "$WORK/cfg"
 grep -q 'PILL_LINK_CLIENT_IP_HEADER: x-forwarded-for' "$WORK/cfg" || fail "compose trusts the proxy's X-Forwarded-For" "$WORK/cfg"
+compose "$P" config --format json >"$WORK/cfg" 2>&1 || fail "compose config --format json" "$WORK/cfg"
+for var in PILL_LINK_CARDS_ORIGIN PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN; do
+	grep -q "\"$var\": \"\"" "$WORK/cfg" || fail "compose leaves $var empty by default" "$WORK/cfg"
+done
+PILL_LINK_CARDS_ORIGIN=https://cards.example.com PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN=1 \
+	compose "$P" config --format json >"$WORK/cfg" 2>&1 || fail "compose config with cards settings" "$WORK/cfg"
+grep -q '"PILL_LINK_CARDS_ORIGIN": "https://cards.example.com"' "$WORK/cfg" || fail "compose passes PILL_LINK_CARDS_ORIGIN on" "$WORK/cfg"
+grep -q '"PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN": "1"' "$WORK/cfg" ||
+	fail "compose passes PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN on" "$WORK/cfg"
 compose "$P" config --services >"$WORK/services" 2>&1 || fail "compose config --services" "$WORK/services"
 [[ "$(cat "$WORK/services")" == pill-link ]] || fail "only pill-link runs without --profile tls" "$WORK/services"
 compose "$P" --profile tls config --services | sort >"$WORK/services"
@@ -240,8 +249,18 @@ binding="$(docker port "$CUR" 8080/tcp)"
 # the loopback port, which only the proxy on this machine can.
 codes="$(status_codes "http://127.0.0.1:18091/v1/hub/$HUB_ID/status" 30)"
 [[ "$codes" == "200 " ]] || fail "direct status lookups by distinct X-Forwarded-For all pass (got $codes)"
+# Cards: off (404) by default; opted in, the relay looks for the hub (503, none is connected).
+CARD="http://127.0.0.1:18091/c/$HUB_ID/Q2FyZHNBcmVQdWJsaWNMaW5r"
+code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$CARD")"
+[[ "$code" == 404 ]] || fail "cards are off by default (got $code)"
+PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN=1 compose "$P" up -d --no-build --wait >"$WORK/up" 2>&1 ||
+	fail "compose up with cards on the relay's own origin" "$WORK/up"
+CUR="$(compose "$P" ps -q pill-link)"
+code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$CARD")"
+[[ "$code" == 503 ]] || fail "PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN=1 turns cards on (got $code)"
 compose "$P" down -v >/dev/null 2>&1
 CUR=""
+pass "compose cards settings: passed on when set; /c/ is a 404 by default, on with the opt-in"
 pass "compose plain: needs PILL_LINK_PUBLIC_URL, app.pill.link default, loopback-only port, hardened, healthy"
 
 # --- compose: --profile tls (Caddy) ----------------------------------------

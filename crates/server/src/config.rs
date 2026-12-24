@@ -688,9 +688,11 @@ impl Config {
             }
             // It becomes a Location header, and the relay adds its own
             // path and query: no fragment (it would replace the link's own
-            // `#k=…&t=…`), no spaces or control characters.
-            if url.contains('#') || !url.bytes().all(|b| b.is_ascii_graphic()) {
-                return Err(format!("{name} must be a plain URL with no fragment (#)"));
+            // `#k=…&t=…`), no backslash (browsers read it as `/`, so the
+            // host would not be the one it seems), no spaces or control
+            // characters.
+            if url.contains(['#', '\\']) || !url.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err(format!("{name} must be a plain URL with no fragment (#) or backslash"));
             }
         }
         // A card's budget must take its largest request, and a frame of its
@@ -716,10 +718,14 @@ impl Config {
         if let Some(url) = &self.cards_origin {
             let origin = parse_origin(url)
                 .map_err(|e| format!("PILL_LINK_CARDS_ORIGIN must be an origin like https://cards.pill.link: {e}"))?;
+            // As for downloads, below.
+            if !(url.starts_with("https://") || url.starts_with("http://")) {
+                return Err("PILL_LINK_CARDS_ORIGIN must start with https:// or http://".into());
+            }
             if ends_in_a_dot(&origin) {
                 return Err("PILL_LINK_CARDS_ORIGIN must not end in a dot".into());
             }
-            if self.public_url.as_deref().and_then(|u| parse_origin(u).ok()).as_deref() == Some(origin.as_str()) {
+            if self.auth_origin(self.listen) == origin {
                 return Err("PILL_LINK_CARDS_ORIGIN must not be the relay's own origin".into());
             }
             if self.app_origin().as_deref() == Some(origin.as_str()) {
@@ -1006,7 +1012,17 @@ mod tests {
         assert!(local(("PILL_LINK_SECRETS_URL", "javascript:alert(1)")).is_err());
         // No host after the scheme (parity with the Worker's redirectBase).
         for name in ["PILL_LINK_APP_URL", "PILL_LINK_SECRETS_URL"] {
-            for bad in ["https:///x", "https://?a", "http:///", "https://", "http://#x"] {
+            for bad in [
+                "https:///x",
+                "https://?a",
+                "http:///",
+                "https://",
+                "http://#x",
+                // Browsers read a backslash as `/`.
+                r"https://\evil.example",
+                r"https://evil.example\.example.com",
+                r"https://app.example.com/a\b",
+            ] {
                 assert!(local((name, bad)).is_err(), "{name}={bad}");
             }
             for good in [
@@ -1038,6 +1054,19 @@ mod tests {
         assert!(local(("PILL_LINK_CARDS_ORIGIN", "javascript:alert(1)")).is_err());
         assert!(local(("PILL_LINK_CARDS_ORIGIN", "https://cards.example.com.")).is_err());
         assert!(local(("PILL_LINK_CARDS_ORIGIN", "https://cards.example.com")).is_ok());
+        for bad in ["wss://cards.example.com", "ws://cards.example.com"] {
+            assert!(local(("PILL_LINK_CARDS_ORIGIN", bad)).is_err(), "{bad}");
+        }
+        // Nor a loopback relay's own, which has no public URL.
+        let loopback = |cards: &str| {
+            from(&[
+                ("PILL_LINK_LISTEN", "127.0.0.1:9000"),
+                ("PILL_LINK_CARDS_ORIGIN", cards),
+            ])
+        };
+        assert!(loopback("http://127.0.0.1:9000/").is_err());
+        assert!(loopback("http://127.0.0.1:9001").is_ok());
+        assert!(loopback("http://localhost:9000").is_ok());
         // Nor the Pill app's, as the Worker takes one for unset.
         let app = |cards: &str| {
             from(&[

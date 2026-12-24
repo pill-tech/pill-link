@@ -53,6 +53,8 @@ The proxy needs WebSockets on and idle timeouts above the relay's 20 s ping; see
 | `PILL_LINK_PUBLIC_URL` | required | the origin hubs dial: scheme and host, no path, no trailing slash |
 | `PILL_LINK_APP_URL` | `https://app.pill.link` | where pairing links send browsers; secret-intake links too (`/secret`) when `PILL_LINK_SECRETS_URL` is unset |
 | `PILL_LINK_SECRETS_URL` | unset | where secret-intake links send browsers, as `<url>/{hub_id}?relay=…`: a plain http(s) URL with a host and no fragment |
+| `PILL_LINK_CARDS_ORIGIN` | unset (cards off: `404`) | the origin cards (`/c/{hub_id}/{token}`) are served on, such as `https://cards.example.com`. It must reach this relay too: the bundled Caddy serves `PILL_LINK_PUBLIC_URL` alone, so give it a proxy of your own |
+| `PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN` | unset (off) | `1`: with no cards origin, serve cards on the relay's own origin, sandboxed. Any hub's pages then appear on the domain your pairing links use: only for a relay whose hubs are all yours |
 | `PILL_LINK_CLIENT_IP_HEADER` | `x-forwarded-for` | empty for a TCP proxy, to count peers by their own address |
 | `PILL_LINK_METRICS_TOKEN` | unset | enables `/metrics` |
 | `PILL_LINK_BIND` / `PILL_LINK_PORT` | `127.0.0.1` / `8080` | where the relay is published on the host; `0.0.0.0` only for a proxy on another machine, and then trust its header only if nothing else can reach the port |
@@ -62,6 +64,10 @@ The proxy needs WebSockets on and idle timeouts above the relay's 20 s ping; see
 
 Upgrade with `docker compose pull && docker compose up -d` (add `--profile tls` if you use it).
 Hubs reconnect by themselves. `docker compose up -d --build` builds the image from source instead.
+
+> **If your hubs share cards,** set `PILL_LINK_CARDS_ORIGIN` or
+> `PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN=1` as you upgrade. `/c/…` links answer `404` unless one of them
+> is set; earlier versions served cards on the relay's own origin with neither.
 
 ## Docker or Podman
 

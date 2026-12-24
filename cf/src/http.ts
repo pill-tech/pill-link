@@ -50,13 +50,14 @@ export function percentEncode(value: string): string {
 
 /**
  * A setting usable as a redirect's base: http(s), no fragment (a fragment
- * in Location would replace the link's own `#k=…&t=…`), no space or control
- * character, trailing slashes trimmed. Anything else is treated as unset.
+ * in Location would replace the link's own `#k=…&t=…`), no backslash
+ * (browsers read it as `/`, so the host would not be the one it seems), no
+ * space or control character, trailing slashes trimmed. Anything else is treated as unset.
  */
 export function redirectBase(value: string | undefined): string | null {
   const url = value?.trim().replace(/\/+$/, "") ?? "";
   if (!/^https?:\/\/[^/?#]/.test(url)) return null;
-  if (url.includes("#") || !/^[\x21-\x7e]+$/.test(url)) return null;
+  if (url.includes("#") || url.includes("\\") || !/^[\x21-\x7e]+$/.test(url)) return null;
   return url;
 }
 

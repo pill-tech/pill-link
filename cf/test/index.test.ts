@@ -87,7 +87,7 @@ test("/pair takes only an app URL a redirect can use, as /secret does; any other
     assert.equal(answer.headers.get("location"), to, app);
   }
   // A fragment would replace the link's own `#k=…&t=…`.
-  for (const app of ["", "app.pill.link", "javascript:alert(1)", "//evil.example", "https:///x", "https://", `${APP}/#k=evil`, `${APP}/a b`]) {
+  for (const app of ["", "app.pill.link", "javascript:alert(1)", "//evil.example", "https:///x", "https://", `${APP}/#k=evil`, "https://evil.example\\.pill.link", `${APP}/\\x`, `${APP}/a b`]) {
     const answer = await pairAt(app);
     assert.equal(answer.status, 200, app);
     assert.equal(answer.headers.get("location"), null, app);

@@ -34,6 +34,11 @@ services:
       # Optional: where secret-intake links (/secret/{hub_id}) send browsers,
       # as <url>/{hub_id}?relay=…. Unset: PILL_LINK_APP_URL/secret.
       PILL_LINK_SECRETS_URL: ${PILL_LINK_SECRETS_URL:-}
+      # Cards (/c/{hub_id}/{token}) are off (404) unless one of these is set:
+      # the origin they are served on, apart from the relay's own (it must
+      # reach this relay too), or 1 to serve them on the relay's own origin.
+      PILL_LINK_CARDS_ORIGIN: ${PILL_LINK_CARDS_ORIGIN:-}
+      PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN: ${PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN:-}
       # The proxy in front sets X-Forwarded-For; the relay counts per-address
       # limits by the last entry of its last line. Only trust it while the
       # port above is reachable through that proxy alone. Set it empty for a

@@ -157,8 +157,8 @@ Such a push is not refused outright: a hub between connections (its network
 changed, the relay was just deployed) still has notifications to send. The
 relay asks only whether the hub is connected now, and keeps nothing.
 
-On Cloudflare these limits **fail closed**, unlike the relay's others: with a
-limiter unbound, or a call to it failing, the push is 503
+On Cloudflare these limits **fail closed**, unlike the relay's others: when a
+limiter the push must pass is unbound, or a call to it fails, the push is 503
 `limiter_unavailable`, as nothing else bounds what is spent of the relay's
 Apple and Google credentials. A hub whose connection cannot be looked up
 counts as unconnected.
@@ -240,8 +240,9 @@ npx wrangler secret put FCM_PROJECT_ID --env production
 default is `dev.pill.app`. `PUSH_LIMITER` (namespace `7105`) allows 120 a
 minute, counted per address and, separately, per hub;
 `PUSH_UNCONNECTED_LIMITER` (`7108`) 30 a minute per address
-([Limits](#limits)). A push needs both bound. Without a provider's
-secrets, that provider answers 503 `push_not_configured`.
+([Limits](#limits)). Every push needs `PUSH_LIMITER` bound; one from a hub
+not connected to the relay needs `PUSH_UNCONNECTED_LIMITER` too. Without a
+provider's secrets, that provider answers 503 `push_not_configured`.
 
 > **APNs needs HTTP/2.** Reports from workerd maintainers and users say
 > deployed Workers reach `api.push.apple.com` over HTTP/2. Local

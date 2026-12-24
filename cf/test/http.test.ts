@@ -37,10 +37,14 @@ test("the relay origin is its public URL, else where it was reached", () => {
   assert.equal(relayOrigin({ PILL_LINK_PUBLIC_URL: "https://pill.link/a" }, request), "invalid:PILL_LINK_PUBLIC_URL");
 });
 
-test("redirectBase: http(s) only, no fragment, space or control character; trailing slashes trimmed", () => {
+test("redirectBase: http(s) only, no fragment, backslash, space or control character; trailing slashes trimmed", () => {
   assert.equal(redirectBase("https://app.pill.link/"), "https://app.pill.link");
   assert.equal(redirectBase(" https://app.pill.link// "), "https://app.pill.link");
   assert.equal(redirectBase("http://127.0.0.1:5173/x?a=1"), "http://127.0.0.1:5173/x?a=1");
+  // Browsers read a backslash as `/`: the host would not be the one it seems.
+  for (const bad of ["https://\\evil.example", "https://evil.example\\.pill.link", "https://app.pill.link/a\\b", "https://app.pill.link\\"]) {
+    assert.equal(redirectBase(bad), null, bad);
+  }
   for (const bad of [undefined, "", "javascript:alert(1)", "https://", "https:///x", "https://a/#k", "https://a b", "https://a\u0000", "//a.example"]) {
     assert.equal(redirectBase(bad), null, String(bad));
   }

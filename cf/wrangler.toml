@@ -64,7 +64,8 @@ new_sqlite_classes = ["HubRelay"]
 
 # Per-address limits at the edge, as the Rust relay's defaults (a minute's
 # allowance; bursts are Cloudflare's to shape). Optional, the code runs
-# without them, but for the two PUSH_ ones: without those a push is a 503.
+# without them, but for the two PUSH_ ones: without PUSH_LIMITER every push is
+# a 503, and without PUSH_UNCONNECTED_LIMITER one from a hub not connected.
 [[ratelimits]]
 name = "HUB_CONNECT_LIMITER"
 namespace_id = "7101"
