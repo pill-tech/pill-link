@@ -12,9 +12,11 @@
 #   - gives every job `timeout-minutes`
 #   - has no ${{ }} inside `run:` (pass values through `env:`)
 # Release workflows (named release*, or with any write permission) also:
+#   - use only the actions in RELEASE_ACTIONS below, each reviewed for caching
 #   - use no GitHub Actions cache: a cache another workflow run wrote must
 #     never reach a job that can publish
-#   - pin the image docker/setup-qemu-action runs (privileged) by digest
+#   - pin by digest the images docker/setup-qemu-action and
+#     docker/setup-buildx-action run (privileged)
 #
 # The standard library has no YAML parser, so this reads the plain block style
 # the workflows use and rejects everything else (anchors, tags, flow mappings,
@@ -24,8 +26,9 @@
 
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
 command -v python3 >/dev/null || { echo "error: python3 is required" >&2; exit 2; }
+# A DIR given is relative to the caller, the default to the repository.
+[[ $# -gt 0 ]] || cd "$(dirname "$0")/.."
 
 exec python3 -I - "${1:-.github/workflows}" <<'PY'
 import re
@@ -181,8 +184,9 @@ class Reader:
         return out
 
     def block_scalar(self, header, indent):
-        if not re.fullmatch(r"[|>][+-]?(?: +#.*)?", header):
-            self.fail("block scalar with an indentation indicator")
+        """Folded (`>`) text keeps its line breaks here."""
+        if not re.fullmatch(r"[|>]-?(?: +#.*)?", header):
+            self.fail("block scalar with an indentation indicator or `+`")
         self.i += 1
         body, width = [], None
         while self.i < len(self.lines):
@@ -197,31 +201,71 @@ class Reader:
                     break
             body.append(line[width or 0:])
             self.i += 1
-        return "\n".join(body)
+        text = "\n".join(body).rstrip("\n")
+        return text + "\n" if text and header[1:2] != "-" else text
 
 
-SHA_PINNED = re.compile(r"\w[\w.-]*/[\w.-]+(?:/[\w./-]+)?@[0-9a-f]{40}", re.ASCII)
-DIGEST_PINNED = re.compile(r"[^\s@${}]+@sha256:[0-9a-f]{64}")
-# Actions that use the GitHub Actions cache unless this input is false.
+# owner/repo[/path]@SHA, with no empty, `.` or `..` segment: those would name an
+# action in a way the checks by name below do not see.
+SHA_PINNED = re.compile(r"\w[\w.-]*(?:/(?!\.{1,2}[/@])[\w.-]+)+@[0-9a-f]{40}", re.ASCII)
+IMAGE = r"\w[\w./:-]*@sha256:[0-9a-f]{64}"
+# The actions a release workflow may use. Before adding one, check that it uses
+# no GitHub Actions cache, or has an input that turns it off (CACHES_BY_DEFAULT).
+RELEASE_ACTIONS = {
+    "actions/attest-build-provenance",
+    "actions/checkout",
+    "actions/download-artifact",
+    "actions/upload-artifact",
+    "docker/build-push-action",
+    "docker/login-action",
+    "docker/metadata-action",
+    "docker/setup-buildx-action",
+    "docker/setup-qemu-action",
+    "dtolnay/rust-toolchain",
+}
+# Those that use the GitHub Actions cache unless this input is false.
 CACHES_BY_DEFAULT = {
     "docker/setup-qemu-action": "cache-image",
     "docker/setup-buildx-action": "cache-binary",
-    "actions/setup-go": "cache",
-    "actions/setup-node": "package-manager-cache",
 }
+# Those that run a privileged image: the input that names it, and all it may
+# say. buildx splits driver-opts at commas and lets a later image= win, so
+# nothing may stand beside the image.
+RUNS_IMAGE = {
+    "docker/setup-qemu-action": ("image", re.compile(IMAGE, re.ASCII)),
+    "docker/setup-buildx-action": ("driver-opts", re.compile("image=" + IMAGE, re.ASCII)),
+}
+# Text that turns on the GitHub Actions cache wherever it stands.
+CACHE_TEXT = ("type=gha", "sccache_gha_enabled")
 
 
-def strings(node):
+def texts(node, line):
+    """Every key and string in `node`, with its line."""
     if isinstance(node, str):
-        yield node
-    for child in node.values() if isinstance(node, dict) else node if isinstance(node, list) else ():
-        yield from strings(child)
+        yield line, node
+    elif isinstance(node, Map):
+        for key, value in node.items():
+            yield node.at[key], key
+            yield from texts(value, node.at[key])
+    elif isinstance(node, list):
+        for value in node:
+            yield from texts(value, line)
 
 
-def can_write(permissions):
+def readable_permissions(permissions):
     if isinstance(permissions, Map):
-        return "write" in permissions.values()
-    return permissions == "write-all"
+        return all(value in ("read", "write", "none") for value in permissions.values())
+    return permissions in ("read-all", "write-all")
+
+
+def can_write(node):
+    """Whether a workflow or job asks for a write permission, or may."""
+    if "permissions" not in node:
+        return False
+    given = node["permissions"]
+    if not readable_permissions(given):
+        return True
+    return given == "write-all" or isinstance(given, Map) and "write" in given.values()
 
 
 def check_case(node, where, report):
@@ -239,11 +283,11 @@ def check(path, root, report):
 
     on = root.get("on")
     events = [on] if isinstance(on, str) else on
-    if not events or not all(isinstance(e, str) for e in events):
+    if not events or not all(isinstance(e, str) and re.fullmatch("[a-z_]+", e) for e in events):
         report(root.at.get("on", 1), "no readable `on:` triggers")
         events = []
     for event in events:
-        if event.lower() in ("pull_request_target", "workflow_run"):
+        if event in ("pull_request_target", "workflow_run"):
             line = on.at[event] if isinstance(on, Map) else root.at["on"]
             report(line, f"trigger {event} runs with secrets and a write token on outside input")
 
@@ -251,10 +295,12 @@ def check(path, root, report):
         report(root.at.get("permissions", 1), "top-level permissions must be exactly `contents: read`")
 
     release = path.name.lower().startswith("release") or any(
-        can_write(node.get("permissions")) for node in (root, *jobs.values()) if isinstance(node, Map)
+        can_write(node) for node in (root, *jobs.values()) if isinstance(node, Map)
     )
-    if release and any("type=gha" in s.lower() for s in strings(root)):
-        report(1, "release workflow uses the GitHub Actions cache (type=gha)")
+    for line, text in texts(root, 1) if release else ():
+        for cache in CACHE_TEXT:
+            if cache in text.lower():
+                report(line, f"release workflow uses the GitHub Actions cache ({cache})")
 
     for name, job in jobs.items():
         where = f"job {name}"
@@ -264,8 +310,10 @@ def check(path, root, report):
         check_case(job, where, report)
         if not re.fullmatch(r"[1-9][0-9]*", str(job.get("timeout-minutes"))):
             report(jobs.at[name], f"{where}: no timeout-minutes (a whole number)")
+        if "permissions" in job and not readable_permissions(job["permissions"]):
+            report(job.at["permissions"], f"{where}: no readable permissions")
         if "uses" in job:
-            check_uses(job, where, report)
+            check_uses(job, where, release, report)
         steps = job.get("steps", [])
         if not isinstance(steps, list) or not all(isinstance(s, Map) for s in steps):
             report(job.at["steps"], f"{where}: steps is not a list of mappings")
@@ -274,11 +322,14 @@ def check(path, root, report):
             check_step(step, where, release, report)
 
 
-def check_uses(node, where, report):
+def check_uses(node, where, release, report):
     uses = node["uses"]
     if not isinstance(uses, str) or not SHA_PINNED.fullmatch(uses):
         report(node.at["uses"], f"{where}: `uses: {uses}` is not pinned to a 40-hex commit SHA")
-    return str(uses).split("@")[0].lower()
+    action = str(uses).split("@")[0].lower()
+    if release and action not in RELEASE_ACTIONS:
+        report(node.at["uses"], f"{where}: {action} is not an action reviewed for release workflows")
+    return action
 
 
 def check_step(step, where, release, report):
@@ -288,7 +339,7 @@ def check_step(step, where, release, report):
     if "uses" not in step:
         return
     line = step.at["uses"]
-    action = check_uses(step, where, report)
+    action = check_uses(step, where, release, report)
     given = step.get("with") or Map(line)
     if not isinstance(given, Map):
         report(step.at["with"], f"{where}: with is not a mapping")
@@ -298,19 +349,22 @@ def check_step(step, where, release, report):
     if len(inputs) != len(given):
         report(step.at["with"], f"{where}: the same input is given twice")
 
-    if action == "actions/checkout" and inputs.get("persist-credentials") != "false":
+    if f"{action}/".startswith("actions/checkout/") and inputs.get("persist-credentials") != "false":
         report(line, f"{where}: actions/checkout without persist-credentials: false")
     if not release:
         return
-    if "cache" in action:
-        report(line, f"{where}: {action} in a release workflow")
-    if inputs.get("cache", "false") != "false":
-        report(line, f"{where}: {action} with cache: in a release workflow")
+    for name, value in inputs.items():
+        disabled = ("true",) if name.startswith("no-cache") else ("false", "", None)
+        if "cache" in name and value not in disabled:
+            report(line, f"{where}: {action} with {name}: {value} in a release workflow")
     off = CACHES_BY_DEFAULT.get(action)
     if off and inputs.get(off) != "false":
         report(line, f"{where}: {action} without {off}: false in a release workflow")
-    if action == "docker/setup-qemu-action" and not DIGEST_PINNED.fullmatch(str(inputs.get("image"))):
-        report(line, f"{where}: {action} without an image pinned by @sha256 digest")
+    image, pinned = RUNS_IMAGE.get(action, (None, None))
+    if image and not pinned.fullmatch(str(inputs.get(image))):
+        report(line, f"{where}: {action} without {image}: naming only an image pinned by @sha256 digest")
+    if action == "docker/setup-buildx-action" and "append" in inputs:
+        report(line, f"{where}: {action} with append: its nodes can run other images")
 
 
 def setup_error(message):
@@ -334,7 +388,9 @@ for path in files:
         print(f"{path}:{line}: {message}", file=sys.stderr)
 
     try:
-        root = Reader(path.read_text(encoding="utf-8")).document()
+        # newline="": Python would otherwise turn CR into LF before CONTROL runs.
+        with path.open(encoding="utf-8", newline="") as f:
+            root = Reader(f.read()).document()
         if isinstance(root, Map):
             check(path, root, report)
         else:
