@@ -85,6 +85,7 @@ test("[env.production] is pill.link: its custom domain, its origin, its Worker n
     [
       "99:C3:3B:6A:4E:22:79:B9:46:E4:36:10:CA:B8:95:73:25:EA:5A:EA:7B:9A:73:67:47:BD:12:AE:4A:25:4E:A8",
       "93:22:6D:40:A9:A5:21:18:91:4E:73:02:95:D9:D0:43:03:4D:59:00:39:A4:E0:74:7F:A2:5D:24:4F:BF:0F:6F",
+      "EE:90:F9:5A:7E:6C:66:AC:06:C5:E5:E3:01:9E:B5:9F:31:5A:89:2B:8D:39:56:17:87:72:BA:07:43:B3:80:4B",
     ],
   );
   const envs = [...toml.tables.keys(), ...toml.arrays.keys()]
