@@ -476,8 +476,8 @@ export function rewriteLocation(value: string, origin: string | null | undefined
 /**
  * Filters the hub's answer headers: passes only {@link ALLOWED_ANSWER_HEADERS}
  * (reading `x-pill-card-auth` and `x-pill-card-private` first, then dropping
- * them with every other header), never a `content-length` that is not a plain
- * number, nor anything that is not a valid header (a name with odd
+ * them with every other header), of `content-length` only the first that is a
+ * plain number, and never anything that is not a valid header (a name with odd
  * characters, a value with a line break).
  * `set-cookie` passes only as {@link rewriteSetCookie} makes it, at most
  * {@link MAX_CARD_COOKIES} of them, for the card at `cardBase`; `location`
@@ -494,6 +494,7 @@ export function filterAnswerHeaders(
   let marked = false;
   let cookies = 0;
   let located = false;
+  let sized = false;
   for (const [rawName, value] of pairs) {
     if (typeof rawName !== "string" || typeof value !== "string") continue;
     const name = rawName.toLowerCase();
@@ -520,7 +521,14 @@ export function filterAnswerHeaders(
       continue;
     }
     if (name !== "set-cookie" && !ALLOWED_ANSWER_HEADERS.has(name)) continue;
-    if (name === "content-length" && !/^\d+$/.test(value.trim())) continue;
+    if (name === "content-length") {
+      // One length alone, as for downloads and MCP: two would leave the caller to pick.
+      const length = trimWsp(value);
+      if (sized || !/^\d{1,20}$/.test(length)) continue;
+      sized = true;
+      headers.push([name, length]);
+      continue;
+    }
     if (name === "set-cookie") {
       // Only for this card, host-only, and a few: never another hub's card, the relay or the app.
       const cookie = cookies < MAX_CARD_COOKIES ? rewriteSetCookie(value, cardBase) : null;

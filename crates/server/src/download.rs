@@ -361,7 +361,7 @@ mod tests {
             HeaderValue::from_static("default-src *"),
         );
         secure(&mut headers);
-        assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+        assert_eq!(headers[header::CACHE_CONTROL], "private, no-store, no-transform");
         assert_eq!(
             headers[header::CONTENT_SECURITY_POLICY],
             "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"

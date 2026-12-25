@@ -269,6 +269,15 @@ async fn answer(request: CardRequest, seen: Arc<Seen>) {
             ]);
             let _ = reply.respond(200, &head, &body).await;
         }
+        // Not a length at all, then two that disagree.
+        (_, "/assets/two-lengths") => {
+            let head = answer_head(&[
+                ("content-length", "\u{a0}4"),
+                ("Content-Length", " 5\t"),
+                ("content-length", "6"),
+            ]);
+            let _ = reply.respond(200, &head, b"hello").await;
+        }
         (_, "/assets/cut.bin") => {
             let mut reply = reply;
             if reply
@@ -736,6 +745,22 @@ async fn a_card_sets_cookies_only_for_itself() {
         ],
         "no Domain, no wider or other path, no __Host-, at most four"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn of_several_lengths_a_card_goes_out_with_the_first_plain_one() {
+    let relay = relay(card_config()).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let (_seen, _hub) = card_hub(&relay, &identity).await;
+    let url = card_url(&identity, "/assets/two-lengths");
+    let (status, head, body) = http(relay.addr(), "GET", &url, &[], b"").await;
+    assert_eq!((status, body.as_slice()), (200, &b"hello"[..]), "{head}");
+    // HEAD's goes out as it was filtered, with no body to frame.
+    let (_, bare, _) = http(relay.addr(), "HEAD", &url, &[], b"").await;
+    for head in [head, bare] {
+        let lengths: Vec<&str> = head.lines().filter(|l| l.starts_with("content-length:")).collect();
+        assert_eq!(lengths, ["content-length: 5"], "{head}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

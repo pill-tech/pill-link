@@ -1,6 +1,7 @@
 // Declared body lengths on the wire, end to end: this Worker under `wrangler dev` (workerd), a hub driven by hand over
 // its real WebSocket, and curl as the caller. Only workerd shows what a caller gets: it writes its own framing and
-// drops a `Content-Length` it does not trust, which no test in Node sees. Needs `npm ci` and curl; not in `npm test`:
+// drops a `Content-Length` it does not trust, which no test in Node sees. scripts/interop-cf.sh runs it (so CI does);
+// not in `npm test`. By itself, after `npm ci`, with curl:
 //
 //   PILL_LINK_DOWNLOAD_E2E=1 node --experimental-strip-types --no-warnings --test test/download_e2e.test.ts
 //
@@ -141,6 +142,8 @@ before(async () => {
   relay = `http://127.0.0.1:${port}`;
   const args = ["wrangler", "dev", "test/download_e2e_entry.mjs", "--config", "wrangler.test.toml", "--ip", "127.0.0.1", "--port", String(port)];
   args.push("--var", `PILL_LINK_PUBLIC_URL:${relay}`, "--var", "PILL_LINK_MAX_STREAMS:128", "--show-interactive-dev-session=false");
+  // Its own storage: scripts/interop-cf.sh has another relay running in this folder.
+  args.push("--persist-to", join(work, "state"));
   wrangler = spawn("npx", args, {
     cwd: fileURLToPath(new URL("..", import.meta.url)),
     env: { ...process.env, CI: "1", WRANGLER_SEND_METRICS: "false" },
@@ -189,7 +192,7 @@ async function curl(label: string, url: string, extra: string[] = []): Promise<C
   const [status = "", ...lines] = head.trim().split("\r\n");
   const headers = new Map(lines.map((line) => [line.slice(0, line.indexOf(":")).toLowerCase(), line.slice(line.indexOf(":") + 1).trim()]));
   const body = new Uint8Array(await readFile(file).catch(() => Buffer.alloc(0)));
-  const framing = Object.fromEntries(["content-length", "transfer-encoding"].map((name) => [name, headers.get(name) ?? null]));
+  const framing = Object.fromEntries(["content-length", "transfer-encoding", "content-encoding"].map((name) => [name, headers.get(name) ?? null]));
   console.log(
     `E2E ${JSON.stringify({ case: label, curl: `curl ${args.filter((a) => a !== url && a !== file).join(" ")}`, exit, status, ...framing, received: body.length, sha256: sha(body).slice(0, 16), stderr: stderr.trim() })}`,
   );
@@ -238,8 +241,16 @@ test("3. HEAD: the file's length and no body, exit 0", e2e, async () => {
   assert.equal(last("head.zip").method, "HEAD");
 });
 
-/** The body was cut off: curl failed, and never held a whole file. */
-function failed(got: Curled, whole: number): void {
+/**
+ * The body was cut off: curl failed, and never held a whole file. `atOnce`: cut off so soon that the 200 may not have
+ * gone out yet, and then a 500 goes in its place.
+ */
+function failed(got: Curled, whole: number, atOnce = false): void {
+  if (atOnce && / 500/.test(got.status)) {
+    assert.equal(got.exit, 22, "curl -f fails on it");
+    assert.equal(got.body.length, 0);
+    return;
+  }
   assert.match(got.status, / 200/);
   assert.equal(got.headers.get("content-length"), String(whole));
   assert.notEqual(got.exit, 0, "never a truncated file that reads as whole");
@@ -265,13 +276,13 @@ test("5. the hub ends normally (1000), but short: curl fails", e2e, async () => 
       if (wait) await sleep(wait);
       reply.close(1000);
     });
-    failed(await curl(`5 early Close(1000), ${wait} ms after the last byte`, link(name)), MIB);
+    failed(await curl(`5 early Close(1000), ${wait} ms after the last byte`, link(name)), MIB, wait === 0);
   }
   answers.set("nothing.zip", (reply) => {
     reply.head(zip(MIB));
     reply.close(1000);
   });
-  failed(await curl("5 early Close(1000), no byte at all", link("nothing.zip")), MIB);
+  failed(await curl("5 early Close(1000), no byte at all", link("nothing.zip")), MIB, true);
 });
 
 test("6. the hub sends more than it declared: curl fails, and the hub is told 4000", e2e, async () => {
@@ -282,7 +293,7 @@ test("6. the hub sends more than it declared: curl fails, and the hub is told 40
     await reply.body(FILE.subarray(0, 256 * KIB));
     reply.close(1000);
   });
-  failed(await curl("6 overrun", link("over.zip")), declared);
+  failed(await curl("6 overrun", link("over.zip")), declared, true);
   await until("the hub is told", () => last("over.zip").closed !== null);
   assert.deepEqual(last("over.zip").closed, { code: 4000, reason: "download body exceeded content-length" });
 });
@@ -336,7 +347,28 @@ test("a body with no declared length still streams, a range keeps its own, and s
     await reply.body(FILE.subarray(0, 100 * KIB));
     reply.close(1000);
   });
-  failed(await curl("MCP answer cut short", `${relay}/mcp/${hubId}`, ["-X", "POST", "-d", "{}"]), MIB);
+  failed(await curl("MCP answer cut short", `${relay}/mcp/${hubId}`, ["-X", "POST", "-d", "{}"]), MIB, true);
+});
+
+// Cloudflare's edge compresses text, and drops its Content-Length, unless told `no-transform`. That cannot be shown here:
+// the edge's stand-in in `wrangler dev` (Miniflare) compresses by type alone and never reads Cache-Control, so this
+// answer arrives gzipped and unsized whatever the relay says. What can: the edge is told, and compressed or not, a text
+// file arrives whole or fails. The length itself is for a live check: curl --compressed on a deployed relay's .txt.
+test("text for a caller that takes it compressed: no-transform goes out, and it is whole or fails", e2e, async () => {
+  const text = new TextEncoder().encode("a line of a log that compresses well\n".repeat(30_000));
+  for (const [name, sent] of [["whole.txt", text.length], ["cut.txt", 256 * KIB]] as const) {
+    answers.set(name, async (reply) => {
+      reply.head([["content-type", "text/plain; charset=utf-8"], ["content-length", String(text.length)]]);
+      await reply.body(text.subarray(0, sent));
+      await sleep(300);
+      reply.close(1000);
+    });
+    const got = await curl(`text/plain --compressed, ${sent} of ${text.length} bytes`, link(name), ["--compressed"]);
+    assert.match(got.status, / 200/);
+    assert.equal(got.headers.get("cache-control"), "private, no-store, no-transform");
+    if (sent === text.length) assert.deepEqual([got.exit, sha(got.body)], [0, sha(text)], got.stderr);
+    else assert.ok(got.exit !== 0 && got.exit !== 28, `exit ${got.exit}`);
+  }
 });
 
 test("a caller that leaves partway: the hub, still sending or held back, is told (1001)", e2e, async () => {

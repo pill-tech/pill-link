@@ -63,7 +63,7 @@ function assertDownloadHeaders(answer: Response, what: string): void {
   assert.equal(answer.headers.get("x-content-type-options"), "nosniff", what);
   assert.equal(answer.headers.get("referrer-policy"), "no-referrer", what);
   assert.equal(answer.headers.get("x-robots-tag"), "noindex, nofollow", what);
-  assert.equal(answer.headers.get("cache-control"), "private, no-store", what);
+  assert.equal(answer.headers.get("cache-control"), "private, no-store, no-transform", what);
   assert.equal(answer.headers.get("strict-transport-security"), "max-age=31536000; includeSubDomains", what);
   assert.equal(answer.headers.get("x-frame-options"), "DENY", `${what}: never framed`);
 }

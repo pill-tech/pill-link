@@ -488,7 +488,7 @@ counts as `fail`.
 ### Answers
 
 The relay passes on the hub's status and only these headers (any case):
-`content-type`, `content-length` (a plain number), `content-range`,
+`content-type`, `content-length` (the first that is a plain number), `content-range`,
 `accept-ranges`, `content-language`, `content-disposition`, `cache-control`, `etag`, `last-modified`,
 `expires`, `vary`, and `location` and `set-cookie` as rewritten
 below. Everything else is dropped, `x-pill-card-auth` and
@@ -580,6 +580,21 @@ absolute path, or as a full URL on exactly the origin the card is served at
 passes: another card, hub, route or site, a path relative to the page
 (`assets/x`, `./`), a dot segment, a backslash, anything but visible ASCII.
 Of several, the first that passes is the only one kept.
+
+**Body length.** An answer to a card, download or MCP request that declares
+a `content-length` carries exactly that many bytes, or fails:
+
+- past it, the frame that crosses it is not passed on, the caller's body is
+  cut off, and the hub gets `Close` 4000 ("card body exceeded
+  content-length"; `download` or `mcp` for those);
+- short of it when the hub sends `Close` 1000, the caller's body is cut off
+  rather than ended, so a truncated answer never reads as whole. The hub is
+  sent nothing: its stream is over.
+
+A frame that comes once the caller has the whole declared length changes
+nothing for the caller. Without a `content-length` the body is whole at
+`Close` 1000, whatever its length; `HEAD`, `204`, `205` and `304` carry no
+body to count.
 
 **Cookies.** Every hub's cards share one origin, so a hub may only set
 cookies for its own card. With `base` = `/c/<hub_id>/<token>` (as in the
@@ -792,7 +807,8 @@ throughput is about `window / RTT`: 1 MiB at 100 ms is about 10 MiB/s, at
 ```
 
 The hub answers a `CardHead` and streams the file as `Data` frames within
-its credit, then `Close` 1000. A file of gigabytes holds no more than one
+its credit, then `Close` 1000: exactly its `content-length`, when it declares
+one ("Body length" above). A file of gigabytes holds no more than one
 window at the relay at a time: the relay grants credit back only as the
 caller reads.
 
@@ -822,11 +838,13 @@ Content-Security-Policy: sandbox; default-src 'none'; base-uri 'none'; form-acti
 X-Content-Type-Options: nosniff
 Referrer-Policy: no-referrer
 X-Robots-Tag: noindex, nofollow
-Cache-Control: private, no-store
+Cache-Control: private, no-store, no-transform
 X-Frame-Options: DENY
 ```
 
-and HSTS over HTTPS, as every route. Of the hub's head only these pass,
+and HSTS over HTTPS, as every route. `no-transform` keeps whatever stands
+between the relay and the caller (Cloudflare's edge, a proxy) from
+compressing a file, which would cost it its `content-length`. Of the hub's head only these pass,
 the first of each, values of visible ASCII, spaces and tabs only:
 
 - `content-length`: plain digits, at most the download cap (past it: the
@@ -940,7 +958,8 @@ direction.
 The hub's `allow`, `content-language`, `content-length`,
 `mcp-protocol-version`, `mcp-session-id`, `retry-after` and every
 `www-authenticate` pass, with `content-type`; nothing else does (so an answer
-must not be compressed). Every answer, the relay's own included, carries:
+must not be compressed). A body is held to its `content-length` as a card's
+is ("Body length" above). Every answer, the relay's own included, carries:
 
 ```text
 Cache-Control: no-store

@@ -8,7 +8,7 @@
 // and then never on the relay's own host, which answers a 307 there
 // (PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN) or a 404; with none set, on the
 // relay's own origin. Never on the cards origin. Always as an attachment
-// nothing can run: a sandboxing CSP, nosniff, `private, no-store`, a
+// nothing can run: a sandboxing CSP, nosniff, `private, no-store, no-transform`, a
 // non-active Content-Type and an `attachment` disposition, and only the few
 // headers a file transfer needs from the hub.
 
@@ -37,8 +37,11 @@ export const MAX_DOWNLOAD_LIFETIME_SECS = 14_400;
 export const DOWNLOAD_WINDOW = 1024 * 1024;
 /** The CSP on every download answer: nothing loads, runs, submits or frames it. */
 export const DOWNLOAD_CSP = "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
-/** The Cache-Control on every download answer. */
-export const DOWNLOAD_CACHE_CONTROL = "private, no-store";
+/**
+ * The Cache-Control on every download answer: never stored on the way, nor compressed there (`no-transform`), which would
+ * cost it its Content-Length.
+ */
+export const DOWNLOAD_CACHE_CONTROL = "private, no-store, no-transform";
 /** The methods a download takes, as an Allow header. */
 export const DOWNLOAD_ALLOW = "GET, HEAD";
 /** The Content-Type of anything the relay will not pass on as typed. */

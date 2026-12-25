@@ -101,7 +101,11 @@ fn assert_download_headers(head: &str) {
     assert_eq!(header(head, "x-content-type-options"), Some("nosniff"), "{head}");
     assert_eq!(header(head, "referrer-policy"), Some("no-referrer"), "{head}");
     assert_eq!(header(head, "x-robots-tag"), Some("noindex, nofollow"), "{head}");
-    assert_eq!(header(head, "cache-control"), Some("private, no-store"), "{head}");
+    assert_eq!(
+        header(head, "cache-control"),
+        Some("private, no-store, no-transform"),
+        "{head}"
+    );
     assert_eq!(head.matches("cache-control:").count(), 1, "{head}");
     assert_eq!(header(head, "x-frame-options"), Some("deny"), "{head}");
     for stripped in [

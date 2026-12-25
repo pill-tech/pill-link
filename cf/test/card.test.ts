@@ -213,7 +213,10 @@ test("answer headers: framing, relay-set, CORS and x-pill-* are dropped; the aut
   ]);
   assert.equal(filtered.auth, "fail");
   assert.equal(filtered.marked, true);
-  assert.deepEqual(filterAnswerHeaders([["content-length", "12, 13"]], "/c/x/y").headers, []);
+  const lengths = (...values: string[]) => filterAnswerHeaders(values.map((v) => ["Content-Length", v]), "/c/x/y").headers;
+  for (const bad of ["", "12, 13", "-1", "+1", "1.5", "0x10", "\u00a05", "\v5", "1".repeat(21)]) assert.deepEqual(lengths(bad), [], bad);
+  assert.deepEqual(lengths(" 5\t", "6"), [["content-length", "5"]], "the first alone, as the Rust relay");
+  assert.deepEqual(lengths("\u00a04", "5", "5"), [["content-length", "5"]], "the first that is one");
   assert.equal(filterAnswerHeaders([["x-pill-card-auth", "ok"]], "/c/x/y").auth, "ok");
   assert.equal(filterAnswerHeaders([["x-pill-card-auth", "ok"], ["x-pill-card-auth", "fail"]], "/c/x/y").auth, "fail");
   assert.equal(filterAnswerHeaders([["x-pill-card-auth", "maybe"]], "/c/x/y").auth, null);

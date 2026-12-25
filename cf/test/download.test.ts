@@ -284,7 +284,7 @@ test("every answer carries the download security headers, over anything the hub 
   const headers = downloadAnswer([["content-type", "application/zip"], ["cache-control", "public"]]);
   assert.equal(headers.get("content-security-policy"), DOWNLOAD_CSP);
   assert.equal(DOWNLOAD_CSP, "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
-  assert.equal(headers.get("cache-control"), "private, no-store");
+  assert.equal(headers.get("cache-control"), "private, no-store, no-transform");
   assert.equal(headers.get("x-content-type-options"), "nosniff");
   assert.equal(headers.get("referrer-policy"), "no-referrer");
   assert.equal(headers.get("x-robots-tag"), "noindex, nofollow");
@@ -293,7 +293,7 @@ test("every answer carries the download security headers, over anything the hub 
   assert.equal(offline.status, 503);
   assert.equal(offline.headers.get("retry-after"), "30");
   assert.equal(offline.headers.get("content-type"), "text/plain; charset=utf-8");
-  assert.equal(offline.headers.get("cache-control"), "private, no-store");
+  assert.equal(offline.headers.get("cache-control"), "private, no-store, no-transform");
   assert.equal(offline.headers.get("content-security-policy"), DOWNLOAD_CSP);
   const missing = downloadError(404, "not found");
   assert.equal(missing.headers.get("x-robots-tag"), "noindex, nofollow");

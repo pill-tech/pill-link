@@ -204,7 +204,7 @@ function assertDownloadHeaders(answer: Response, what = ""): void {
   assert.equal(answer.headers.get("x-content-type-options"), "nosniff", what);
   assert.equal(answer.headers.get("referrer-policy"), "no-referrer", what);
   assert.equal(answer.headers.get("x-robots-tag"), "noindex, nofollow", what);
-  assert.equal(answer.headers.get("cache-control"), "private, no-store", what);
+  assert.equal(answer.headers.get("cache-control"), "private, no-store, no-transform", what);
 }
 
 const zeroHeld = { toCards: 0, toDevices: 0, live: 0, open: 0 };
@@ -464,7 +464,10 @@ test("a full 2 GiB download fits the hub's fair-use burst", () => {
 
 /** workerd's FixedLengthStream, which Node lacks: errors on a byte too many, or an end too soon. */
 class FakeFixedLengthStream extends TransformStream<Uint8Array, Uint8Array> {
+  /** The length of each one made. */
+  static made: number[] = [];
   constructor(length: number) {
+    FakeFixedLengthStream.made.push(length);
     let left = length;
     super({
       transform(chunk, controller) {
@@ -479,14 +482,19 @@ class FakeFixedLengthStream extends TransformStream<Uint8Array, Uint8Array> {
   }
 }
 
-/** Runs `check` with the body as Node has it, then through a FixedLengthStream, as in workerd. */
-function bothWays(name: string, check: (t: TestContext) => Promise<void>): void {
+/**
+ * Runs `check` with the body as Node has it, then through a FixedLengthStream, as in workerd: one is made for each of
+ * `lengths`, in order, and no other. Without it workerd drops the Content-Length, which nothing else here would notice.
+ */
+function bothWays(name: string, lengths: number[], check: (t: TestContext) => Promise<void>): void {
   test(name, check);
   test(`${name} (through a FixedLengthStream)`, async (t) => {
     const scope = globalThis as { FixedLengthStream?: unknown };
     scope.FixedLengthStream = FakeFixedLengthStream;
+    FakeFixedLengthStream.made = [];
     try {
       await check(t);
+      assert.deepEqual(FakeFixedLengthStream.made, lengths);
     } finally {
       delete scope.FixedLengthStream;
     }
@@ -510,7 +518,7 @@ async function drain(answer: Response): Promise<{ bytes: number; whole: boolean 
 
 const sized = (length: number | string): [string, string][] => [["content-type", "application/zip"], ["content-length", String(length)]];
 
-bothWays("a body of exactly its declared length is whole: many frames, one, or none", async (t) => {
+bothWays("a body of exactly its declared length is whole: many frames, one, or none", [2500, 7], async (t) => {
   const s = setup(t);
   for (const frames of [[1000, 1000, 500], [7], []]) {
     const length = frames.reduce((sum, n) => sum + n, 0);
@@ -525,7 +533,7 @@ bothWays("a body of exactly its declared length is whole: many frames, one, or n
   assert.deepEqual(s.closes(), [], "each ended by the hub alone");
 });
 
-bothWays("a hub that ends normally (1000) short of the declared length: the body fails, and nothing stays held", async (t) => {
+bothWays("a hub that ends normally (1000) short of the declared length: the body fails, and nothing stays held", [1000, 1000, 1000], async (t) => {
   const s = setup(t);
   for (const [read, sent] of [[true, 400], [false, 400], [true, 0]] as const) {
     const { stream, answer } = await opened(s, sized(1000));
@@ -543,7 +551,7 @@ bothWays("a hub that ends normally (1000) short of the declared length: the body
   assert.equal(s.hub.closed, null);
 });
 
-bothWays("a hub that sends past the declared length is cut off (4000), and none of that frame is passed on", async (t) => {
+bothWays("a hub that sends past the declared length is cut off (4000), and none of that frame is passed on", [1000], async (t) => {
   const s = setup(t);
   const { stream, answer } = await opened(s, sized(1000));
   const got = drain(answer);
@@ -556,7 +564,7 @@ bothWays("a hub that sends past the declared length is cut off (4000), and none 
   assert.equal(s.hub.closed, null, "that stream alone");
 });
 
-bothWays("an empty file is whole at once; its stream waits for the hub's Close, and a byte after all is cut off (4000)", async (t) => {
+bothWays("an empty file is whole at once; its stream waits for the hub's Close, and a byte after all is cut off (4000)", [], async (t) => {
   const s = setup(t);
   const { stream, answer } = await opened(s, sized(0));
   assert.equal(answer.headers.get("content-length"), "0");
@@ -572,7 +580,7 @@ bothWays("an empty file is whole at once; its stream waits for the hub's Close, 
   assert.deepEqual(s.held(), zeroHeld);
 });
 
-bothWays("a sized body the hub aborts (1011), or leaves quiet for 30 s, fails", async (t) => {
+bothWays("a sized body the hub aborts (1011), or leaves quiet for 30 s, fails", [1000, 1000], async (t) => {
   const s = setup(t);
   for (const end of ["abort", "idle"]) {
     const { stream, answer } = await opened(s, sized(1000));
@@ -586,7 +594,7 @@ bothWays("a sized body the hub aborts (1011), or leaves quiet for 30 s, fails", 
   }
 });
 
-bothWays("a caller that leaves a sized body: the hub is told 1001, and nothing stays held", async (t) => {
+bothWays("a caller that leaves a sized body: the hub is told 1001, and nothing stays held", [5000], async (t) => {
   const s = setup(t);
   const { stream, answer } = await opened(s, sized(5000));
   const reader = answer.body!.getReader();
@@ -599,7 +607,7 @@ bothWays("a caller that leaves a sized body: the hub is told 1001, and nothing s
   assert.deepEqual(s.held(), zeroHeld);
 });
 
-bothWays("a card is held to its declared length too; one that declares two lengths, or none, streams as it comes", async (t) => {
+bothWays("a card is held to its declared length too, the first of several; one that declares none streams as it comes", [10, 5, 5], async (t) => {
   const s = setup(t, { cards: true });
   const ask = async (headers: [string, string][]) => {
     const pending = s.askCard();
@@ -612,13 +620,20 @@ bothWays("a card is held to its declared length too; one that declares two lengt
   const got = drain(short.answer);
   await s.send({ kind: "close", stream: short.stream, code: 1000, reason: "" });
   assert.deepEqual(await got, { bytes: 0, whole: false });
-  for (const headers of [[["content-length", "5"], ["content-length", "6"]], []] as [string, string][][]) {
-    const { stream, answer } = await ask(headers);
+  const two: [string, string][] = [["content-length", "5"], ["content-length", "6"]];
+  for (const [headers, length, bytes] of [[two, "5", 5], [[], null, 6]] as const) {
+    const { stream, answer } = await ask([...headers]);
+    assert.equal(answer.headers.get("content-length"), length);
     const all = drain(answer);
-    await s.send({ kind: "data", stream, payload: new Uint8Array(6) });
+    await s.send({ kind: "data", stream, payload: new Uint8Array(bytes) });
     await s.send({ kind: "close", stream, code: 1000, reason: "" });
-    assert.deepEqual(await all, { bytes: 6, whole: true });
+    assert.deepEqual(await all, { bytes, whole: true });
   }
+  const over = await ask(two);
+  const cut = drain(over.answer);
+  await s.send({ kind: "data", stream: over.stream, payload: new Uint8Array(6) });
+  assert.deepEqual(s.closes(), [{ kind: "close", stream: over.stream, code: 4000, reason: "card body exceeded content-length" }]);
+  assert.deepEqual(await cut, { bytes: 0, whole: false });
   assert.deepEqual(s.held(), zeroHeld);
 });
 

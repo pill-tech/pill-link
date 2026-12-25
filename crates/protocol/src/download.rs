@@ -6,7 +6,7 @@
 //! pulling an `.ipa`). It is served on the relay's downloads origin when it
 //! has one, else on its own, never on the cards origin, and always as an
 //! attachment that nothing can run: the
-//! relay forces [`DOWNLOAD_CSP`], `nosniff`, `private, no-store`, a
+//! relay forces [`DOWNLOAD_CSP`], `nosniff`, `private, no-store, no-transform`, a
 //! non-active `Content-Type` ([`download_content_type`]) and an
 //! `attachment` disposition ([`download_content_disposition`]), and passes
 //! on only the few headers a file transfer needs
@@ -53,8 +53,9 @@ pub const DOWNLOAD_WINDOW: u32 = 1024 * 1024;
 pub const DOWNLOAD_CSP: &str =
     "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 /// The `Cache-Control` on every download answer: a one-shot link is never
-/// stored on the way.
-pub const DOWNLOAD_CACHE_CONTROL: &str = "private, no-store";
+/// stored on the way, nor compressed there (`no-transform`), which would
+/// cost it its `Content-Length`.
+pub const DOWNLOAD_CACHE_CONTROL: &str = "private, no-store, no-transform";
 /// The methods a download takes, as an `Allow` header.
 pub const DOWNLOAD_ALLOW: &str = "GET, HEAD";
 /// The `Content-Type` of anything the relay will not pass on as typed.

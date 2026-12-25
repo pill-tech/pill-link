@@ -348,11 +348,9 @@ pub(crate) async fn card(
     let out = response.headers_mut();
     let mut cookies = 0;
     let mut located = false;
+    let mut sized = false;
     for (name, value) in &answer.headers {
         if !response_header_allowed(name) {
-            continue;
-        }
-        if name.eq_ignore_ascii_case("content-length") && !is_plain_length(value.trim()) {
             continue;
         }
         let is_cookie = name.eq_ignore_ascii_case("set-cookie");
@@ -372,6 +370,15 @@ pub(crate) async fn card(
             let Some(to) = to else { continue };
             located = true;
             to
+        } else if name.eq_ignore_ascii_case("content-length") {
+            // One length alone, the one the body is held to
+            // ([`declared_length`]).
+            let length = value.trim_matches([' ', '\t']);
+            if sized || !is_plain_length(length) {
+                continue;
+            }
+            sized = true;
+            length.to_owned()
         } else {
             value.clone()
         };

@@ -2,7 +2,9 @@
 # The Cloudflare relay (cf/) end to end, locally in workerd: starts
 # `wrangler dev`, connects a real Rust echo hub, then runs the TypeScript
 # client's live tests (web/test/live.test.ts) and the relay's own
-# (cf/test/live.test.ts) against it. Needs `npm ci` in cf/ and web/ first.
+# (cf/test/live.test.ts) against it, then the downloads' own
+# (cf/test/download_e2e.test.ts: curl, and a `wrangler dev` it starts itself).
+# Needs curl, and `npm ci` in cf/ and web/ first.
 # PILL_LINK_LIVE_SLOW=1 adds the slower tests (idle hub, hibernation round trip).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -65,6 +67,8 @@ echo "== web/test/live.test.ts against the Cloudflare relay"
 node --experimental-strip-types --no-warnings --test web/test/live.test.ts || status=$?
 echo "== cf/test/live.test.ts"
 node --experimental-strip-types --no-warnings --test --test-force-exit cf/test/live.test.ts || status=$?
+echo "== cf/test/download_e2e.test.ts"
+PILL_LINK_DOWNLOAD_E2E=1 node --experimental-strip-types --no-warnings --test --test-force-exit cf/test/download_e2e.test.ts || status=$?
 
 if [ "$status" != 0 ]; then
   echo "--- wrangler log (tail)" >&2
