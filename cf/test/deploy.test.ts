@@ -12,6 +12,7 @@ import { test } from "node:test";
 
 import { downloadsOrigin, downloadsRedirectRelayOrigin } from "../src/download.ts";
 import { redirectBase } from "../src/http.ts";
+import { mcpAuthorizeOrigin } from "../src/mcp.ts";
 import { androidFingerprints } from "../src/well_known.ts";
 
 type Table = Map<string, string>;
@@ -99,7 +100,7 @@ test("[env.production] repeats every binding the top level has", () => {
   );
   assert.deepEqual(normal(toml.arrays.get("durable_objects.bindings")), [{ name: '"HUB_RELAY"', class_name: '"HubRelay"' }]);
   assert.deepEqual(normal(toml.arrays.get("env.production.ratelimits")), normal(toml.arrays.get("ratelimits")));
-  assert.equal(toml.arrays.get("ratelimits")?.length, 9);
+  assert.equal(toml.arrays.get("ratelimits")?.length, 10);
   assert.ok(
     normal(toml.arrays.get("env.production.ratelimits")).some(
       (r) => r.name === '"PUSH_LIMITER"' && r.namespace_id === '"7105"' && r.simple === "{limit=120,period=60}",
@@ -143,14 +144,31 @@ test("CARD_LIMITER is bound in both deployments: 60 a minute, namespace 7107", (
   }
 });
 
-test("MCP_LIMITER is bound in both deployments, in a namespace apart from every other", () => {
+test("both MCP limiters are bound in both deployments: 300 a minute per hub in 7109, 3,000 per address in 7110", () => {
   for (const key of ["ratelimits", "env.production.ratelimits"]) {
     const limiters = normal(toml.arrays.get(key));
-    const mcp = limiters.find((r) => r.name === '"MCP_LIMITER"');
-    assert.ok(mcp, `${key}: MCP_LIMITER is bound`);
-    assert.equal(mcp.simple, "{limit=300,period=60}", key);
-    assert.equal(limiters.filter((r) => r.namespace_id === mcp.namespace_id).length, 1, key);
+    for (const [name, namespace, limit] of [
+      ["MCP_LIMITER", "7109", 300],
+      ["MCP_ADDRESS_LIMITER", "7110", 3000],
+    ]) {
+      const bound = limiters.find((r) => r.name === `"${name}"`);
+      assert.deepEqual(bound, { name: `"${name}"`, namespace_id: `"${namespace}"`, simple: `{limit=${limit},period=60}` }, key);
+    }
+    assert.equal(new Set(limiters.map((r) => r.namespace_id)).size, limiters.length, `${key}: namespace ids are unique`);
   }
+});
+
+// Green at each step of the checklist in wrangler.toml: neither, the route alone, then the origin too.
+test("hubs' authorization pages are never on pill.link: off until auth.pillusercontent.com is routed and set", () => {
+  for (const table of ["vars", "env.production.vars"]) {
+    assert.equal(toml.tables.get(table)?.has("PILL_LINK_MCP_AUTHORIZE_ALLOW_RELAY_ORIGIN"), false, table);
+  }
+  assert.equal(varsOf("vars").PILL_LINK_MCP_AUTHORIZE_ORIGIN, undefined, "self-hosted relays: off by default");
+  const origin = prodSetting("PILL_LINK_MCP_AUTHORIZE_ORIGIN");
+  assert.equal(origin?.value, "https://auth.pillusercontent.com");
+  const vars = { ...varsOf("env.production.vars"), PILL_LINK_MCP_AUTHORIZE_ORIGIN: origin.value };
+  assert.equal(mcpAuthorizeOrigin(vars), origin.value, "the Worker accepts it beside every other setting");
+  if (origin.on) assert.ok(prod!.get("routes")!.includes('"auth.pillusercontent.com"'), "routed before it is set");
 });
 
 test("a PILL_LINK_CARDS_ORIGIN set in either deployment is a usable origin", () => {

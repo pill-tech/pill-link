@@ -5,13 +5,17 @@
 // CardHead / Data). Pure: no Workers-only imports, so cf/test runs it in Node.
 // As crates/protocol/src/mcp.rs, byte for byte.
 //
+// The authorization page, the one route a person sees, has an origin of its own
+// (PILL_LINK_MCP_AUTHORIZE_ORIGIN), as cards and downloads do; with none, it is
+// off unless the relay opts in to serving it on its own.
+//
 // Not end-to-end encrypted: the caller's Authorization and both bodies pass
 // through in the clear, as through any HTTPS proxy. They are held only while
 // they are passed on: never checked, stored, counted or logged here.
 
-import { isHubId } from "./auth.ts";
+import { canonicalOrigin, isHubId } from "./auth.ts";
 import { isAssetSegment, isCspOrigin } from "./card.ts";
-import { DOWNLOAD_CSP, downloadContentType, isPlainValue } from "./download.ts";
+import { DOWNLOAD_CSP, type DownloadsGateEnv, downloadContentType, isPlainValue, originApart } from "./download.ts";
 import { MAX_CARD_BODY } from "./frame.ts";
 import { json } from "./http.ts";
 
@@ -29,6 +33,12 @@ export const MAX_MCP_QUERY = 8192;
 export const MCP_HEAD_TIMEOUT_MS = 60_000;
 /** Request bodies past MAX_CARD_BODY on their way to one hub at once; past it, 503 busy. */
 export const MAX_MCP_UPLOADS = 8;
+/** Of those, from one address (IPv4, or IPv6 /64; twice that per /56 and four times per /48); past it, 429. */
+export const MAX_MCP_UPLOADS_PER_ADDRESS = 2;
+/** How long the part of a body that CardOpen takes may take to arrive in all, however steadily it trickles (408). */
+export const MCP_OPENING_TIMEOUT_MS = 30_000;
+/** How long the rest of it may take in all (408). */
+export const MCP_UPLOAD_TIMEOUT_MS = 60_000;
 const MAX_MCP_SEGMENTS = 16;
 
 /** The head's `path` of the endpoint itself; everything under it is `/mcp/…`. Disjoint from card and download subpaths. */
@@ -112,6 +122,39 @@ export function parseMcpPath(path: string): McpTarget | null {
   return { hubId, path: below, route: below === MCP_AUTHORIZE ? "authorize" : "endpoint" };
 }
 
+/** What decides where this relay serves hubs' authorization pages. */
+export interface McpAuthorizeGateEnv extends DownloadsGateEnv {
+  PILL_LINK_MCP_AUTHORIZE_ORIGIN?: string;
+  PILL_LINK_MCP_AUTHORIZE_ALLOW_RELAY_ORIGIN?: string;
+}
+
+/**
+ * The origin authorization pages are served at (`PILL_LINK_MCP_AUTHORIZE_ORIGIN`), or null when unset or unusable
+ * ({@link originApart}): one on the hostname of the relay's configured public URL, the Pill app, the secret form, the
+ * cards origin or the downloads origin is. The Rust relay refuses those at start; here they fail closed
+ * ({@link mcpAuthorizeOnRelay}): no host serves one.
+ */
+export function mcpAuthorizeOrigin(env: McpAuthorizeGateEnv): string | null {
+  return originApart(env.PILL_LINK_MCP_AUTHORIZE_ORIGIN, [
+    env.PILL_LINK_PUBLIC_URL,
+    env.PILL_LINK_APP_URL,
+    env.PILL_LINK_SECRETS_URL,
+    env.PILL_LINK_CARDS_ORIGIN,
+    env.PILL_LINK_DOWNLOADS_ORIGIN,
+  ]);
+}
+
+/**
+ * Whether the relay's own host serves authorization pages: only with no origin set for them, usable or not, and the
+ * opt-in (`PILL_LINK_MCP_AUTHORIZE_ALLOW_RELAY_ORIGIN` = `1` or `true`). A hosted relay never shows a hub's page on the
+ * domain its pairing links use by accident.
+ */
+export function mcpAuthorizeOnRelay(env: McpAuthorizeGateEnv): boolean {
+  if ((env.PILL_LINK_MCP_AUTHORIZE_ORIGIN?.trim() ?? "") !== "") return false;
+  const optIn = env.PILL_LINK_MCP_AUTHORIZE_ALLOW_RELAY_ORIGIN?.trim().toLowerCase();
+  return optIn === "1" || optIn === "true";
+}
+
 const METHODS: Record<McpRoute, readonly string[]> = {
   endpoint: ["GET", "POST", "DELETE"],
   authorize: ["GET", "POST"],
@@ -139,17 +182,27 @@ export function mcpAllow(route: McpRoute): string {
   return [...METHODS[route], ...(cors(route) ? ["OPTIONS"] : [])].join(", ");
 }
 
+/** What the relay answers instead of asking the hub. */
+export interface McpRefusal {
+  status: number;
+  error: string;
+}
+
 /**
- * The request headers passed to the hub, or null when one is over `maxValue` bytes: a credential quietly dropped would
- * only read as a wrong one.
+ * The request headers passed to the hub, or a refusal: 415 for an encoded body (the hub is never told of an encoding), 431
+ * for a header over `maxValue` bytes, 400 for a credential that is not plain ASCII. One quietly dropped would only read
+ * as a wrong one.
  */
-export function mcpRequestHeaders(headers: Headers, maxValue: number): [string, string][] | null {
+export function mcpRequestHeaders(headers: Headers, maxValue: number): [string, string][] | McpRefusal {
+  const encoding = headers.get("content-encoding")?.trim().toLowerCase() ?? "";
+  if (encoding !== "" && encoding !== "identity") return { status: 415, error: "encoded request bodies are not supported" };
   const out: [string, string][] = [];
   for (const name of MCP_REQUEST_HEADERS) {
     const value = headers.get(name);
     if (value === null) continue;
-    if (new TextEncoder().encode(value).length > maxValue) return null;
+    if (new TextEncoder().encode(value).length > maxValue) return { status: 431, error: "request headers too large" };
     if (isPlainValue(value)) out.push([name, value]);
+    else if (name === "authorization") return { status: 400, error: "malformed Authorization header" };
   }
   return out;
 }
@@ -212,10 +265,23 @@ export function mcpOpening(total: number): number {
 }
 
 /**
- * Reads what CardOpen takes of a body of `declared` bytes (null: not said). One longer than that must have said its
- * length (411): the hub is told it before the rest is here. Or the status and words to refuse it with.
+ * Reads what CardOpen takes of a body of `declared` bytes (null: not said), within {@link MCP_OPENING_TIMEOUT_MS}. One
+ * longer than that must have said its length (411): the hub is told it before the rest is here. A refusal lets go of the
+ * body.
  */
-export async function openMcpBody(pieces: Pieces, declared: number | null): Promise<OpenedBody | { status: number; error: string }> {
+export async function openMcpBody(pieces: Pieces, declared: number | null): Promise<OpenedBody | McpRefusal> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const late = new Promise<McpRefusal>((resolve) => {
+    timer = setTimeout(() => resolve({ status: 408, error: "the request body took too long" }), MCP_OPENING_TIMEOUT_MS);
+  });
+  const opened = await Promise.race([readOpening(pieces, declared), late]).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+  });
+  if ("error" in opened) pieces.cancel();
+  return opened;
+}
+
+async function readOpening(pieces: Pieces, declared: number | null): Promise<OpenedBody | McpRefusal> {
   if (declared !== null && declared > MAX_MCP_BODY) return { status: 413, error: "request body too large" };
   const want = declared === null ? MAX_CARD_BODY + 1 : mcpOpening(declared);
   const opening = await pieces.take(want);
@@ -267,18 +333,17 @@ export function mcpBodyLength(headers: readonly (readonly [string, string])[]): 
 // ------------------------------------------------------------ answers
 
 /**
- * The CSP on an MCP answer. Nothing a hub sends here may load, run or be framed: these are answers for programs, on the
- * origin every pairing link uses. The authorization page alone may be styled, show inline images and post a form back
- * under its hub's own `/mcp/{hub_id}/oauth/`. No script runs in it (`default-src 'none'`); `allow-scripts` is there
- * because a sandbox without it also ignores `<meta http-equiv="refresh">`, which the page polls with. The sandbox gives
- * it an opaque origin.
+ * The CSP on an MCP answer. Nothing a hub sends here may load, run or be framed: these are answers for programs. The
+ * authorization page alone (served at `origin`) may be styled, show inline images and post a form back to itself. No
+ * script runs in it (`default-src 'none'`); `allow-scripts` is there because a sandbox without it also ignores
+ * `<meta http-equiv="refresh">`, which the page polls with. The sandbox gives it an opaque origin.
  */
 export function mcpCsp(route: McpRoute, origin: string, hubId: string): string {
   if (route !== "authorize" || !isCspOrigin(origin) || !isHubId(hubId)) return DOWNLOAD_CSP;
   return (
     "sandbox allow-forms allow-scripts allow-top-navigation-to-custom-protocols; default-src 'none'; " +
     "style-src 'unsafe-inline'; img-src data:; base-uri 'none'; " +
-    `form-action ${origin}${MCP_PREFIX}${hubId}/oauth/; frame-ancestors 'none'`
+    `form-action ${origin}${MCP_PREFIX}${hubId}/oauth/authorize; frame-ancestors 'none'`
   );
 }
 
@@ -289,39 +354,69 @@ export function mcpContentType(route: McpRoute, value: string): string {
   return downloadContentType(value);
 }
 
-/** The schemes an authorization page may never send a browser to. */
-const REFUSED_SCHEMES = ["about", "blob", "data", "file", "filesystem", "javascript", "vbscript", "view-source"];
+/**
+ * The schemes an authorization page may never send a browser to: those that run or read something in it, and handlers of
+ * the system's own that are known to. An app's own callback scheme is any other.
+ */
+const REFUSED_SCHEMES: readonly string[] = [
+  "about",
+  "blob",
+  "chrome",
+  "chrome-extension",
+  "data",
+  "edge",
+  "file",
+  "filesystem",
+  "ftp",
+  "intent",
+  "jar",
+  "javascript",
+  "livescript",
+  "mocha",
+  "moz-extension",
+  "ms-appinstaller",
+  "ms-msdt",
+  "safari-extension",
+  "search-ms",
+  "smb",
+  "vbscript",
+  "view-source",
+  "ws",
+  "wss",
+];
 
-/** The host of what follows an `http(s)://`: null with user info, or none. */
-function plainHost(rest: string): string | null {
-  const authority = rest.split(/[/?#]/, 1)[0]!;
-  if (authority.includes("@")) return null;
-  const bracket = authority.startsWith("[") ? authority.indexOf("]") : -1;
-  return (bracket >= 0 ? authority.slice(0, bracket + 1) : authority.split(":", 1)[0]!) || null;
+/** A canonical origin without its host's trailing dot (`host.` is `host`, fully qualified). */
+function undotted(origin: string): string {
+  return origin.replace(/\.(?=:\d+$|$)/, "");
+}
+
+/** `to` (a path, a query, a fragment) when it is the authorization page of `hubId` itself. */
+function ownPage(to: string, hubId: string): string | null {
+  const own = parseMcpPath(to.split(/[?#]/, 1)[0]!);
+  return own?.route === "authorize" && own.hubId === hubId ? to : null;
 }
 
 /**
- * A hub's `location` on its authorization page, or null when it is dropped. OAuth sends the browser back to the client,
- * so it may leave the relay: to an `https:` URL, `http:` on this machine, or an app's own scheme. On the relay itself,
- * only below the hub's own `/mcp/{hub_id}` (as an absolute path, or on `origin`, going out as the path alone). Visible
- * ASCII only, no backslash, no user info. No other route may redirect.
+ * A hub's `location` on its authorization page, served at `origin`, or null when it is dropped. OAuth sends the browser
+ * back to the client, so it may leave the relay: to an `https:` URL, `http:` on this machine, or an app's own scheme. On
+ * `origin` itself, however it is written, only to the same page (as an absolute path, or a full URL, going out as the path
+ * alone). Visible ASCII only, no backslash, no user info. No other route may redirect.
  */
 export function mcpLocation(raw: string, origin: string, hubId: string): string | null {
-  const value = raw.replace(/^[ \t]+|[ \t]+$/g, "");
-  if (!/^[\x21-\x7e]+$/.test(value) || value.includes("\\")) return null;
-  const to = value.startsWith(`${origin}/`) ? value.slice(origin.length) : value;
-  if (to.startsWith("/")) {
-    const own = parseMcpPath(to.split(/[?#]/, 1)[0]!);
-    return own?.hubId === hubId && own.route !== "discovery" ? to : null;
-  }
-  const colon = to.indexOf(":");
-  const scheme = to.slice(0, Math.max(0, colon)).toLowerCase();
-  if (!/^[a-z][a-z0-9+.-]*$/.test(scheme)) return null;
+  const to = raw.replace(/^[ \t]+|[ \t]+$/g, "");
+  if (!/^[\x21-\x7e]+$/.test(to) || to.includes("\\")) return null;
+  if (to.startsWith("/")) return ownPage(to, hubId);
+  const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(to)?.[1]!.toLowerCase();
+  if (scheme === undefined) return null;
   if (scheme !== "https" && scheme !== "http") return REFUSED_SCHEMES.includes(scheme) ? null : to;
-  if (!to.startsWith("//", colon + 1)) return null;
-  const host = plainHost(to.slice(colon + 3))?.toLowerCase();
-  if (host === undefined) return null;
-  return scheme === "https" || ["localhost", "127.0.0.1", "[::1]"].includes(host) ? to : null;
+  // Null for user info, no host, and a host a browser would decode first (`pill%2elink`).
+  const at = canonicalOrigin(to);
+  if (at === null) return null;
+  if (undotted(at) === undotted(origin)) {
+    const rest = to.slice(scheme.length + "://".length);
+    return ownPage(rest.slice(Math.max(0, rest.search(/[/?#]|$/))), hubId);
+  }
+  return scheme === "https" || /^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/.test(at) ? to : null;
 }
 
 /**
@@ -402,6 +497,11 @@ export function mcpPreflight(route: McpRoute): Response | null {
 /** No hub with that id is connected, or it takes no MCP requests: 503, try again in 30 s. */
 export function mcpOffline(route: McpRoute): Response {
   return mcpError(route, 503, "this Pill Hub is offline; try again shortly", { "Retry-After": "30" });
+}
+
+/** This address already has {@link MAX_MCP_UPLOADS_PER_ADDRESS} long bodies on their way to the hub. */
+export function mcpTooManyUploads(route: McpRoute): Response {
+  return mcpError(route, 429, "too many large requests at once from this address", { "Retry-After": "30" });
 }
 
 /** The hub is at one of its caps: 503 busy, try again in 30 s. */

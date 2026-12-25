@@ -114,9 +114,12 @@ pub struct Config {
     /// before the hub id is read.
     pub rate_card: Rate,
     /// MCP requests (`/mcp/{hub_id}`, its OAuth and discovery routes) from
-    /// one address, counted before the hub id is read. More than cards get:
-    /// a hosted agent makes many calls, all from its provider's addresses.
+    /// one address to one hub. Per hub, because a hosted agent's many users
+    /// all call from its provider's few addresses.
     pub rate_mcp: Rate,
+    /// The same from one address to every hub, counted before the hub id is
+    /// read. From the environment, ten times `rate_mcp` unless set.
+    pub rate_mcp_address: Rate,
     /// Cards open to one hub at once (past it: 503 busy).
     pub max_cards_per_hub: usize,
     /// Bytes one hub's cards may hold at the relay (requests on their way
@@ -130,6 +133,9 @@ pub struct Config {
     /// How long the hub has to send an MCP answer's head, once it has the
     /// whole request.
     pub mcp_head_timeout: Duration,
+    /// How long the part of an MCP request's body past its first 64 KiB may
+    /// take in all, however steadily it trickles.
+    pub mcp_upload_timeout: Duration,
     /// How long a card's body may carry nothing from the hub.
     pub card_idle_timeout: Duration,
     /// How long a card's caller may read nothing of a waiting body.
@@ -194,6 +200,18 @@ pub struct Config {
     /// for links handed out before it was set. Off by default: a 404. Either
     /// way the hub is never asked.
     pub downloads_redirect_relay_origin: bool,
+    /// The origin hubs' OAuth authorization pages
+    /// (`/mcp/{hub_id}/oauth/authorize`) are served on
+    /// (`https://auth.example.com`), on a host of its own, as
+    /// `downloads_origin`'s. When set, that origin answers nothing but those
+    /// and `/healthz`, and they are a 404 on any other. When unset, they are
+    /// off (404), unless `mcp_authorize_allow_relay_origin`.
+    pub mcp_authorize_origin: Option<String>,
+    /// With no authorize origin set, serves authorization pages on the
+    /// relay's own origin (`PILL_LINK_MCP_AUTHORIZE_ALLOW_RELAY_ORIGIN`),
+    /// always sandboxed. Off by default: any hub's page would appear on the
+    /// origin every pairing link uses.
+    pub mcp_authorize_allow_relay_origin: bool,
     /// This relay's public origin, such as `https://pill.link`. Hubs sign
     /// it into their proof of key, so a proof made for one relay is no good
     /// at another; it is also used for the links the relay hands out.
@@ -242,11 +260,13 @@ impl Default for Config {
             rate_push_unconnected: Rate::new(30, 30),
             rate_card: Rate::new(60, 60),
             rate_mcp: Rate::new(300, 300),
+            rate_mcp_address: Rate::new(3000, 3000),
             max_cards_per_hub: 64,
             card_buffer_per_hub: 2 * 1024 * 1024,
             card_buffer_budget: 16 * 1024 * 1024,
             card_head_timeout: Duration::from_millis(pill_link_protocol::card::CARD_HEAD_TIMEOUT_MS),
             mcp_head_timeout: Duration::from_millis(pill_link_protocol::mcp::MCP_HEAD_TIMEOUT_MS),
+            mcp_upload_timeout: Duration::from_millis(pill_link_protocol::mcp::MCP_UPLOAD_TIMEOUT_MS),
             card_idle_timeout: Duration::from_millis(pill_link_protocol::card::CARD_IDLE_TIMEOUT_MS),
             card_drain_timeout: Duration::from_millis(pill_link_protocol::card::CARD_DRAIN_TIMEOUT_MS),
             card_lifetime: Duration::from_millis(pill_link_protocol::card::CARD_LIFETIME_MS),
@@ -262,6 +282,8 @@ impl Default for Config {
             cards_allow_relay_origin: false,
             downloads_origin: None,
             downloads_redirect_relay_origin: false,
+            mcp_authorize_origin: None,
+            mcp_authorize_allow_relay_origin: false,
             public_url: None,
             shutdown_grace: Duration::from_secs(10),
             hsts_include_subdomains: false,
@@ -301,6 +323,12 @@ impl fmt::Debug for Config {
             .field("downloads_redirect_relay_origin", &self.downloads_redirect_relay_origin)
             .field("rate_card", &self.rate_card)
             .field("rate_mcp", &self.rate_mcp)
+            .field("rate_mcp_address", &self.rate_mcp_address)
+            .field("mcp_authorize_origin", &self.mcp_authorize_origin)
+            .field(
+                "mcp_authorize_allow_relay_origin",
+                &self.mcp_authorize_allow_relay_origin,
+            )
             .field("max_download_bytes", &self.max_download_bytes)
             .field("public_url", &self.public_url)
             .field("hsts_include_subdomains", &self.hsts_include_subdomains)
@@ -388,6 +416,19 @@ impl Config {
                     burst.parse().map_err(|_| format!("{name}: bad burst"))?
                 };
                 *into = Rate::new(per, burst);
+            }
+            Ok(())
+        }
+
+        fn switch(name: &str, value: Option<String>, into: &mut bool) -> Result<(), String> {
+            // On for exactly what turns it on at the Worker; anything unclear
+            // is refused rather than taken for off.
+            if let Some(value) = value {
+                *into = match value.to_ascii_lowercase().as_str() {
+                    "1" | "true" => true,
+                    "0" | "false" => false,
+                    _ => return Err(format!("{name}: expected 1 or 0, got {value:?}")),
+                };
             }
             Ok(())
         }
@@ -522,6 +563,13 @@ impl Config {
         )?;
         rate("PILL_LINK_RATE_CARD", get("PILL_LINK_RATE_CARD"), &mut c.rate_card)?;
         rate("PILL_LINK_RATE_MCP", get("PILL_LINK_RATE_MCP"), &mut c.rate_mcp)?;
+        let ten = |n: u32| n.saturating_mul(10).min(MAX_RATE);
+        c.rate_mcp_address = Rate::new(ten(c.rate_mcp.per_minute), ten(c.rate_mcp.burst));
+        rate(
+            "PILL_LINK_RATE_MCP_ADDRESS",
+            get("PILL_LINK_RATE_MCP_ADDRESS"),
+            &mut c.rate_mcp_address,
+        )?;
         num(
             "PILL_LINK_MAX_DOWNLOAD_BYTES",
             get("PILL_LINK_MAX_DOWNLOAD_BYTES"),
@@ -557,33 +605,23 @@ impl Config {
         c.app_url = get("PILL_LINK_APP_URL").map(|u| u.trim_end_matches('/').to_owned());
         c.secrets_url = get("PILL_LINK_SECRETS_URL").map(|u| u.trim_end_matches('/').to_owned());
         c.cards_origin = get("PILL_LINK_CARDS_ORIGIN").map(|u| u.trim_end_matches('/').to_owned());
-        if let Some(value) = get("PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN") {
-            // On for exactly what turns it on at the Worker; anything unclear
-            // is refused rather than taken for off.
-            c.cards_allow_relay_origin = match value.to_ascii_lowercase().as_str() {
-                "1" | "true" => true,
-                "0" | "false" => false,
-                _ => {
-                    return Err(format!(
-                        "PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN: expected 1 or 0, got {value:?}"
-                    ));
-                }
-            };
-        }
+        switch(
+            "PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN",
+            get("PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN"),
+            &mut c.cards_allow_relay_origin,
+        )?;
         c.downloads_origin = get("PILL_LINK_DOWNLOADS_ORIGIN").map(|u| u.trim_end_matches('/').to_owned());
-        if let Some(value) = get("PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN") {
-            // On for exactly what turns it on at the Worker; anything unclear
-            // is refused rather than taken for off.
-            c.downloads_redirect_relay_origin = match value.to_ascii_lowercase().as_str() {
-                "1" | "true" => true,
-                "0" | "false" => false,
-                _ => {
-                    return Err(format!(
-                        "PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN: expected 1 or 0, got {value:?}"
-                    ));
-                }
-            };
-        }
+        switch(
+            "PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN",
+            get("PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN"),
+            &mut c.downloads_redirect_relay_origin,
+        )?;
+        c.mcp_authorize_origin = get("PILL_LINK_MCP_AUTHORIZE_ORIGIN").map(|u| u.trim_end_matches('/').to_owned());
+        switch(
+            "PILL_LINK_MCP_AUTHORIZE_ALLOW_RELAY_ORIGIN",
+            get("PILL_LINK_MCP_AUTHORIZE_ALLOW_RELAY_ORIGIN"),
+            &mut c.mcp_authorize_allow_relay_origin,
+        )?;
         c.public_url = get("PILL_LINK_PUBLIC_URL").map(|u| u.trim_end_matches('/').to_owned());
         if let Some(value) = get("PILL_LINK_HSTS_INCLUDE_SUBDOMAINS") {
             c.hsts_include_subdomains = match value.to_ascii_lowercase().as_str() {
@@ -652,6 +690,7 @@ impl Config {
             ("header_read_timeout", self.header_read_timeout),
             ("card_head_timeout", self.card_head_timeout),
             ("mcp_head_timeout", self.mcp_head_timeout),
+            ("mcp_upload_timeout", self.mcp_upload_timeout),
             ("card_idle_timeout", self.card_idle_timeout),
             ("card_drain_timeout", self.card_drain_timeout),
             ("card_lifetime", self.card_lifetime),
@@ -673,6 +712,7 @@ impl Config {
             ("rate_push_unconnected", self.rate_push_unconnected),
             ("rate_card", self.rate_card),
             ("rate_mcp", self.rate_mcp),
+            ("rate_mcp_address", self.rate_mcp_address),
         ] {
             if rate.per_minute > MAX_RATE || rate.burst > MAX_RATE {
                 return Err(format!("{name} must be at most {MAX_RATE} a minute and in bursts"));
@@ -745,30 +785,42 @@ impl Config {
                 return Err("PILL_LINK_CARDS_ORIGIN must not be the Pill app's origin".into());
             }
         }
-        if let Some(url) = &self.downloads_origin {
-            let origin = parse_origin(url).map_err(|e| {
-                format!("PILL_LINK_DOWNLOADS_ORIGIN must be an origin like https://dl.example.com: {e}")
-            })?;
+        // Hosts apart: by hostname, whatever the scheme or port. That is what
+        // keeps each one's routes from everyone else's.
+        let relay = self.auth_origin(self.listen);
+        let relay = (Some(relay.as_str()), "the relay's own");
+        let app = (self.app_url.as_deref(), "the Pill app's");
+        let secrets = (self.secrets_url.as_deref(), "the secret form's");
+        let cards = (self.cards_origin.as_deref(), "the cards origin's");
+        let downloads = (self.downloads_origin.as_deref(), "the downloads origin's");
+        for (name, example, url, others) in [
+            (
+                "PILL_LINK_DOWNLOADS_ORIGIN",
+                "https://dl.example.com",
+                &self.downloads_origin,
+                &[relay, app, cards, secrets][..],
+            ),
+            (
+                "PILL_LINK_MCP_AUTHORIZE_ORIGIN",
+                "https://auth.example.com",
+                &self.mcp_authorize_origin,
+                &[relay, app, cards, secrets, downloads][..],
+            ),
+        ] {
+            let Some(url) = url else { continue };
+            let origin = parse_origin(url).map_err(|e| format!("{name} must be an origin like {example}: {e}"))?;
             // `parse_origin` takes ws(s) for http(s); browsers, and the
             // Cloudflare relay, do not.
             if !(url.starts_with("https://") || url.starts_with("http://")) {
-                return Err("PILL_LINK_DOWNLOADS_ORIGIN must start with https:// or http://".into());
+                return Err(format!("{name} must start with https:// or http://"));
             }
             if ends_in_a_dot(&origin) {
-                return Err("PILL_LINK_DOWNLOADS_ORIGIN must not end in a dot".into());
+                return Err(format!("{name} must not end in a dot"));
             }
-            // By hostname, whatever the scheme or port: that is what keeps the
-            // downloads host's routes apart from everyone else's.
             let own = hostname(&origin);
-            let relay = self.auth_origin(self.listen);
-            for (other, whose) in [
-                (Some(relay.as_str()), "the relay's own"),
-                (self.app_url.as_deref(), "the Pill app's"),
-                (self.cards_origin.as_deref(), "the cards origin's"),
-                (self.secrets_url.as_deref(), "the secret form's"),
-            ] {
+            for (other, whose) in others {
                 if own.is_some() && own == other.and_then(hostname) {
-                    return Err(format!("PILL_LINK_DOWNLOADS_ORIGIN must not be on {whose} host"));
+                    return Err(format!("{name} must not be on {whose} host"));
                 }
             }
         }
@@ -819,6 +871,11 @@ impl Config {
     /// The canonical downloads origin, if one is set.
     pub fn downloads_origin(&self) -> Option<String> {
         self.downloads_origin.as_deref().and_then(|u| parse_origin(u).ok())
+    }
+
+    /// The canonical origin of MCP authorization pages, if one is set.
+    pub fn mcp_authorize_origin(&self) -> Option<String> {
+        self.mcp_authorize_origin.as_deref().and_then(|u| parse_origin(u).ok())
     }
 
     /// The origin of the Pill app URL, which may frame cards.
@@ -910,6 +967,7 @@ mod tests {
             ("PILL_LINK_RATE_SECRET", "7/3"),
             ("PILL_LINK_RATE_CARD", "9/4"),
             ("PILL_LINK_RATE_MCP", "11/5"),
+            ("PILL_LINK_MCP_AUTHORIZE_ORIGIN", "https://Auth.Example.net/"),
             ("PILL_LINK_RATE_PAIR", "8/2"),
             ("PILL_LINK_RATE_PUSH_UNCONNECTED", "6/5"),
             ("PILL_LINK_CARDS_ORIGIN", "https://Cards.Example.com/"),
@@ -921,6 +979,10 @@ mod tests {
         .unwrap();
         assert_eq!(c.rate_card, Rate::new(9, 4));
         assert_eq!(c.rate_mcp, Rate::new(11, 5));
+        assert_eq!(c.rate_mcp_address, Rate::new(110, 50), "ten times it, unless set");
+        assert_eq!(c.mcp_authorize_origin().as_deref(), Some("https://auth.example.net"));
+        assert_eq!(Config::default().mcp_authorize_origin(), None);
+        assert!(!Config::default().mcp_authorize_allow_relay_origin);
         assert_eq!(c.rate_pair, Rate::new(8, 2));
         assert_eq!(c.rate_push_unconnected, Rate::new(6, 5));
         assert_eq!(c.max_download_bytes, 1_048_576);
@@ -1102,6 +1164,14 @@ mod tests {
         );
         assert!(local(("PILL_LINK_RATE_CARD", "99999999")).is_err());
         assert!(local(("PILL_LINK_RATE_MCP", "99999999")).is_err());
+        assert!(local(("PILL_LINK_RATE_MCP_ADDRESS", "99999999")).is_err());
+        let most = local(("PILL_LINK_RATE_MCP", "1000000")).unwrap();
+        assert_eq!(most.rate_mcp_address, Rate::new(MAX_RATE, MAX_RATE));
+        let own = local(("PILL_LINK_RATE_MCP_ADDRESS", "70/7")).unwrap();
+        assert_eq!(
+            (own.rate_mcp_address, own.rate_mcp),
+            (Rate::new(70, 7), Rate::new(300, 300))
+        );
         // The download cap: 1 MiB to 16 GiB.
         for bad in ["1048575", "17179869185", "0", "-1", "x", "1e9"] {
             assert!(local(("PILL_LINK_MAX_DOWNLOAD_BYTES", bad)).is_err(), "{bad}");
@@ -1201,6 +1271,52 @@ mod tests {
             assert!(
                 with("https://dl.example.net", &[(name, other)]).is_err(),
                 "{name}={other}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_authorize_origin_is_an_origin_of_its_own() {
+        let with = |origin: &str, extra: &[(&str, &str)]| {
+            let mut vars = vec![
+                ("PILL_LINK_LISTEN", "127.0.0.1:9000"),
+                ("PILL_LINK_MCP_AUTHORIZE_ORIGIN", origin),
+            ];
+            vars.extend_from_slice(extra);
+            from(&vars)
+        };
+        for good in [
+            "https://auth.example.net",
+            "http://localhost:8788",
+            "https://auth.example.net/",
+        ] {
+            assert!(with(good, &[]).is_ok(), "{good}");
+        }
+        for bad in [
+            "auth.example.net",
+            "https://auth.example.net/x",
+            "https://user@auth.example.net",
+            "wss://auth.example.net",
+            "https://auth.example.net.",
+            "http://127.0.0.1:9001",
+        ] {
+            assert!(with(bad, &[]).is_err(), "{bad}");
+        }
+        // Never on the host of anything else, whatever the scheme or port.
+        for name in [
+            "PILL_LINK_PUBLIC_URL",
+            "PILL_LINK_APP_URL",
+            "PILL_LINK_SECRETS_URL",
+            "PILL_LINK_CARDS_ORIGIN",
+            "PILL_LINK_DOWNLOADS_ORIGIN",
+        ] {
+            for other in ["https://auth.example.net", "http://AUTH.example.net:8443"] {
+                let refused = with("https://auth.example.net", &[(name, other)]);
+                assert!(refused.is_err(), "{name}={other}");
+            }
+            assert!(
+                with("https://auth.example.net", &[(name, "https://other.example.net")]).is_ok(),
+                "{name}"
             );
         }
     }

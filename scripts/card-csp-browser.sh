@@ -72,10 +72,12 @@ start() {
   done
 }
 
-start relay "$port" PILL_LINK_APP_URL=https://app.pill.link PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN=1
+start relay "$port" PILL_LINK_APP_URL=https://app.pill.link PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN=1 \
+  "PILL_LINK_MCP_AUTHORIZE_ORIGIN=http://localhost:${port}"
 relay_hub="$hub_id"
 start cards "$cards_port" PILL_LINK_APP_URL=https://app.pill.link \
-  "PILL_LINK_PUBLIC_URL=http://127.0.0.1:${cards_port}" "PILL_LINK_CARDS_ORIGIN=http://localhost:${cards_port}"
+  "PILL_LINK_PUBLIC_URL=http://127.0.0.1:${cards_port}" "PILL_LINK_CARDS_ORIGIN=http://localhost:${cards_port}" \
+  PILL_LINK_MCP_AUTHORIZE_ALLOW_RELAY_ORIGIN=1
 cards_hub="$hub_id"
 
 relay_card="http://127.0.0.1:${port}/c/${relay_hub}/${token}/"
@@ -85,7 +87,11 @@ stats="http://127.0.0.1:${port}/c/${relay_hub}/${token}/assets/stats.json"
 
 # The cards-origin hub has its own stats: one run per relay.
 cd "$pw"
-AUTHORIZE_URL="http://127.0.0.1:${port}/mcp/${relay_hub}/oauth/authorize" node mcp-authorize-browser.mjs
+# On an origin of its own, then on the relay's own (the opt-in).
+for url in "http://localhost:${port}/mcp/${relay_hub}" "http://127.0.0.1:${cards_port}/mcp/${cards_hub}"; do
+  echo "== MCP authorization page at ${url}"
+  AUTHORIZE_URL="${url}/oauth/authorize" node mcp-authorize-browser.mjs
+done
 CARD_URLS="relay-origin=${relay_card}" STATS_URL="$stats" PROBE_RELAY="http://127.0.0.1:${port}" \
   node card-csp-browser.mjs
 CARD_URLS="cards-origin=${cards_card}" STATS_URL="http://localhost:${cards_port}/c/${cards_hub}/${token}/assets/stats.json" \

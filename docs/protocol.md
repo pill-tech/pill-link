@@ -863,7 +863,8 @@ below it, and the two discovery documents OAuth clients look for.
 
 ```text
 https://<relay>/mcp/<hub_id>
-https://<relay>/mcp/<hub_id>/oauth/{register,authorize,token}
+https://<relay>/mcp/<hub_id>/oauth/{register,token}
+https://<authorize origin>/mcp/<hub_id>/oauth/authorize
 https://<relay>/.well-known/oauth-authorization-server/mcp/<hub_id>
 https://<relay>/.well-known/oauth-protected-resource/mcp/<hub_id>
 ```
@@ -887,12 +888,36 @@ relay authenticates nobody: **the hub must check every request.**
 | --- | --- |
 | Paths | `/mcp/<hub_id>` (one trailing `/` allowed), up to 16 segments below it (each as an asset segment under cards), and the two discovery paths. Anything else under them → `404`. The hub is sent the path **without its id**, as it serves it directly: `/mcp`, `/mcp/oauth/token`, `/.well-known/oauth-protected-resource/mcp` |
 | Methods | `GET`, `POST`, `DELETE`; on `oauth/authorize` `GET` and `POST`; on discovery `GET` and `HEAD`. Otherwise `405` with `Allow` |
-| Preflights | `OPTIONS` is answered by the relay (`204`), never by the hub; `405` on `oauth/authorize` |
+| Preflights | `OPTIONS` is answered by the relay (`204`), never by the hub; `405` on `oauth/authorize`, where that is served |
 | Query | at most 8,192 bytes (`414`), passed on |
-| Headers passed on | `accept`, `accept-language`, `authorization`, `content-type`, `last-event-id`, `mcp-method`, `mcp-name`, `mcp-protocol-version`, `mcp-session-id`, `origin`, `user-agent`, in that order. One over 4,096 bytes is a `431`, never dropped. Never a cookie, a referrer or the caller's address |
-| Body | `POST` only, at most 4 MiB (`413`). One over 64 KiB must have a `Content-Length` (`411`). Cut short: `400`; nothing for 30 s: `408` |
-| Rate | 300 a minute per address, before the hub id is read (`MCP_LIMITER` on Cloudflare, `CARD_LIMITER` while it is unbound; `PILL_LINK_RATE_MCP` on the Rust relay): `429`, `Retry-After: 60` |
-| Hosts | the relay's own only: `404` on the cards and downloads origins |
+| Headers passed on | `accept`, `accept-language`, `authorization`, `content-type`, `last-event-id`, `mcp-method`, `mcp-name`, `mcp-protocol-version`, `mcp-session-id`, `origin`, `user-agent`, in that order. One over 4,096 bytes is a `431`, and an `authorization` that is not plain ASCII a `400`: neither is dropped. Never a cookie, a referrer or the caller's address |
+| Body | `POST` only, at most 4 MiB (`413`), with no `Content-Encoding` but `identity` (`415`). One over 64 KiB must have a `Content-Length` (`411`). Cut short: `400`. The first 64 KiB must arrive within 30 s and the rest within 60 s more, each further piece within 30 s: `408` |
+| Rate | 3,000 a minute per address, before the hub id is read (`MCP_ADDRESS_LIMITER` on Cloudflare; `PILL_LINK_RATE_MCP_ADDRESS` on the Rust relay, ten times the next by default), then 300 a minute per address and hub (`MCP_LIMITER`, `CARD_LIMITER` while it is unbound; `PILL_LINK_RATE_MCP`), since a hosted agent's many users share its addresses: `429`, `Retry-After: 60` |
+| Hosts | the relay's own only, but for `oauth/authorize` ([below](#authorize-origin)): `404` on the cards, downloads and authorize origins |
+
+### Authorize origin
+
+`oauth/authorize` is the one route a person sees: a page a hub writes, with a
+form. Anyone can register a hub, so on the relay's own domain, which every
+pairing link uses, it would be anyone's page. A relay therefore serves it on
+an origin of its own, best on a separate registrable domain (pill.link's is to
+be `https://auth.pillusercontent.com`), or not at all.
+
+| `PILL_LINK_MCP_AUTHORIZE_ORIGIN` | `/mcp/<hub_id>/oauth/authorize` |
+| --- | --- |
+| unset | `404` everywhere, waking no hub. With `PILL_LINK_MCP_AUTHORIZE_ALLOW_RELAY_ORIGIN=1` (or `true`), served on the relay's own origin: only for a relay whose hubs are all yours |
+| set | served on that host, which answers nothing else but `/healthz` (`404` otherwise, waking no hub), on every port unless the origin names one. Any other host answers `404`, never a redirect |
+
+The request head's `origin` is where the page is served. A hub names that
+origin in its discovery document (`authorization_endpoint`); every other
+endpoint stays on the relay's own.
+
+It must be a plain `http(s)` origin with no trailing dot, on another hostname
+(whatever the scheme or port) than `PILL_LINK_PUBLIC_URL`,
+`PILL_LINK_APP_URL`, `PILL_LINK_SECRETS_URL`, `PILL_LINK_CARDS_ORIGIN` and
+`PILL_LINK_DOWNLOADS_ORIGIN`. The Rust relay refuses to start otherwise. The
+Cloudflare relay fails closed: the page is a `404` everywhere until it is
+fixed.
 
 ### On the wire
 
@@ -930,12 +955,13 @@ Access-Control-Expose-Headers: Mcp-Protocol-Version, Mcp-Session-Id, Retry-After
 A type a browser may render or run goes out as `application/octet-stream`.
 The relay's own refusals are `{"error":"…"}`.
 
-**The authorization page** (`oauth/authorize`) is the exception, being on the
-origin every pairing link uses. It may be `text/html`, has no CORS headers,
-and alone may send a `location`: to the client (`https:`, `http:` on
-`localhost`, `127.0.0.1` or `[::1]`, or an app's own scheme), or below the
-hub's own `/mcp/<hub_id>`. Its CSP lets it be styled, show `data:` images and
-post forms below `/mcp/<hub_id>/oauth/`; **no script runs in it**. To wait
+**The authorization page** (`oauth/authorize`) is the exception. It may be
+`text/html`, has no CORS headers, and alone may send a `location`: to the
+client (`https:`, `http:` on `localhost`, `127.0.0.1` or `[::1]`, or an app's
+own scheme, never one of the browser's or the system's such as `javascript:`,
+`data:`, `intent:` or `smb:`), or, on its own origin however that is written,
+back to itself. Its CSP lets it be styled, show `data:` images and post forms
+to itself; **no script runs in it**. To wait
 for an approval, answer the form with a `303` back to the page and poll with
 `<meta http-equiv="refresh">`; redirect to the client from that `GET`, never
 from the form's `POST` (browsers hold a form's redirects to `form-action`
@@ -949,7 +975,7 @@ too). `scripts/card-csp-browser.sh` checks this in Chromium and WebKit.
 | Head | within 60 s of the whole request (`504`, 4008) |
 | Idle | 30 s with nothing from the hub (4008): an event stream needs a comment more often than that |
 | Lifetime | 5 minutes in all (4008); an event stream's client then reconnects |
-| Per hub | MCP requests count as cards (64 at most); of them, 8 may have a body past 64 KiB on its way at once. Past either, `503` busy |
+| Per hub | MCP requests count as cards (64 at most); of them, 8 may have a body past 64 KiB on its way at once. Past either, `503` busy. Of those 8, one address has 2 at most (an IPv6 one per /64, with twice that per /56 and four times per /48): `429`, `Retry-After: 30` |
 
 ## Pairing links
 
@@ -994,7 +1020,8 @@ https://<relay>/pair/<hub_id>#k=<hub_key>&t=<token>
 | `GET /secret/{hub_id}` | redirect or script-free page, as above; `no-store`, `Content-Security-Policy: default-src 'none'; …`, rate-limited per address |
 | `GET`/`HEAD`/`POST /c/{hub_id}/{token}[/…]` | a card, answered by the hub ([above](#cards-chub_idtoken)); rate-limited per address |
 | `GET`/`HEAD /d/{hub_id}/{token}[/{filename}]` | a one-shot download, streamed from the hub as a non-executable attachment ([above](#downloads-dhub_idtokenfilename)); on the downloads origin when one is set, else the relay's own; rate-limited per address with cards |
-| `GET`/`POST`/`DELETE /mcp/{hub_id}[/…]`, `GET /.well-known/oauth-{authorization-server,protected-resource}/mcp/{hub_id}` | the hub's MCP server ([above](#mcp-mcphub_id)); rate-limited per address |
+| `GET`/`POST`/`DELETE /mcp/{hub_id}[/…]`, `GET /.well-known/oauth-{authorization-server,protected-resource}/mcp/{hub_id}` | the hub's MCP server ([above](#mcp-mcphub_id)); rate-limited per address, and per address and hub |
+| `GET`/`POST /mcp/{hub_id}/oauth/authorize` | the hub's OAuth authorization page, on the [authorize origin](#authorize-origin) alone; off (`404`) by default |
 | `GET /agent/SKILL.md`, `GET /agent/pill-agent.mjs` | the skill for external agents: static files, `Access-Control-Allow-Origin: *`, `public, max-age=300` |
 | `GET /metrics` | Prometheus text, only with `Authorization: Bearer $PILL_LINK_METRICS_TOKEN`; 404 when no token is configured |
 
@@ -1050,7 +1077,7 @@ All configurable (see the README). The defaults:
 | hub takeovers | 12 a minute per hub, bursts of 6 |
 | status lookups | 60 a minute per address, bursts of 20 |
 | card requests | 60 a minute per address, bursts of 60 |
-| MCP requests | 300 a minute per address, in bursts of 300 |
+| MCP requests | 3,000 a minute per address, and 300 per address and hub, each in bursts of as many |
 | card unlocks | per card and address: locked 60 s at 5 failures, 15 min at 10, 1 h at 15, 24 h from 20; per card: a 15 min cooldown after 30 failures in 15 min |
 | card answers | head within 30 s, body idle at most 30 s, at most 64 MiB |
 | downloads | as card answers, but a larger window (1 MiB on Cloudflare; `min(1 MiB, card share / 8)` on Rust), at most `PILL_LINK_MAX_DOWNLOAD_BYTES` (2 GiB; 1 MiB to 16 GiB) and open at most `PILL_LINK_DOWNLOAD_LIFETIME_SECS` (30 min; 1 min to 4 h) |

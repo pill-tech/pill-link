@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use pill_link_protocol::frame::data_cost;
+use pill_link_protocol::mcp::MAX_MCP_UPLOADS_PER_ADDRESS;
 use pill_link_protocol::{AuthPolicy, Frame, HubId, close};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
@@ -162,6 +163,8 @@ pub(crate) struct HubHandle {
     pub cards_open: AtomicUsize,
     /// Of those, the MCP requests whose bodies are still on their way to it.
     pub mcp_uploads: AtomicUsize,
+    /// And how many of those each address has.
+    pub mcp_uploads_per_ip: Arc<ConcurrencyLimiter>,
 }
 
 /// Why a stream could not be opened.
@@ -216,6 +219,7 @@ impl HubHandle {
             card_budget: Arc::new(Semaphore::new(max_card_buffer)),
             cards_open: AtomicUsize::new(0),
             mcp_uploads: AtomicUsize::new(0),
+            mcp_uploads_per_ip: ConcurrencyLimiter::new(MAX_MCP_UPLOADS_PER_ADDRESS),
         });
         (handle, rx)
     }
@@ -407,8 +411,10 @@ pub struct Relay {
     pub(crate) rate_secret: RateLimiter<IpAddr>,
     /// Card requests from one address, before the hub id is read.
     pub(crate) rate_card: RateLimiter<IpAddr>,
-    /// MCP requests from one address, before the hub id is read.
-    pub(crate) rate_mcp: RateLimiter<IpAddr>,
+    /// MCP requests from one address, before the hub id is read, and from
+    /// one address to one hub.
+    pub(crate) rate_mcp_address: RateLimiter<IpAddr>,
+    pub(crate) rate_mcp: RateLimiter<(HubId, IpAddr)>,
     /// Card passwords: lockouts per card and address, and per card.
     pub(crate) card_guard: CardGuard,
     /// Bytes held for cards over every hub, apart from `budget`.
@@ -510,6 +516,7 @@ impl Relay {
             rate_pair: RateLimiter::new(config.rate_pair, KEYS),
             rate_secret: RateLimiter::new(config.rate_secret, KEYS),
             rate_card: RateLimiter::new(config.rate_card, KEYS),
+            rate_mcp_address: RateLimiter::new(config.rate_mcp_address, KEYS),
             rate_mcp: RateLimiter::new(config.rate_mcp, KEYS),
             card_guard: CardGuard::default(),
             card_budget: Arc::new(Semaphore::new(config.card_buffer_budget)),

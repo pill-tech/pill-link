@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::*;
-use pill_link_client::{CardRequest, CardRequestHead, CardResponseHead, HubIdentity, HubOptions, serve_with_cards};
+use pill_link_client::{
+    CardRequest, CardRequestHead, CardResponseHead, HubConnection, HubIdentity, HubOptions, serve_with_cards,
+};
 use pill_link_server::{Config, Rate, RunningRelay};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -20,10 +22,13 @@ const KIB64: usize = 64 * 1024;
 const MIB: usize = 1024 * 1024;
 const STRICT: &str = "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
+/// Callers name their address in `X-Client`: a test is many of them.
 fn mcp_config() -> Config {
     Config {
         rate_card: Rate::UNLIMITED,
         rate_mcp: Rate::UNLIMITED,
+        rate_mcp_address: Rate::UNLIMITED,
+        client_ip_header: Some("x-client".parse().unwrap()),
         ..config()
     }
 }
@@ -101,6 +106,10 @@ async fn read(mut stream: TcpStream) -> Answer {
     let _ = tokio::time::timeout(Duration::from_secs(20), stream.read_to_end(&mut raw))
         .await
         .expect("an answer in time");
+    parse(&raw)
+}
+
+fn parse(raw: &[u8]) -> Answer {
     let at = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("a head");
     let head = String::from_utf8_lossy(&raw[..at]).to_ascii_lowercase();
     let status = head.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -325,9 +334,12 @@ async fn bodies_up_to_4_mib_arrive_whole() {
     // Eight at once, each past what one hub's card share could hold whole.
     let body: Arc<Vec<u8>> = Arc::new((0..4 * MIB).map(|i| (i % 249) as u8).collect());
     let calls: Vec<_> = (0..8)
-        .map(|_| {
+        .map(|n| {
             let (addr, path, body) = (relay.addr(), hub.path("/echo"), body.clone());
-            tokio::spawn(async move { post(addr, &path, &[], &body).await.body == Some(body.to_vec()) })
+            tokio::spawn(async move {
+                let from = format!("198.51.100.{n}");
+                post(addr, &path, &[("X-Client", &from)], &body).await.body == Some(body.to_vec())
+            })
         })
         .collect();
     for call in calls {
@@ -354,13 +366,20 @@ async fn refused_without_asking_the_hub() {
     let put = ask(addr, "PUT", &hub.path(""), &[]).await;
     put.assert_refused(405, true);
     assert_eq!(put.header("allow"), Some("get, post, delete, options"));
+    // Off, with no origin of its own and no opt-in.
     let page = hub.path("/oauth/authorize");
-    ask(addr, "OPTIONS", &page, &[]).await.assert_refused(405, false);
+    for method in ["GET", "POST", "PUT", "OPTIONS"] {
+        ask(addr, method, &page, &[]).await.assert_refused(404, false);
+    }
     let query = format!("{}?{}", hub.path(""), "q".repeat(8193));
     ask(addr, "GET", &query, &[]).await.assert_refused(414, true);
     let long = format!("Bearer {}", "x".repeat(4096));
     let refused = ask(addr, "GET", &hub.path(""), &[("Authorization", &long)]).await;
     refused.assert_refused(431, true);
+    let refused = ask(addr, "GET", &hub.path(""), &[("Authorization", "Bearer \u{e9}")]).await;
+    refused.assert_refused(400, true);
+    let refused = post(addr, &hub.path(""), &[("Content-Encoding", "gzip")], b"x").await;
+    refused.assert_refused(415, true);
     let over = (4 * MIB + 1).to_string();
     let refused = ask(addr, "POST", &hub.path(""), &[("Content-Length", &over)]).await;
     refused.assert_refused(413, true);
@@ -405,29 +424,47 @@ async fn a_hub_that_did_not_opt_in_is_offline_to_mcp() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn mcp_has_a_rate_of_its_own_counted_before_the_id_is_read() {
+async fn mcp_is_limited_per_address_and_then_per_address_and_hub() {
     let mut config = mcp_config();
+    config.rate_mcp_address = Rate::new(1, 5);
     config.rate_mcp = Rate::new(1, 2);
     let relay = relay(config).await;
-    let get = |path: &'static str| ask(relay.addr(), "GET", path, &[]);
-    assert_eq!(get("/mcp/nope").await.status, 404);
-    assert_eq!(get("/.well-known/oauth-protected-resource/mcp/x").await.status, 404);
-    let limited = get("/mcp/nope").await;
+    let [one, other] = [(); 2].map(|()| format!("/mcp/{}", HubIdentity::generate().hub_id()));
+    let ask = |path: &str, from: &str| {
+        let (path, from, addr) = (path.to_owned(), from.to_owned(), relay.addr());
+        async move { ask(addr, "GET", &path, &[("X-Client", &from)]).await }
+    };
+    for expected in [503, 503, 429] {
+        assert_eq!(ask(&one, "2001:db8::1").await.status, expected);
+    }
+    // Another hub has an allowance of its own, and so has another address.
+    assert_eq!(ask(&other, "2001:db8::2").await.status, 503, "the same /64");
+    assert_eq!(ask(&one, "203.0.113.9").await.status, 503);
+    // The fifth from this /64 is its last, whatever it asks for.
+    assert_eq!(ask("/mcp/nope", "2001:db8::1").await.status, 404);
+    let limited = ask("/mcp/nope", "2001:db8::1").await;
     limited.assert_refused(429, true);
     assert_eq!(limited.header("retry-after"), Some("60"));
-    assert_ne!(get("/d/x").await.status, 429, "downloads and cards keep their own");
+    assert_eq!(ask(&other, "2001:db8::1").await.status, 429);
+    assert_ne!(
+        ask("/d/x", "2001:db8::1").await.status,
+        429,
+        "downloads and cards keep their own"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_authorization_page_is_sandboxed_and_may_send_the_browser_back() {
-    let relay = relay(mcp_config()).await;
+    let mut config = mcp_config();
+    config.mcp_authorize_allow_relay_origin = true;
+    let relay = relay(config).await;
     let hub = hub(&relay, takes_mcp()).await;
     let page = ask(relay.addr(), "GET", &hub.path("/oauth/authorize?a=1"), &[]).await;
     assert_eq!(page.status, 200);
     page.assert_own_headers(false);
     assert_eq!(page.header("content-type"), Some("text/html; charset=utf-8"));
     let csp = page.header("content-security-policy").unwrap();
-    let forms = format!("form-action {}{}/oauth/;", relay.url(), hub.path(""));
+    let forms = format!("form-action {}{}/oauth/authorize;", relay.url(), hub.path(""));
     assert!(csp.contains("default-src 'none'") && csp.contains(&forms), "{csp}");
     assert!(
         !csp.contains("script-src") && !csp.contains("allow-same-origin"),
@@ -438,6 +475,66 @@ async fn the_authorization_page_is_sandboxed_and_may_send_the_browser_back() {
         (done.status, done.header("location")),
         (302, Some("https://claude.ai/cb?code=1"))
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_authorize_origins_host_answers_the_page_and_nothing_else() {
+    let mut config = mcp_config();
+    config.mcp_authorize_origin = Some("https://auth.example.net".into());
+    // With an origin set, the opt-in for the relay's own does nothing.
+    config.mcp_authorize_allow_relay_origin = true;
+    let relay = relay(config).await;
+    let hub = hub(&relay, takes_mcp()).await;
+    let addr = relay.addr();
+    let page = hub.path("/oauth/authorize");
+    let discovery = format!("/.well-known/oauth-authorization-server{}", hub.path(""));
+    for host in ["auth.example.net", "auth.example.net:8443"] {
+        assert_eq!(ask(addr, "GET", "/healthz", &[("Host", host)]).await.status, 200);
+        for path in [
+            "/",
+            "/agent/SKILL.md",
+            &hub.path(""),
+            &hub.path("/oauth/token"),
+            &hub.path("/oauth/authorize/"),
+            &hub.path("/oauth/%61uthorize"),
+            &discovery,
+        ] {
+            let answer = ask(addr, "GET", path, &[("Host", host)]).await;
+            assert_eq!(answer.status, 404, "{host}{path}");
+            assert_eq!(answer.header("access-control-allow-origin"), None);
+        }
+        for method in ["OPTIONS", "DELETE", "HEAD"] {
+            let answer = ask(addr, method, &page, &[("Host", host)]).await;
+            assert_eq!(
+                (answer.status, answer.header("allow")),
+                (405, Some("get, post")),
+                "{method}"
+            );
+        }
+    }
+    let elsewhere = ask(addr, "GET", &page, &[]).await;
+    elsewhere.assert_refused(404, false);
+    assert_eq!(elsewhere.header("location"), None, "never sent on either");
+    assert_eq!(hub.asked(), 0);
+
+    let shown = ask(addr, "GET", &page, &[("Host", "auth.example.net")]).await;
+    assert_eq!(shown.status, 200);
+    shown.assert_own_headers(false);
+    let forms = format!("form-action https://auth.example.net{page};");
+    let csp = shown.header("content-security-policy").unwrap();
+    assert!(csp.contains(&forms), "{csp}");
+    // The rest stays on the relay, never a page.
+    let echoed = post(addr, &hub.path("/echo"), &[], b"x").await;
+    assert_eq!(echoed.status, 200);
+    let origins: Vec<String> = hub
+        .seen
+        .asked
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(head, _)| head.origin.clone())
+        .collect();
+    assert_eq!(origins, ["https://auth.example.net".to_owned(), relay.url()]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -473,25 +570,42 @@ async fn answers_end_when_they_are_too_large_or_nobody_reads() {
     nothing_held(&relay).await;
 }
 
+/// A long body that sends its first 64 KiB and a little more, from `from`.
+async fn stalled(addr: SocketAddr, hub: &Hub, from: &str) -> TcpStream {
+    let length = MIB.to_string();
+    let headers = [("Content-Length", length.as_str()), ("X-Client", from)];
+    let mut stream = connect(addr, "POST", &hub.path("/echo"), &headers).await;
+    stream.write_all(&vec![1u8; KIB64 + 10]).await.unwrap();
+    stream
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unfinished_bodies_are_bounded_and_let_go() {
     let mut config = mcp_config();
-    config.card_idle_timeout = Duration::from_millis(1500);
+    config.card_idle_timeout = Duration::from_secs(3);
     let relay = relay(config).await;
     let hub = hub(&relay, takes_mcp()).await;
     let addr = relay.addr();
-    let length = MIB.to_string();
-    let part = vec![1u8; KIB64 + 10];
+    let echo = hub.path("/echo");
+    let long = vec![1u8; KIB64 + 10];
+    // Two from one address (an IPv6 one's /64), and no third.
     let mut waiting = Vec::new();
-    for _ in 0..8 {
-        let mut stream = connect(addr, "POST", &hub.path("/echo"), &[("Content-Length", &length)]).await;
-        stream.write_all(&part).await.unwrap();
-        waiting.push(stream);
+    for from in ["2001:db8::1", "2001:db8::2"] {
+        waiting.push(stalled(addr, &hub, from).await);
+    }
+    eventually("two uploads", || relay.relay().cards_open() == 2).await;
+    let third = post(addr, &echo, &[("X-Client", "2001:db8::3")], &long).await;
+    third.assert_refused(429, true);
+    assert_eq!(third.header("retry-after"), Some("30"));
+    let short = post(addr, &echo, &[("X-Client", "2001:db8::3")], b"short").await;
+    assert_eq!(short.status, 200, "a short one still goes through");
+    // Everyone else has the other six, and the ninth finds the hub busy.
+    for n in 0..6 {
+        waiting.push(stalled(addr, &hub, &format!("198.51.100.{n}")).await);
     }
     eventually("eight uploads", || relay.relay().cards_open() == 8).await;
-    let ninth = post(addr, &hub.path("/echo"), &[], &part).await;
+    let ninth = post(addr, &echo, &[("X-Client", "198.51.100.9")], &long).await;
     ninth.assert_refused(503, true);
-    assert_eq!(post(addr, &hub.path("/echo"), &[], b"short").await.status, 200);
     // One leaves; the others stop sending.
     drop(waiting.pop());
     for stream in waiting {
@@ -499,7 +613,156 @@ async fn unfinished_bodies_are_bounded_and_let_go() {
     }
     nothing_held(&relay).await;
     assert_eq!(hub.asked(), 1, "the hub is never handed part of a body");
-    assert_eq!(post(addr, &hub.path("/echo"), &[], &part).await.status, 200);
+    for from in ["2001:db8::1", "2001:db8::1", "2001:db8::1"] {
+        let again = post(addr, &echo, &[("X-Client", from)], &long).await;
+        assert_eq!(again.status, 200, "its places came back");
+    }
+}
+
+/// Sends a byte of a `length`-byte body every 50 ms, after `first` at once,
+/// until the relay answers: the answer, and how long it took.
+async fn trickle(addr: SocketAddr, path: &str, length: usize, first: usize) -> (Answer, Duration) {
+    let started = std::time::Instant::now();
+    let length = length.to_string();
+    let stream = connect(addr, "POST", path, &[("Content-Length", &length)]).await;
+    let (mut from, mut to) = stream.into_split();
+    to.write_all(&vec![1u8; first]).await.unwrap();
+    let drip = tokio::spawn(async move {
+        while to.write_all(b"x").await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    let mut raw = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(20), from.read_to_end(&mut raw))
+        .await
+        .expect("an answer in time");
+    drip.abort();
+    (parse(&raw), started.elapsed())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_trickled_body_never_outlasts_its_deadline() {
+    // Its beginning: the idle timeout in all, not per byte.
+    let mut config = mcp_config();
+    config.card_idle_timeout = Duration::from_millis(600);
+    let opening = relay(config).await;
+    let first = hub(&opening, takes_mcp()).await;
+    let (refused, _) = trickle(opening.addr(), &first.path("/echo"), 1000, 1).await;
+    refused.assert_refused(408, true);
+    assert_eq!(first.asked(), 0);
+
+    // What follows: neither the idle timeout per byte...
+    let (refused, _) = trickle(opening.addr(), &first.path("/echo"), MIB, KIB64).await;
+    refused.assert_refused(408, true);
+    nothing_held(&opening).await;
+
+    // ...nor, whole frames in time, more than the upload's own.
+    let mut config = mcp_config();
+    config.max_frame = 17 * 1024;
+    config.mcp_upload_timeout = Duration::from_millis(900);
+    let whole = relay(config).await;
+    let second = hub(&whole, takes_mcp()).await;
+    let (refused, took) = trickle(whole.addr(), &second.path("/echo"), MIB, KIB64 + 40 * 1024).await;
+    refused.assert_refused(408, true);
+    assert!(took >= Duration::from_millis(900), "{took:?}");
+    nothing_held(&whole).await;
+    assert_eq!((first.asked(), second.asked()), (0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_body_cut_small_costs_the_hub_whole_frames() {
+    let mut config = mcp_config();
+    config.metrics_token = Some("a-token-for-the-metrics".into());
+    let relay = relay(config).await;
+    let hub = hub(&relay, takes_mcp()).await;
+    let frames = async || {
+        let auth = [("Authorization", "Bearer a-token-for-the-metrics")];
+        let (_, _, body) = get(relay.addr(), "/metrics", &auth).await;
+        let line = body
+            .lines()
+            .find_map(|l| l.strip_prefix("pill_link_frames_relayed_total "));
+        line.and_then(|n| n.parse::<u64>().ok()).expect("the counter")
+    };
+    let before = frames().await;
+    let rest = 8000;
+    let length = (KIB64 + rest).to_string();
+    let mut stream = connect(relay.addr(), "POST", &hub.path(""), &[("Content-Length", &length)]).await;
+    stream.set_nodelay(true).unwrap();
+    stream.write_all(&vec![1u8; KIB64]).await.unwrap();
+    for _ in 0..rest / 80 {
+        stream.write_all(&[2u8; 80]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert_eq!(read(stream).await.status, 401);
+    assert_eq!(hub.seen.asked.lock().unwrap()[0].1, KIB64 + rest);
+    assert_eq!(frames().await - before, 2, "one with the body, one with the answer");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_wait_for_a_head_ends_with_the_streams_lifetime() {
+    let mut config = mcp_config();
+    config.card_lifetime = Duration::from_secs(3);
+    let relay = relay(config).await;
+    let hub = hub(&relay, takes_mcp()).await;
+    let length = (KIB64 + 1).to_string();
+    let mut stream = connect(
+        relay.addr(),
+        "POST",
+        &hub.path("/silent"),
+        &[("Content-Length", &length)],
+    )
+    .await;
+    stream.write_all(&vec![1u8; KIB64]).await.unwrap();
+    eventually("the stream is open", || relay.relay().cards_open() == 1).await;
+    let opened = std::time::Instant::now();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    stream.write_all(b"x").await.unwrap();
+    read(stream).await.assert_refused(504, true);
+    let took = opened.elapsed();
+    assert!(took < Duration::from_millis(4500), "3 s in all, not 3 more: {took:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hub_that_takes_nothing_holds_32_mib_of_bodies_at_most() {
+    let relay = relay(mcp_config()).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let path = format!("/mcp/{}", identity.hub_id());
+    let mut hub = HubConnection::connect_with(&relay.url(), identity, takes_mcp())
+        .await
+        .unwrap();
+    let send = |n: usize, size: usize| {
+        let (addr, path) = (relay.addr(), path.clone());
+        tokio::spawn(async move {
+            let from = format!("198.51.100.{n}");
+            post(addr, &path, &[("X-Client", &from)], &vec![3u8; size]).await.status
+        })
+    };
+    // One at a time, each whole at the hub (nothing left at the relay) before the next.
+    let mut waiting = Vec::new();
+    for n in 0..8 {
+        waiting.push(send(n, 4 * MIB));
+        eventually("whole at the hub", || {
+            relay.relay().cards_open() == n + 1 && relay.relay().card_buffered_bytes() == 0
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert_eq!(send(8, KIB64 + 1).await.unwrap(), 502, "a ninth is turned away");
+    // Taking one off the queue makes room, though its answer is still to come.
+    let taken = hub.accept_card().await.unwrap();
+    assert_eq!(taken.body.len(), 4 * MIB);
+    waiting.push(send(9, 4 * MIB));
+    for _ in 1..9 {
+        let request = tokio::time::timeout(Duration::from_secs(10), hub.accept_card())
+            .await
+            .expect("the ninth is taken now")
+            .unwrap();
+        request.reply.respond(200, &head(&[]), b"").await.unwrap();
+    }
+    taken.reply.respond(200, &head(&[]), b"").await.unwrap();
+    for status in waiting {
+        assert_eq!(status.await.unwrap(), 200);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -18,6 +18,10 @@
 //! ([`CardRequestHead::mcp_body_len`]). A hub opts in with [`MCP_QUERY`],
 //! apart from cards and downloads.
 //!
+//! The authorization page (`/mcp/<hub_id>/oauth/authorize`), the one route a
+//! person sees, is served on an origin of its own, as cards and downloads
+//! are; with none, it is off unless the relay opts in to serving it itself.
+//!
 //! Not end-to-end encrypted: the relay passes on the caller's
 //! `Authorization` and both bodies in the clear, as any HTTPS proxy would,
 //! and neither stores nor logs them. `docs/protocol.md` ("MCP") is the full
@@ -26,6 +30,7 @@
 
 use crate::card::{CardRequestHead, CardResponseHead, MAX_CARD_BODY, is_asset_segment, is_csp_origin, is_plain_length};
 use crate::download::{DOWNLOAD_CSP, download_content_type, is_plain_value};
+use crate::origin::canonical_origin;
 
 /// The prefix of an MCP path, before the hub id.
 pub const MCP_PATH_PREFIX: &str = "/mcp/";
@@ -45,6 +50,12 @@ pub const MCP_HEAD_TIMEOUT_MS: u64 = 60_000;
 /// The request bodies past [`MAX_CARD_BODY`] on their way to one hub at
 /// once; past it: 503 busy.
 pub const MAX_MCP_UPLOADS: usize = 8;
+/// Of those, from one address (IPv4, or IPv6 /64; twice that per /56 and
+/// four times per /48); past it: 429.
+pub const MAX_MCP_UPLOADS_PER_ADDRESS: usize = 2;
+/// How long what follows `CardOpen` of a body may take to arrive in all,
+/// however steadily it trickles, in milliseconds (408).
+pub const MCP_UPLOAD_TIMEOUT_MS: u64 = 60_000;
 /// The most segments under `/mcp/<hub_id>/`.
 const MAX_MCP_SEGMENTS: usize = 16;
 
@@ -243,14 +254,13 @@ pub fn mcp_opening(total: usize) -> usize {
 }
 
 /// The `Content-Security-Policy` on an MCP answer. Nothing a hub sends here
-/// may load, run or be framed: these are answers for programs, on the
-/// origin every pairing link uses.
+/// may load, run or be framed: these are answers for programs.
 ///
-/// The authorization page alone may be styled, show inline images and post
-/// a form back under its hub's own `/mcp/<hub_id>/oauth/`. No script runs in
-/// it (`default-src 'none'`); `allow-scripts` is there because a sandbox
-/// without it also ignores `<meta http-equiv="refresh">`, which the page
-/// polls with. The sandbox gives it an opaque origin.
+/// The authorization page alone (served at `origin`) may be styled, show
+/// inline images and post a form back to itself. No script runs in it
+/// (`default-src 'none'`); `allow-scripts` is there because a sandbox without
+/// it also ignores `<meta http-equiv="refresh">`, which the page polls with.
+/// The sandbox gives it an opaque origin.
 pub fn mcp_csp(route: McpRoute, origin: &str, hub_id: &str) -> String {
     if route != McpRoute::Authorize || !is_csp_origin(origin) || crate::HubId::parse(hub_id).is_err() {
         return DOWNLOAD_CSP.to_owned();
@@ -258,7 +268,7 @@ pub fn mcp_csp(route: McpRoute, origin: &str, hub_id: &str) -> String {
     format!(
         "sandbox allow-forms allow-scripts allow-top-navigation-to-custom-protocols; default-src 'none'; \
          style-src 'unsafe-inline'; img-src data:; base-uri 'none'; \
-         form-action {origin}{MCP_PATH_PREFIX}{hub_id}/oauth/; frame-ancestors 'none'"
+         form-action {origin}{MCP_PATH_PREFIX}{hub_id}/oauth/authorize; frame-ancestors 'none'"
     )
 }
 
@@ -273,50 +283,74 @@ pub fn mcp_content_type(route: McpRoute, value: &str) -> String {
     download_content_type(Some(value))
 }
 
-/// The schemes an authorization page may never send a browser to.
+/// The schemes an authorization page may never send a browser to: those that
+/// run or read something in it, and handlers of the system's own that are
+/// known to. An app's own callback scheme is any other.
 const REFUSED_SCHEMES: &[&str] = &[
     "about",
     "blob",
+    "chrome",
+    "chrome-extension",
     "data",
+    "edge",
     "file",
     "filesystem",
+    "ftp",
+    "intent",
+    "jar",
     "javascript",
+    "livescript",
+    "mocha",
+    "moz-extension",
+    "ms-appinstaller",
+    "ms-msdt",
+    "safari-extension",
+    "search-ms",
+    "smb",
     "vbscript",
     "view-source",
+    "ws",
+    "wss",
 ];
 
-/// The host of an `http(s)` URL's authority: no user info, no port.
-fn plain_host(rest: &str) -> Option<&str> {
-    let authority = rest.split(['/', '?', '#']).next()?;
-    if authority.contains('@') {
-        return None;
-    }
-    let host = match authority.find(']') {
-        Some(end) if authority.starts_with('[') => &authority[..=end],
-        _ => authority.split(':').next()?,
-    };
-    (!host.is_empty()).then_some(host)
+/// A canonical origin without its host's trailing dot (`host.` is `host`,
+/// fully qualified).
+fn undotted(origin: &str) -> String {
+    origin.strip_suffix('.').unwrap_or(origin).replacen(".:", ":", 1)
 }
 
-/// A hub's `location` value on its authorization page, or `None` when it
-/// must be dropped. OAuth sends the browser back to the client, so it may
-/// leave the relay: to an `https:` URL, `http:` on this machine
-/// (`localhost`, `127.0.0.1`, `[::1]`), or an app's own scheme. On the relay
-/// itself, only below the hub's own `/mcp/<hub_id>` (as an absolute path, or
-/// on `origin`, going out as the path alone). Visible ASCII only, no
-/// backslash, no user info. No other route may redirect.
+/// `to` (a path, with any query and fragment) when it is the authorization
+/// page of `hub_id` itself.
+fn own_page(to: &str, hub_id: &str) -> Option<String> {
+    let own = parse_mcp_path(to.split(['?', '#']).next()?)?;
+    (own.route == McpRoute::Authorize && own.hub_id == hub_id).then(|| to.to_owned())
+}
+
+/// Whether a canonical origin is `http:` on this machine.
+fn is_loopback(origin: &str) -> bool {
+    origin.strip_prefix("http://").is_some_and(|authority| {
+        ["localhost", "127.0.0.1", "[::1]"].iter().any(|host| {
+            authority
+                .strip_prefix(host)
+                .is_some_and(|port| port.is_empty() || port.starts_with(':'))
+        })
+    })
+}
+
+/// A hub's `location` value on its authorization page, served at `origin`,
+/// or `None` when it must be dropped. OAuth sends the browser back to the
+/// client, so it may leave the relay: to an `https:` URL, `http:` on this
+/// machine (`localhost`, `127.0.0.1`, `[::1]`), or an app's own scheme. On
+/// `origin` itself, however it is written, only to the same page (as an
+/// absolute path, or a full URL, going out as the path alone). Visible ASCII
+/// only, no backslash, no user info. No other route may redirect.
 pub fn mcp_location(value: &str, origin: &str, hub_id: &str) -> Option<String> {
-    let value = value.trim_matches([' ', '\t']);
-    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_graphic() && b != b'\\') {
+    let to = value.trim_matches([' ', '\t']);
+    if to.is_empty() || !to.bytes().all(|b| b.is_ascii_graphic() && b != b'\\') {
         return None;
     }
-    let to = value
-        .strip_prefix(origin)
-        .filter(|rest| rest.starts_with('/'))
-        .unwrap_or(value);
     if to.starts_with('/') {
-        let own = parse_mcp_path(to.split(['?', '#']).next()?)?;
-        return (own.hub_id == hub_id && own.route != McpRoute::Discovery).then(|| to.to_owned());
+        return own_page(to, hub_id);
     }
     let (scheme, rest) = to.split_once(':')?;
     let scheme = scheme.to_ascii_lowercase();
@@ -326,15 +360,18 @@ pub fn mcp_location(value: &str, origin: &str, hub_id: &str) -> Option<String> {
     {
         return None;
     }
-    let allowed = match scheme.as_str() {
-        "https" => plain_host(rest.strip_prefix("//")?).is_some(),
-        "http" => {
-            let host = plain_host(rest.strip_prefix("//")?)?.to_ascii_lowercase();
-            matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]")
-        }
-        other => !REFUSED_SCHEMES.contains(&other),
-    };
-    allowed.then(|| to.to_owned())
+    if scheme != "https" && scheme != "http" {
+        return (!REFUSED_SCHEMES.contains(&scheme.as_str())).then(|| to.to_owned());
+    }
+    // None for user info, no host, and a host a browser would decode first
+    // (`pill%2elink`).
+    let at = canonical_origin(to).ok()?;
+    if undotted(&at) == undotted(origin) {
+        let rest = rest.strip_prefix("//")?;
+        let path = rest.find(['/', '?', '#']).map_or("", |at| &rest[at..]);
+        return own_page(path, hub_id);
+    }
+    (scheme == "https" || is_loopback(&at)).then(|| to.to_owned())
 }
 
 /// A hub's MCP head the relay refuses before any of the body: its
@@ -554,7 +591,7 @@ mod tests {
         assert_eq!(
             mcp_csp(McpRoute::Authorize, RELAY, HUB),
             format!(
-                "sandbox allow-forms allow-scripts allow-top-navigation-to-custom-protocols; default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action https://pill.link/mcp/{HUB}/oauth/; frame-ancestors 'none'"
+                "sandbox allow-forms allow-scripts allow-top-navigation-to-custom-protocols; default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action https://pill.link/mcp/{HUB}/oauth/authorize; frame-ancestors 'none'"
             )
         );
         let html = "Text/HTML; charset=utf-16";
@@ -578,6 +615,13 @@ mod tests {
             ("http://127.0.0.1/cb", None),
             ("http://[::1]:9/cb", None),
             ("cursor://anysphere.cursor-retrieval/oauth/cb?code=a", None),
+            ("com.example.agent:/oauth2redirect?code=a", None),
+            ("https://pill.link.example/cb", None),
+            ("https://pill.link:8443/cb", None),
+            (
+                "HTTPS://Pill.Link.:443/mcp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/oauth/authorize?r=1",
+                Some("/mcp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/oauth/authorize?r=1"),
+            ),
             (
                 "https://pill.link/mcp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/oauth/authorize?r=1",
                 Some("/mcp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/oauth/authorize?r=1"),
@@ -592,6 +636,18 @@ mod tests {
             "//evil.example",
             "/pair/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "https://pill.link/pair/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "HTTPS://pill.link/pair/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "https://pill.link:443/pair/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "https://PILL.link./pair/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "https://pill.link.:443/pair/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "https://pill%2elink/pair/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "https://pill.link",
+            "https://pill.link?x=/mcp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/oauth/authorize",
+            "http://pill.link/pair/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "/mcp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "/mcp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/oauth/token",
+            "https://pill.link/mcp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/oauth/token",
+            "https://pill.link:443/mcp/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/oauth/authorize",
             "/mcp/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/oauth/authorize",
             "/mcp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/../../pair/x",
             "/.well-known/oauth-protected-resource/mcp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -613,6 +669,11 @@ mod tests {
             "a b://c",
         ] {
             assert_eq!(mcp_location(bad, RELAY, HUB), None, "{bad:?}");
+        }
+        for scheme in REFUSED_SCHEMES {
+            for to in [format!("{scheme}://x"), format!("{}:x", scheme.to_uppercase())] {
+                assert_eq!(mcp_location(&to, RELAY, HUB), None, "{to}");
+            }
         }
     }
 
@@ -667,5 +728,9 @@ mod tests {
         for secret in ["pea_secret", "CapabilityToken00", "querysecret"] {
             assert!(!text.contains(secret), "{text}");
         }
+        let text = format!("{:?}", request("/d/Severance%20Letter.pdf", &[]));
+        assert!(text.contains("/d/") && !text.contains("Severance"), "{text}");
+        let text = format!("{:?}", answer(&[("location", "https://a.example/cb?code=s3cret")]));
+        assert!(text.contains("location") && !text.contains("s3cret"), "{text}");
     }
 }

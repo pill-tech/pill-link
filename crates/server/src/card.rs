@@ -26,6 +26,7 @@ use pill_link_protocol::card::{
 };
 use pill_link_protocol::download::is_download_route;
 use pill_link_protocol::frame::data_cost;
+use pill_link_protocol::mcp::{McpRoute, parse_mcp_path};
 use pill_link_protocol::{Frame, HubId, close};
 
 use crate::config::{hostname, split_authority};
@@ -114,17 +115,21 @@ pub(crate) fn host_is(origin: &str, relay: &str, headers: &HeaderMap) -> bool {
 /// Whether a request for `path` is for a user-content host that does not
 /// answer it. With a cards origin set, that host answers nothing but cards
 /// and `/healthz`; with a downloads origin set, that one nothing but
-/// downloads and `/healthz`.
+/// downloads and `/healthz`; with an authorize origin set, that one nothing
+/// but MCP authorization pages and `/healthz`.
 fn refused_on_its_host(relay: &Relay, headers: &HeaderMap, path: &str) -> bool {
     let on = |origin: Option<String>| origin.is_some_and(|origin| host_is(&origin, relay.origin(), headers));
     let on_cards = on(relay.config.cards_origin());
     let on_downloads = on(relay.config.downloads_origin());
-    let answers =
-        (on_cards && path.starts_with("/c/")) || (on_downloads && is_download_route(path)) || path == "/healthz";
-    (on_cards || on_downloads) && !answers
+    let on_authorize = on(relay.config.mcp_authorize_origin());
+    let answers = (on_cards && path.starts_with("/c/"))
+        || (on_downloads && is_download_route(path))
+        || (on_authorize && parse_mcp_path(path).is_some_and(|p| p.route == McpRoute::Authorize))
+        || path == "/healthz";
+    (on_cards || on_downloads || on_authorize) && !answers
 }
 
-/// Keeps the cards and downloads origins to what hubs serve, which never
+/// Keeps the cards, downloads and authorize origins to what hubs serve, which never
 /// shares an origin with the relay's own pages.
 pub(crate) async fn user_content_hosts_only(State(relay): State<Arc<Relay>>, request: Request, next: Next) -> Response {
     let path = request.uri().path();
@@ -566,7 +571,7 @@ impl CardState {
             Stream::Card | Stream::Download => relay.config.card_head_timeout,
             Stream::Mcp => relay.config.mcp_head_timeout,
         }
-        .min(self.lifetime);
+        .min(self.lifetime_left());
         let first = {
             let mut rx = self.rx.lock().await;
             tokio::time::timeout(head_wait, rx.recv()).await

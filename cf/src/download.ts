@@ -62,6 +62,26 @@ export interface DownloadsGateEnv {
   PILL_LINK_SECRETS_URL?: string;
 }
 
+/**
+ * An origin of its own for what a hub serves people (`value`, a setting), or null when it is unset or unusable: anything
+ * but an `http(s)://host[:port]` (a path, user info, a query, a fragment, a trailing dot), or one on the hostname of any
+ * of `others`, whatever the scheme or port. Only settings are compared, never the request's own origin (see
+ * `cardsOrigin`).
+ */
+export function originApart(value: string | undefined, others: readonly (string | undefined)[]): string | null {
+  const base = redirectBase(value);
+  const canonical = base && canonicalOrigin(base, false);
+  if (!canonical) return null;
+  let own: URL;
+  try {
+    own = new URL(canonical);
+  } catch {
+    return null;
+  }
+  if (own.hostname.endsWith(".")) return null;
+  return others.some((other) => hostnameOf(other) === own.hostname) ? null : own.origin;
+}
+
 /** Whether a downloads origin is set at all, usable or not: then the relay's own origin never serves a download. */
 export function downloadsOriginSet(env: DownloadsGateEnv): boolean {
   return (env.PILL_LINK_DOWNLOADS_ORIGIN?.trim() ?? "") !== "";
@@ -75,18 +95,8 @@ export function downloadsOriginSet(env: DownloadsGateEnv): boolean {
  * redirects a download. Only configured origins are compared, never the request's own (see `cardsOrigin`).
  */
 export function downloadsOrigin(env: DownloadsGateEnv): string | null {
-  const base = redirectBase(env.PILL_LINK_DOWNLOADS_ORIGIN);
-  const canonical = base && canonicalOrigin(base, false);
-  if (!canonical) return null;
-  let own: URL;
-  try {
-    own = new URL(canonical);
-  } catch {
-    return null;
-  }
-  if (own.hostname.endsWith(".")) return null;
   const others = [env.PILL_LINK_PUBLIC_URL, env.PILL_LINK_APP_URL, env.PILL_LINK_CARDS_ORIGIN, env.PILL_LINK_SECRETS_URL];
-  return others.some((other) => hostnameOf(other) === own.hostname) ? null : own.origin;
+  return originApart(env.PILL_LINK_DOWNLOADS_ORIGIN, others);
 }
 
 /**

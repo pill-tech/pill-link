@@ -132,22 +132,41 @@ pub struct CardRequestHead {
 impl std::fmt::Debug for CardRequestHead {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // The token, the query and header values (`authorization`, `cookie`)
-        // are credentials: never in logs.
-        let names: Vec<&str> = self.headers.iter().map(|(name, _)| name.as_str()).collect();
+        // are credentials, and a download's filename is its owner's: never in
+        // logs.
+        let path = match self.download_filename() {
+            Some(Some(_)) => "/d/<filename>",
+            _ => self.path.as_str(),
+        };
         f.debug_struct("CardRequestHead")
             .field("method", &self.method)
-            .field("path", &self.path)
+            .field("path", &path)
             .field("origin", &self.origin)
-            .field("headers", &names)
+            .field("headers", &names(&self.headers))
             .finish_non_exhaustive()
     }
 }
 
+/// Headers' names, without their values.
+fn names(headers: &[(String, String)]) -> Vec<&str> {
+    headers.iter().map(|(name, _)| name.as_str()).collect()
+}
+
 /// The hub's answer head (`CardHead`'s JSON).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardResponseHead {
     /// Response headers, in order.
     pub headers: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for CardResponseHead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Values may be credentials (`set-cookie`, an OAuth code in
+        // `location`): never in logs.
+        f.debug_struct("CardResponseHead")
+            .field("headers", &names(&self.headers))
+            .finish()
+    }
 }
 
 /// What follows a card's token.

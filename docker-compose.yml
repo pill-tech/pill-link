@@ -39,6 +39,9 @@ services:
       # reach this relay too), or 1 to serve them on the relay's own origin.
       PILL_LINK_CARDS_ORIGIN: ${PILL_LINK_CARDS_ORIGIN:-}
       PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN: ${PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN:-}
+      # The same for hubs' OAuth pages (/mcp/{hub_id}/oauth/authorize).
+      PILL_LINK_MCP_AUTHORIZE_ORIGIN: ${PILL_LINK_MCP_AUTHORIZE_ORIGIN:-}
+      PILL_LINK_MCP_AUTHORIZE_ALLOW_RELAY_ORIGIN: ${PILL_LINK_MCP_AUTHORIZE_ALLOW_RELAY_ORIGIN:-}
       # The proxy in front sets X-Forwarded-For; the relay counts per-address
       # limits by the last entry of its last line. Only trust it while the
       # port above is reachable through that proxy alone. Set it empty for a

@@ -53,6 +53,15 @@ PILL_LINK_APP_URL = "https://app.pill.link"
 # With a downloads origin set, send /d/… on the relay's own origin there (307)
 # instead, for links handed out before it was set:
 #   PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN = "1"
+# Where hubs' OAuth authorization pages (/mcp/{hub_id}/oauth/authorize, for
+# agents that connect over MCP) are served: an origin of their own, with a
+# custom domain route of its own, that answers only those and /healthz. Left
+# unset, they are off: a 404 that wakes no hub. The rest of /mcp/… is never a
+# page, and always on the relay's own origin.
+#   PILL_LINK_MCP_AUTHORIZE_ORIGIN = "https://auth.example.com"
+# Or, for a self-hosted relay, serve them on the relay's own origin (still
+# sandboxed by their CSP) with no such origin:
+#   PILL_LINK_MCP_AUTHORIZE_ALLOW_RELAY_ORIGIN = "1"
 
 [[durable_objects.bindings]]
 name = "HUB_RELAY"
@@ -119,13 +128,20 @@ namespace_id = "7107"
 simple = { limit = 60, period = 60 }
 
 # /mcp/{hub_id}… and its discovery documents (src/mcp.ts): 300 a minute per
-# address, before the hub id is read, as the Rust relay's PILL_LINK_RATE_MCP.
-# More than cards get: a hosted agent makes many calls, all from its
-# provider's few addresses. Unbound, CARD_LIMITER counts them.
+# address and hub, as the Rust relay's PILL_LINK_RATE_MCP. Per hub, because a
+# hosted agent's many users all call from its provider's few addresses.
+# Unbound, CARD_LIMITER counts them.
 [[ratelimits]]
 name = "MCP_LIMITER"
 namespace_id = "7109"
 simple = { limit = 300, period = 60 }
+
+# The same over every hub: 3,000 a minute per address, before the hub id is
+# read, as the Rust relay's PILL_LINK_RATE_MCP_ADDRESS.
+[[ratelimits]]
+name = "MCP_ADDRESS_LIMITER"
+namespace_id = "7110"
+simple = { limit = 3000, period = 60 }
 
 # Push relay (docs/push-protocol.md): optional. Without the secrets below,
 # /v1/push/send answers 503 push_not_configured for that provider. Set them
@@ -204,6 +220,17 @@ PILL_LINK_DOWNLOADS_ORIGIN = "https://dl.pillusercontent.com"
 # downloads origin until v1.0.1 (which links there itself) has soaked on
 # Stable. Then remove this line, and pill.link/d/… is a 404.
 PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN = "1"
+# Where hubs' OAuth authorization pages are served: on pill.link itself any hub
+# could show its own page, forms included, on the domain every pairing link
+# uses. Unset, this Worker answers 404 to every one of them, so deploying main
+# never turns them on by accident. Never set
+# PILL_LINK_MCP_AUTHORIZE_ALLOW_RELAY_ORIGIN here. Deploy checklist, in this
+# order:
+#   1. add { pattern = "auth.pillusercontent.com", custom_domain = true } to
+#      routes above and `npm run deploy:production`; check
+#      https://auth.pillusercontent.com/healthz
+#   2. uncomment the line below, then `npm run deploy:production`
+#   PILL_LINK_MCP_AUTHORIZE_ORIGIN = "https://auth.pillusercontent.com"
 
 [[env.production.durable_objects.bindings]]
 name = "HUB_RELAY"
@@ -253,6 +280,11 @@ simple = { limit = 60, period = 60 }
 name = "MCP_LIMITER"
 namespace_id = "7109"
 simple = { limit = 300, period = 60 }
+
+[[env.production.ratelimits]]
+name = "MCP_ADDRESS_LIMITER"
+namespace_id = "7110"
+simple = { limit = 3000, period = 60 }
 
 # Optional zero-knowledge metrics (src/metrics.ts, cf/README.md "Metrics"):
 # lifecycle points to Workers Analytics Engine, keyed by a peppered cohort

@@ -225,7 +225,8 @@ compose "$P" config >"$WORK/cfg" 2>&1 || fail "compose config" "$WORK/cfg"
 grep -q 'PILL_LINK_APP_URL: https://app.pill.link' "$WORK/cfg" || fail "compose defaults PILL_LINK_APP_URL" "$WORK/cfg"
 grep -q 'PILL_LINK_CLIENT_IP_HEADER: x-forwarded-for' "$WORK/cfg" || fail "compose trusts the proxy's X-Forwarded-For" "$WORK/cfg"
 compose "$P" config --format json >"$WORK/cfg" 2>&1 || fail "compose config --format json" "$WORK/cfg"
-for var in PILL_LINK_CARDS_ORIGIN PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN; do
+for var in PILL_LINK_CARDS_ORIGIN PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN \
+	PILL_LINK_MCP_AUTHORIZE_ORIGIN PILL_LINK_MCP_AUTHORIZE_ALLOW_RELAY_ORIGIN; do
 	grep -q "\"$var\": \"\"" "$WORK/cfg" || fail "compose leaves $var empty by default" "$WORK/cfg"
 done
 PILL_LINK_CARDS_ORIGIN=https://cards.example.com PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN=1 \

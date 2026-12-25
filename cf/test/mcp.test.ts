@@ -10,10 +10,13 @@ import {
   MAX_MCP_BODY,
   type McpRoute,
   Pieces,
+  MCP_OPENING_TIMEOUT_MS,
   declaredLength,
   isMcpRoute,
   mcpAllow,
   mcpAnswerHeaders,
+  mcpAuthorizeOnRelay,
+  mcpAuthorizeOrigin,
   mcpContentType,
   mcpCsp,
   mcpForwardBody,
@@ -112,8 +115,19 @@ test("the caller's credential reaches the hub, its cookies do not, and nothing i
     ["mcp-session-id", "s1"],
     ["origin", "https://claude.ai"],
   ]);
-  headers.set("Authorization", "x".repeat(4097));
-  assert.equal(mcpRequestHeaders(headers, 4096), null);
+  const status = (name: string, value: string) => {
+    const changed = new Headers(headers);
+    changed.set(name, value);
+    const sent = mcpRequestHeaders(changed, 4096);
+    return "error" in sent ? sent.status : sent.length;
+  };
+  assert.equal(status("Authorization", "x".repeat(4096)), 4);
+  assert.equal(status("Authorization", "x".repeat(4097)), 431);
+  assert.equal(status("Authorization", "Bearer pea_é"), 400);
+  assert.equal(status("User-Agent", "café"), 4, "only a credential is worth a refusal");
+  for (const [encoding, expected] of [["gzip", 415], ["identity, br", 415], ["Identity", 4], ["", 4]] as const) {
+    assert.equal(status("Content-Encoding", encoding), expected, encoding);
+  }
 });
 
 test("only the authorization page is HTML, and no page runs scripts", () => {
@@ -123,7 +137,7 @@ test("only the authorization page is HTML, and no page runs scripts", () => {
   assert.equal(mcpCsp("authorize", RELAY, "x; script-src *"), DOWNLOAD_CSP);
   assert.equal(
     mcpCsp("authorize", RELAY, HUB),
-    `sandbox allow-forms allow-scripts allow-top-navigation-to-custom-protocols; default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action https://pill.link/mcp/${HUB}/oauth/; frame-ancestors 'none'`,
+    `sandbox allow-forms allow-scripts allow-top-navigation-to-custom-protocols; default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action https://pill.link/mcp/${HUB}/oauth/authorize; frame-ancestors 'none'`,
   );
   const html = "Text/HTML; charset=utf-16";
   assert.equal(mcpContentType("authorize", html), "text/html; charset=utf-8");
@@ -146,6 +160,10 @@ test("redirects leave only for a client", () => {
     ["http://127.0.0.1/cb", undefined],
     ["http://[::1]:9/cb", undefined],
     ["cursor://anysphere.cursor-retrieval/oauth/cb?code=a", undefined],
+    ["com.example.agent:/oauth2redirect?code=a", undefined],
+    ["https://pill.link.example/cb", undefined],
+    ["https://pill.link:8443/cb", undefined],
+    [`HTTPS://Pill.Link.:443${own}`, own],
     [`${RELAY}${own}`, own],
     [own, undefined],
   ] as const) {
@@ -157,6 +175,18 @@ test("redirects leave only for a client", () => {
     "//evil.example",
     `/pair/${HUB}`,
     `${RELAY}/pair/${HUB}`,
+    `HTTPS://pill.link/pair/${HUB}`,
+    `https://pill.link:443/pair/${HUB}`,
+    `https://PILL.link./pair/${HUB}`,
+    `https://pill.link.:443/pair/${HUB}`,
+    `https://pill%2elink/pair/${HUB}`,
+    "https://pill.link",
+    `https://pill.link?x=/mcp/${HUB}/oauth/authorize`,
+    `http://pill.link/pair/${HUB}`,
+    `/mcp/${HUB}`,
+    `/mcp/${HUB}/oauth/token`,
+    `https://pill.link/mcp/${HUB}/oauth/token`,
+    `https://pill.link:443/mcp/${"b".repeat(32)}/oauth/authorize`,
     `/mcp/${"b".repeat(32)}/oauth/authorize`,
     `/mcp/${HUB}/../../pair/x`,
     `/.well-known/oauth-protected-resource/mcp/${HUB}`,
@@ -178,6 +208,13 @@ test("redirects leave only for a client", () => {
     "a b://c",
   ]) {
     assert.equal(mcpLocation(bad, RELAY, HUB), null, JSON.stringify(bad));
+  }
+  for (const scheme of [
+    "about", "blob", "chrome", "chrome-extension", "data", "edge", "file", "filesystem", "ftp", "intent", "jar", "javascript",
+    "livescript", "mocha", "moz-extension", "ms-appinstaller", "ms-msdt", "safari-extension", "search-ms", "smb", "vbscript",
+    "view-source", "ws", "wss",
+  ]) {
+    for (const to of [`${scheme}://x`, `${scheme.toUpperCase()}:x`]) assert.equal(mcpLocation(to, RELAY, HUB), null, to);
   }
 });
 
@@ -247,6 +284,53 @@ test("a body is opened within what CardOpen takes, and a longer one must have sa
   assert.equal(await refused(10, 4), 400);
   assert.equal(declaredLength(new Headers({ "Content-Length": "12" })), 12);
   for (const bad of ["", "-1", "1e3", "1, 2"]) assert.equal(declaredLength(new Headers({ "Content-Length": bad })), null, bad);
+});
+
+test("a body's beginning has 30 s in all, however steadily it trickles, and is then let go of", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  let cancelled = false;
+  const stream = new ReadableStream<Uint8Array>({ start: (c) => void (controller = c), cancel: () => void (cancelled = true) });
+  const opened = openMcpBody(new Pieces(stream), 100);
+  for (let i = 0; i < 29; i++) {
+    controller.enqueue(new Uint8Array(1));
+    t.mock.timers.tick(MCP_OPENING_TIMEOUT_MS / 30);
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.equal(cancelled, false);
+  t.mock.timers.tick(MCP_OPENING_TIMEOUT_MS / 30);
+  const refused = await opened;
+  assert.ok("error" in refused);
+  assert.equal(refused.status, 408);
+  assert.equal(cancelled, true);
+});
+
+test("the authorize origin: an origin on a host of its own, else no host's; the relay's own only by opting in with none set", () => {
+  const env = {
+    PILL_LINK_PUBLIC_URL: "https://pill.link",
+    PILL_LINK_APP_URL: "https://app.pill.link/x",
+    PILL_LINK_SECRETS_URL: "https://secrets.pill.link",
+    PILL_LINK_CARDS_ORIGIN: "https://cards.example.org",
+    PILL_LINK_DOWNLOADS_ORIGIN: "https://dl.example.net",
+  };
+  const at = (origin: string) => mcpAuthorizeOrigin({ ...env, PILL_LINK_MCP_AUTHORIZE_ORIGIN: origin });
+  assert.equal(at("https://Auth.example.net/"), "https://auth.example.net");
+  assert.equal(at("http://localhost:8788"), "http://localhost:8788");
+  const optIn = { PILL_LINK_MCP_AUTHORIZE_ALLOW_RELAY_ORIGIN: "1" };
+  for (const bad of [
+    "auth.example.net",
+    "https://auth.example.net/x",
+    "https://user@auth.example.net",
+    "wss://auth.example.net",
+    "https://auth.example.net.",
+    ...Object.values(env).flatMap((url) => [`https://${new URL(url).hostname}`, `http://${new URL(url).hostname}:8443`]),
+  ]) {
+    assert.equal(at(bad), null, bad);
+    assert.equal(mcpAuthorizeOnRelay({ ...env, ...optIn, PILL_LINK_MCP_AUTHORIZE_ORIGIN: bad }), false, `${bad} fails closed`);
+  }
+  assert.equal(mcpAuthorizeOnRelay(env), false);
+  for (const on of ["1", " TRUE "]) assert.equal(mcpAuthorizeOnRelay({ PILL_LINK_MCP_AUTHORIZE_ALLOW_RELAY_ORIGIN: on }), true, on);
+  for (const off of ["", "0", "yes"]) assert.equal(mcpAuthorizeOnRelay({ PILL_LINK_MCP_AUTHORIZE_ALLOW_RELAY_ORIGIN: off }), false, off);
 });
 
 test("the rest is forwarded after the envelope, and a caller that sends less is an error, not a short body", async () => {

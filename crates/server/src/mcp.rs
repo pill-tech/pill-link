@@ -10,8 +10,15 @@
 //! The relay holds a caller's `Authorization` and bodies only while it
 //! passes them on: it neither checks, stores, counts nor logs them.
 //!
-//! The order: the per-address rate, the path, a browser's preflight, the
-//! method, the query, the body's length, the hub, then a stream to it.
+//! The authorization page, the one route a person sees, is served on an
+//! origin of its own ([`Config::mcp_authorize_origin`]), or, with none, on
+//! the relay's when it opted in; anywhere else it is a 404.
+//!
+//! The order: the per-address rate, the path, where it was asked, the rate
+//! per address and hub, a browser's preflight, the method, the query, the
+//! headers, the hub, the body's beginning, then a stream to the hub.
+//!
+//! [`Config::mcp_authorize_origin`]: crate::Config::mcp_authorize_origin
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -36,7 +43,7 @@ use serde_json::json;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
-use crate::card::{CardBody, CardSlot, CardState, HeadFailure, Slot, Stream, with_retry_after};
+use crate::card::{CardBody, CardSlot, CardState, HeadFailure, Slot, Stream, host_is, with_retry_after};
 use crate::http::client_ip;
 use crate::metrics::Metrics;
 use crate::relay::{HubHandle, HubOut, OpenError, Relay, budget_cost};
@@ -97,26 +104,60 @@ fn preflight(route: McpRoute) -> Response {
     response
 }
 
+/// What the relay answers instead of asking the hub.
+type Refusal = (StatusCode, &'static str);
+
 /// The request headers passed to the hub: [`MCP_REQUEST_HEADERS`] with a
-/// plain value (each header's lines joined with `, `). `None` when one is
-/// longer than [`MAX_CARD_HEADER_VALUE`]: a credential quietly dropped would
-/// only read as a wrong one.
-fn forwarded_headers(headers: &HeaderMap) -> Option<Vec<(String, String)>> {
+/// plain value (each header's lines joined with `, `). Refused: an encoded
+/// body (the hub is never told of an encoding), a header longer than
+/// [`MAX_CARD_HEADER_VALUE`], and a credential that is not plain ASCII. One
+/// quietly dropped would only read as a wrong one.
+fn forwarded_headers(headers: &HeaderMap) -> Result<Vec<(String, String)>, Refusal> {
+    let encoded = |v: &HeaderValue| {
+        let v = v.as_bytes().trim_ascii();
+        !v.is_empty() && !v.eq_ignore_ascii_case(b"identity")
+    };
+    if headers.get_all(header::CONTENT_ENCODING).iter().any(encoded) {
+        let error = "encoded request bodies are not supported";
+        return Err((StatusCode::UNSUPPORTED_MEDIA_TYPE, error));
+    }
     let mut out = Vec::new();
     for name in MCP_REQUEST_HEADERS {
-        let values: Option<Vec<&str>> = headers.get_all(*name).iter().map(|v| v.to_str().ok()).collect();
-        let Some(values) = values.filter(|v| !v.is_empty()) else {
+        let lines: Vec<&HeaderValue> = headers.get_all(*name).iter().collect();
+        if lines.is_empty() {
             continue;
-        };
-        let value = values.join(", ");
-        if value.len() > MAX_CARD_HEADER_VALUE {
-            return None;
         }
-        if is_plain_value(&value) {
-            out.push(((*name).to_owned(), value));
+        if lines.iter().map(|v| v.len() + 2).sum::<usize>() - 2 > MAX_CARD_HEADER_VALUE {
+            return Err((StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE, "request headers too large"));
+        }
+        let values: Option<Vec<&str>> = lines.iter().map(|v| v.to_str().ok()).collect();
+        match values.map(|v| v.join(", ")).filter(|v| is_plain_value(v)) {
+            Some(value) => out.push(((*name).to_owned(), value)),
+            None if *name == "authorization" => {
+                return Err((StatusCode::BAD_REQUEST, "malformed Authorization header"));
+            }
+            None => {}
         }
     }
-    Some(out)
+    Ok(out)
+}
+
+/// Where a request for `route` is served, or `None` for a 404: an
+/// authorization page on its own origin's host alone, or on the relay's when
+/// it opted in and has none; the rest on the relay's.
+fn served_at(relay: &Relay, route: McpRoute, headers: &HeaderMap) -> Option<String> {
+    let config = &relay.config;
+    let own = relay.origin().to_owned();
+    if route != McpRoute::Authorize {
+        return Some(own);
+    }
+    match &config.mcp_authorize_origin {
+        // One that is unusable (`Config::validate` refuses it) is no host's.
+        Some(_) => config
+            .mcp_authorize_origin()
+            .filter(|origin| host_is(origin, relay.origin(), headers)),
+        None => config.mcp_authorize_allow_relay_origin.then_some(own),
+    }
 }
 
 /// A `POST`'s body once its beginning is read.
@@ -126,45 +167,47 @@ struct Upload {
     /// Its whole length.
     total: usize,
     /// Read past the opening, and what is still to come.
-    read: Bytes,
+    read: BytesMut,
     rest: BodyDataStream,
 }
 
-/// Reads what `CardOpen` takes of a body. One longer than that must have
-/// said its length (`411`): the hub is told it before the rest is here.
-async fn open_body(relay: &Relay, declared: Option<u64>, body: Body) -> Result<Upload, (StatusCode, &'static str)> {
+/// Reads what `CardOpen` takes of a body, within the idle timeout in all. One
+/// longer than that must have said its length (`411`): the hub is told it
+/// before the rest is here.
+async fn open_body(relay: &Relay, declared: Option<u64>, body: Body) -> Result<Upload, Refusal> {
+    match timeout(relay.config.card_idle_timeout, read_opening(declared, body)).await {
+        Ok(opened) => opened,
+        Err(_) => Err((StatusCode::REQUEST_TIMEOUT, "the request body took too long")),
+    }
+}
+
+async fn read_opening(declared: Option<u64>, body: Body) -> Result<Upload, Refusal> {
     let declared = match declared.map(usize::try_from) {
         None => None,
         Some(Ok(n)) if n <= MAX_MCP_BODY => Some(n),
         Some(_) => return Err((StatusCode::PAYLOAD_TOO_LARGE, "request body too large")),
     };
-    let want = declared.map_or(MAX_CARD_BODY + 1, mcp_opening);
+    let short = (StatusCode::BAD_REQUEST, "the request body was cut short");
+    let want = declared.map(mcp_opening);
     let mut rest = body.into_data_stream();
     let mut read = BytesMut::new();
-    while read.len() < want {
-        match timeout(relay.config.card_idle_timeout, rest.next()).await {
-            Ok(Some(Ok(bytes))) => read.extend_from_slice(&bytes),
-            Ok(None) => break,
-            Ok(Some(Err(_))) => return Err((StatusCode::BAD_REQUEST, "the request body was cut short")),
-            Err(_) => return Err((StatusCode::REQUEST_TIMEOUT, "the request body stopped")),
+    while want.is_none_or(|want| read.len() < want) {
+        match rest.next().await {
+            Some(Ok(bytes)) if want.is_none() && read.len() + bytes.len() > MAX_CARD_BODY => {
+                let error = "a request body over 64 KiB needs a Content-Length";
+                return Err((StatusCode::LENGTH_REQUIRED, error));
+            }
+            Some(Ok(bytes)) => read.extend_from_slice(&bytes),
+            None if want.is_none() => break,
+            None | Some(Err(_)) => return Err(short),
         }
     }
-    let total = match declared {
-        Some(_) if read.len() < want => return Err((StatusCode::BAD_REQUEST, "the request body was cut short")),
-        Some(n) => n,
-        None if read.len() > MAX_CARD_BODY => {
-            return Err((
-                StatusCode::LENGTH_REQUIRED,
-                "a request body over 64 KiB needs a Content-Length",
-            ));
-        }
-        None => read.len(),
-    };
+    let total = declared.unwrap_or(read.len());
     let opening = read.split_to(mcp_opening(total)).freeze();
     Ok(Upload {
         opening,
         total,
-        read: read.freeze(),
+        read,
         rest,
     })
 }
@@ -175,6 +218,8 @@ enum UploadEnd {
     Short,
     /// The caller stopped sending.
     Stopped,
+    /// It did not all arrive in time.
+    TooLong,
     /// The hub grants no more credit.
     Stalled,
     /// The hub ended the stream (it may have answered already).
@@ -183,7 +228,9 @@ enum UploadEnd {
 
 /// Passes on what of the body did not fit `CardOpen`, as `Data` frames
 /// within the hub's credit. Nothing piles up here: the caller is read only
-/// as the hub takes more.
+/// as the hub takes more, a whole frame at a time however it cut its own, so
+/// a trickle neither costs a frame's overhead per byte nor starts the idle
+/// clock again.
 async fn upload(
     relay: &Relay,
     hub: &HubHandle,
@@ -194,16 +241,22 @@ async fn upload(
     let idle = relay.config.card_idle_timeout;
     let mut left = body.total - body.opening.len();
     while left > 0 {
-        if body.read.is_empty() {
-            body.read = match timeout(idle, body.rest.next()).await {
-                Ok(Some(Ok(bytes))) => bytes,
-                Ok(_) => return Err(UploadEnd::Short),
-                Err(_) => return Err(UploadEnd::Stopped),
-            };
-            continue;
+        let size = left.min(relay.config.max_frame as usize);
+        let whole = async {
+            while body.read.len() < size {
+                match body.rest.next().await {
+                    Some(Ok(bytes)) => body.read.extend_from_slice(&bytes),
+                    None | Some(Err(_)) => return false,
+                }
+            }
+            true
+        };
+        match timeout(idle, whole).await {
+            Ok(true) => {}
+            Ok(false) => return Err(UploadEnd::Short),
+            Err(_) => return Err(UploadEnd::Stopped),
         }
-        let size = body.read.len().min(relay.config.max_frame as usize).min(left);
-        let payload = body.read.split_to(size);
+        let payload = body.read.split_to(size).freeze();
         let cost = u32::try_from(data_cost(size)).unwrap_or(u32::MAX);
         match timeout(idle, credit.acquire_many(cost)).await {
             Ok(Ok(permit)) => permit.forget(),
@@ -245,13 +298,23 @@ pub(crate) async fn mcp(
     let target = parse_mcp_path(parts.uri.path());
     let route = target.as_ref().map_or(McpRoute::Endpoint, |t| t.route);
     let refuse = |status, error| own(&relay, route, status, error);
-    if !relay.rate_mcp.check(&client_ip(&relay.config, &parts.headers, peer)) {
+    let limited = || {
         Metrics::inc(&relay.metrics.rate_limited_total);
-        return with_retry_after(refuse(StatusCode::TOO_MANY_REQUESTS, "too many requests"), 60);
+        with_retry_after(refuse(StatusCode::TOO_MANY_REQUESTS, "too many requests"), 60)
+    };
+    let ip = client_ip(&relay.config, &parts.headers, peer);
+    if !relay.rate_mcp_address.check(&ip) {
+        return limited();
     }
     let Some((target, hub_id)) = target.and_then(|t| HubId::parse(t.hub_id).ok().map(|id| (t, id))) else {
         return refuse(StatusCode::NOT_FOUND, "not found");
     };
+    let Some(origin) = served_at(&relay, route, &parts.headers) else {
+        return refuse(StatusCode::NOT_FOUND, "not found");
+    };
+    if !relay.rate_mcp.check(&(hub_id.clone(), ip)) {
+        return limited();
+    }
     if parts.method == Method::OPTIONS && route.cors() {
         return preflight(route);
     }
@@ -266,8 +329,9 @@ pub(crate) async fn mcp(
     if query.len() > MAX_MCP_QUERY {
         return refuse(StatusCode::URI_TOO_LONG, "query too long");
     }
-    let Some(mut headers) = forwarded_headers(&parts.headers) else {
-        return refuse(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE, "request headers too large");
+    let mut headers = match forwarded_headers(&parts.headers) {
+        Ok(headers) => headers,
+        Err((status, error)) => return refuse(status, error),
     };
     // Before a byte of the body is read; asked again below, once it is.
     let takes = |hub: &Arc<HubHandle>| hub.mcp.load(Ordering::SeqCst);
@@ -294,7 +358,7 @@ pub(crate) async fn mcp(
         token: String::new(),
         path: target.path,
         query: query.to_owned(),
-        origin: relay.origin().to_owned(),
+        origin: origin.clone(),
         headers,
     };
     let head = match serde_json::to_vec(&head) {
@@ -320,7 +384,13 @@ pub(crate) async fn mcp(
         let Some(place) = Slot::take(&hub, |h| &h.mcp_uploads, MAX_MCP_UPLOADS) else {
             return busy(&relay, route);
         };
-        Some(place)
+        // Anyone may know a hub's id: one address must not hold every place.
+        let Some(own) = hub.mcp_uploads_per_ip.acquire(ip) else {
+            Metrics::inc(&relay.metrics.rate_limited_total);
+            let error = "too many large requests at once from this address";
+            return with_retry_after(refuse(StatusCode::TOO_MANY_REQUESTS, error), 30);
+        };
+        Some((place, own))
     } else {
         None
     };
@@ -348,15 +418,20 @@ pub(crate) async fn mcp(
     // From here, dropping the request (the caller went away) ends the stream.
     let answer_body = CardBody(state.clone());
 
-    if let Some(place) = uploading {
-        let sent = timeout(lifetime, upload(&relay, &hub, stream, &credit, body)).await;
-        drop(place);
-        match sent.unwrap_or(Err(UploadEnd::Stalled)) {
+    if let Some(places) = uploading {
+        let limit = relay.config.mcp_upload_timeout.min(lifetime);
+        let sent = timeout(limit, upload(&relay, &hub, stream, &credit, body)).await;
+        drop(places);
+        match sent.unwrap_or(Err(UploadEnd::TooLong)) {
             // A hub may answer without reading it all: its head, if it sent one, is next.
             Ok(()) | Err(UploadEnd::Hub) => {}
             Err(UploadEnd::Stopped) => {
                 state.end(close::IDLE_TIMEOUT, "the request body stopped");
                 return refuse(StatusCode::REQUEST_TIMEOUT, "the request body stopped");
+            }
+            Err(UploadEnd::TooLong) => {
+                state.end(close::IDLE_TIMEOUT, "the request body took too long");
+                return refuse(StatusCode::REQUEST_TIMEOUT, "the request body took too long");
             }
             Err(UploadEnd::Short) => {
                 state.end(close::GOING_AWAY, "the request body was cut short");
@@ -377,7 +452,7 @@ pub(crate) async fn mcp(
         Err(HeadFailure::Bad) => return refuse(StatusCode::BAD_GATEWAY, "bad answer from the hub"),
         Err(HeadFailure::Gone) => return refuse(StatusCode::BAD_GATEWAY, "the hub did not answer"),
     };
-    let headers = match mcp_answer_headers(&answer, route, relay.origin(), hub_id.as_str()) {
+    let headers = match mcp_answer_headers(&answer, route, &origin, hub_id.as_str()) {
         Ok(headers) => headers,
         Err(McpTooLarge) => {
             state.end(close::LIMIT, "mcp body too large");
@@ -394,7 +469,7 @@ pub(crate) async fn mcp(
             out.append(name, value);
         }
     }
-    secure(out, route, &mcp_csp(route, relay.origin(), hub_id.as_str()));
+    secure(out, route, &mcp_csp(route, &origin, hub_id.as_str()));
     if bodyless && !is_head {
         out.remove(header::CONTENT_LENGTH);
     }
@@ -439,8 +514,33 @@ mod tests {
                 ("origin", "https://claude.ai"),
             ]
         );
-        let long = HeaderValue::from_str(&"x".repeat(MAX_CARD_HEADER_VALUE + 1)).unwrap();
-        headers.insert(header::AUTHORIZATION, long);
-        assert!(forwarded_headers(&headers).is_none(), "refused, never dropped");
+        let status = |name: HeaderName, value: &[u8]| {
+            let mut headers = headers.clone();
+            headers.insert(name, HeaderValue::from_bytes(value).unwrap());
+            forwarded_headers(&headers)
+                .map(|sent| sent.len())
+                .map_err(|(s, _)| s.as_u16())
+        };
+        let auth = header::AUTHORIZATION;
+        assert_eq!(status(auth.clone(), &[b'x'; MAX_CARD_HEADER_VALUE]), Ok(4));
+        assert_eq!(status(auth.clone(), &[b'x'; MAX_CARD_HEADER_VALUE + 1]), Err(431));
+        assert_eq!(status(auth, "Bearer pea_\u{e9}".as_bytes()), Err(400), "never dropped");
+        assert_eq!(
+            status(header::USER_AGENT, b"caf\xe9"),
+            Ok(4),
+            "only a credential is worth it"
+        );
+        for (encoding, expected) in [
+            ("gzip", Err(415)),
+            ("identity, br", Err(415)),
+            ("Identity", Ok(4)),
+            ("", Ok(4)),
+        ] {
+            assert_eq!(
+                status(header::CONTENT_ENCODING, encoding.as_bytes()),
+                expected,
+                "{encoding}"
+            );
+        }
     }
 }

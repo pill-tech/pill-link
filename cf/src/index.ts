@@ -55,13 +55,20 @@
 //                                  a hub's MCP server (src/mcp.ts, docs/protocol.md "MCP"),
 //                                  its OAuth endpoints and discovery documents: answered by a
 //                                  hub that dialed ?mcp=1 over a card stream. 429 past
-//                                  MCP_LIMITER (CARD_LIMITER when it is unbound), per
-//                                  address, before the id is read; a browser's preflight is
-//                                  answered here; 404, 405, 411, 413 (4 MiB), 414 and 431
-//                                  without waking the hub; 503 when it is offline or takes
+//                                  MCP_ADDRESS_LIMITER, per address, before the id is read,
+//                                  and past MCP_LIMITER (CARD_LIMITER when it is unbound), per
+//                                  address and hub; a browser's preflight is
+//                                  answered here; 400, 404, 405, 408, 411, 413 (4 MiB), 414,
+//                                  415 and 431 without waking the hub; 503 when it is offline or takes
 //                                  none. The caller's Authorization passes through, never
-//                                  stored or logged. Always no-store; only
-//                                  /mcp/{hub_id}/oauth/authorize may be a page, sandboxed.
+//                                  stored or logged. Always no-store, never a page.
+//   GET|POST /mcp/{hub_id}/oauth/authorize
+//                                  the hub's OAuth authorization page, the one part of it a
+//                                  person sees: sandboxed, and only on
+//                                  PILL_LINK_MCP_AUTHORIZE_ORIGIN's host (404 elsewhere), or,
+//                                  with none set, on the relay's own when
+//                                  PILL_LINK_MCP_AUTHORIZE_ALLOW_RELAY_ORIGIN=1. Otherwise a 404
+//                                  that wakes no hub.
 //   GET /agent/SKILL.md, /agent/pill-agent.mjs
 //                                  the external agent skill (src/agent_skill.ts): static
 //   GET /.well-known/apple-app-site-association
@@ -69,8 +76,9 @@
 //                                  the mobile apps' claim on /pair/* (src/well_known.ts):
 //                                  JSON, public, max-age=3600, never a redirect
 // Every other route answers GET and HEAD only. On PILL_LINK_CARDS_ORIGIN's host
-// only /c/… and /healthz answer, and on PILL_LINK_DOWNLOADS_ORIGIN's only /d/…
-// and /healthz (404 otherwise).
+// only /c/… and /healthz answer, on PILL_LINK_DOWNLOADS_ORIGIN's only /d/… and
+// /healthz, and on PILL_LINK_MCP_AUTHORIZE_ORIGIN's only authorization pages and
+// /healthz (404 otherwise).
 // The legacy /v1/hub/connect (no id) is refused with 400: a relay that
 // routes by id before reading a byte needs the id up front.
 
@@ -129,6 +137,8 @@ import {
   MAX_MCP_QUERY,
   MCP_PREFIX,
   mcpAllow,
+  mcpAuthorizeOnRelay,
+  mcpAuthorizeOrigin,
   mcpError,
   mcpForwardBody,
   mcpMethodAllowed,
@@ -229,12 +239,14 @@ async function pair(env: Env, request: Request, hubId: string, ctx: ExecutionCon
  * buckets, signature checks), and a Rate Limiting outage must not take
  * pairing, status and tunnels down with it (cf/README.md). Pushes are the
  * exception: they spend this relay's Apple and Google credentials, so their
- * limits fail closed (src/push.ts).
+ * limits fail closed (src/push.ts). With `hubId`, the limit is that address's
+ * toward that hub alone.
  */
-async function allowed(limiter: RateLimit | undefined, request: Request): Promise<boolean> {
+async function allowed(limiter: RateLimit | undefined, request: Request, hubId?: string): Promise<boolean> {
   if (!limiter) return true;
   try {
-    return (await limiter.limit({ key: addressKey(request) })).success;
+    const key = addressKey(request);
+    return (await limiter.limit({ key: hubId === undefined ? key : `${key} ${hubId}` })).success;
   } catch {
     return true;
   }
@@ -376,33 +388,43 @@ async function download(request: Request, env: WorkerEnv, url: URL): Promise<Res
 }
 
 /**
- * `/mcp/{hub_id}[/…]` and its discovery documents: limited per address before anything is read (MCP_LIMITER, else
- * CARD_LIMITER), checked against the protocol's paths, methods and sizes (all without waking the hub), then handed to the
+ * Where an authorization page asked for at `url` is served: its own origin, or the relay's when it opted in with none set.
+ * Null: not here, a 404.
+ */
+function authorizeServedAt(env: WorkerEnv, request: Request, url: URL): string | null {
+  const own = mcpAuthorizeOrigin(env);
+  if (own !== null) return onHostOf(url, own, env.PILL_LINK_PUBLIC_URL) ? own : null;
+  return mcpAuthorizeOnRelay(env) ? relayOrigin(env, request) : null;
+}
+
+/**
+ * `/mcp/{hub_id}[/…]` and its discovery documents: limited per address before anything is read (MCP_ADDRESS_LIMITER) and
+ * then per address and hub (MCP_LIMITER, else CARD_LIMITER), since a hosted agent's many users share its addresses;
+ * checked against the protocol's paths, methods and sizes (all without waking the hub), then handed to the
  * hub's object as a fresh request: the head it builds, and the body, streamed past its first 64 KiB. The caller's
  * Authorization is in that head and nowhere else.
  */
 async function mcp(request: Request, env: WorkerEnv, url: URL): Promise<Response> {
   const target = parseMcpPath(url.pathname);
   const route = target?.route ?? "endpoint";
-  if (!(await allowed(env.MCP_LIMITER ?? env.CARD_LIMITER, request))) {
-    return mcpError(route, 429, "too many requests", { "Retry-After": String(CARD_LIMITER_RETRY_AFTER_S) });
-  }
+  const limited = () => mcpError(route, 429, "too many requests", { "Retry-After": String(CARD_LIMITER_RETRY_AFTER_S) });
+  if (!(await allowed(env.MCP_ADDRESS_LIMITER, request))) return limited();
   if (!target) return mcpError(route, 404, "not found");
+  const servedAt = route === "authorize" ? authorizeServedAt(env, request, url) : relayOrigin(env, request);
+  if (servedAt === null) return mcpError(route, 404, "not found");
+  if (!(await allowed(env.MCP_LIMITER ?? env.CARD_LIMITER, request, target.hubId))) return limited();
   const preflight = request.method === "OPTIONS" ? mcpPreflight(route) : null;
   if (preflight) return preflight;
   if (!mcpMethodAllowed(route, request.method)) return mcpError(route, 405, "method not allowed", { Allow: mcpAllow(route) });
   const query = url.search.startsWith("?") ? url.search.slice(1) : url.search;
   if (new TextEncoder().encode(query).length > MAX_MCP_QUERY) return mcpError(route, 414, "query too long");
   const headers = mcpRequestHeaders(request.headers, MAX_CARD_HEADER_VALUE);
-  if (!headers) return mcpError(route, 431, "request headers too large");
+  if ("error" in headers) return mcpError(route, headers.status, headers.error);
   const post = request.method === "POST";
   const pieces = new Pieces(post ? request.body : null);
   try {
     const body = await openMcpBody(pieces, post ? declaredLength(request.headers) : null);
-    if ("error" in body) {
-      pieces.cancel();
-      return mcpError(route, body.status, body.error);
-    }
+    if ("error" in body) return mcpError(route, body.status, body.error);
     // Counted here, never copied from the caller's own header.
     if (post) headers.push(["content-length", String(body.total)]);
     const head = encodeRequestHead({
@@ -410,17 +432,21 @@ async function mcp(request: Request, env: WorkerEnv, url: URL): Promise<Response
       token: "",
       path: target.path,
       query,
-      origin: relayOrigin(env, request),
+      origin: servedAt,
       headers,
     });
     if (new TextEncoder().encode(head).length > MAX_CARD_HEAD_JSON) {
       pieces.cancel();
       return mcpError(route, 431, "request headers too large");
     }
+    const inner = new Headers({ "Content-Type": "application/octet-stream" });
+    // For the object's own cap on uploads per address; the hub is never told it.
+    const address = request.headers.get("CF-Connecting-IP");
+    if (address) inner.set("CF-Connecting-IP", address);
     // `duplex` is Node's (cf/test): its fetch asks for it with a streamed body. Workers ignore it.
     const init: RequestInit & { duplex: "half" } = {
       method: "POST",
-      headers: { "Content-Type": "application/octet-stream" },
+      headers: inner,
       body: mcpForwardBody(encodeCardEnvelope(head, body.opening), pieces, body.total - body.opening.length),
       duplex: "half",
     };
@@ -446,14 +472,20 @@ async function route(request: Request, env: WorkerEnv, ctx: ExecutionContext): P
   const url = new URL(request.url);
   const path = url.pathname;
   const parts = path.split("/");
-  // The cards origin answers cards and health only, the downloads origin downloads and health only: never pairing,
-  // secrets, hubs or tunnels.
+  // The cards origin answers cards and health only, the downloads origin downloads and health only, the authorize origin
+  // authorization pages and health only: never pairing, secrets, hubs or tunnels.
   const cards = cardsOrigin(env);
   const downloads = downloadsOrigin(env);
   const onCards = cards !== null && onHostOf(url, cards, env.PILL_LINK_PUBLIC_URL);
   const onDownloads = downloads !== null && onHostOf(url, downloads, env.PILL_LINK_PUBLIC_URL);
-  if (onCards || onDownloads) {
-    const answers = (onCards && isCardPath(path)) || (onDownloads && isDownloadRoute(path)) || path === "/healthz";
+  const authorize = mcpAuthorizeOrigin(env);
+  const onAuthorize = authorize !== null && onHostOf(url, authorize, env.PILL_LINK_PUBLIC_URL);
+  if (onCards || onDownloads || onAuthorize) {
+    const answers =
+      (onCards && isCardPath(path)) ||
+      (onDownloads && isDownloadRoute(path)) ||
+      (onAuthorize && parseMcpPath(path)?.route === "authorize") ||
+      path === "/healthz";
     // A download's 404 still carries the download headers.
     if (!answers) return isDownloadRoute(path) ? downloadError(404, "not found") : text("not found\n", 404);
   }

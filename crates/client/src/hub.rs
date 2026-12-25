@@ -46,6 +46,10 @@ const MAX_STREAMS: usize = 65_536;
 /// keeps to ([`pill_link_protocol::mcp::MAX_MCP_UPLOADS`]), which counts one
 /// as over a moment before its last frames arrive here.
 const MAX_UPLOADS: usize = 2 * pill_link_protocol::mcp::MAX_MCP_UPLOADS;
+/// The bytes of such bodies a hub holds at once, from their first frame until
+/// the hub takes the request off its queue: a hub slow to take them turns more
+/// away rather than hold every place in its queue at 4 MiB each.
+const MAX_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
 /// How long such a body may carry nothing before the hub gives it up.
 const UPLOAD_IDLE: Duration = Duration::from_secs(60);
 /// The largest per-stream window a hub accepts from a relay.
@@ -267,11 +271,18 @@ impl Shared {
     }
 }
 
+/// A card request waiting for the hub to take it, with its body's share of
+/// [`MAX_UPLOAD_BYTES`] (an upload's only) until then.
+struct Queued {
+    request: CardRequest,
+    _bytes: Option<OwnedSemaphorePermit>,
+}
+
 /// A hub's connection to the relay.
 pub struct HubConnection {
     welcome: Welcome,
     incoming: mpsc::Receiver<PendingStream>,
-    cards: Option<mpsc::Receiver<CardRequest>>,
+    cards: Option<mpsc::Receiver<Queued>>,
     ended: watch::Receiver<Option<Disconnect>>,
     stop: Option<oneshot::Sender<()>>,
 }
@@ -436,6 +447,7 @@ impl HubConnection {
             recv_window: u64::from(welcome.limits.window),
             max_frame: welcome.limits.max_frame as usize,
             uploads: Arc::new(Semaphore::new(MAX_UPLOADS)),
+            upload_bytes: Arc::new(Semaphore::new(MAX_UPLOAD_BYTES)),
             ended: ended_tx,
             base,
             last_seen,
@@ -467,7 +479,7 @@ impl HubConnection {
     /// [`HubOptions::cards`], [`HubOptions::downloads`] and
     /// [`HubOptions::mcp`]).
     pub async fn accept_card(&mut self) -> Option<CardRequest> {
-        self.cards.as_mut()?.recv().await
+        self.cards.as_mut()?.recv().await.map(|queued| queued.request)
     }
 
     /// The next stream or card (or download) request, whichever comes first
@@ -478,7 +490,7 @@ impl HubConnection {
         match (self.cards.as_mut(), cards) {
             (Some(queue), true) => tokio::select! {
                 pending = incoming.recv() => pending.map(Accepted::Stream),
-                request = queue.recv() => Some(request.map_or(Accepted::CardsDone, Accepted::Card)),
+                request = queue.recv() => Some(request.map_or(Accepted::CardsDone, |queued| Accepted::Card(queued.request))),
             },
             _ => incoming.recv().await.map(Accepted::Stream),
         }
@@ -657,7 +669,7 @@ struct Reader {
     shared: Arc<Shared>,
     incoming: mpsc::Sender<PendingStream>,
     /// Where card requests go; `None` when the hub takes none.
-    cards: Option<mpsc::Sender<CardRequest>>,
+    cards: Option<mpsc::Sender<Queued>>,
     identity: Arc<HubIdentity>,
     options: HubOptions,
     recv_window: u64,
@@ -665,6 +677,8 @@ struct Reader {
     max_frame: usize,
     /// Room for request bodies still arriving ([`MAX_UPLOADS`]).
     uploads: Arc<Semaphore>,
+    /// And for their bytes, until the hub takes them ([`MAX_UPLOAD_BYTES`]).
+    upload_bytes: Arc<Semaphore>,
     ended: Arc<watch::Sender<Option<Disconnect>>>,
     base: Instant,
     last_seen: Arc<AtomicU64>,
@@ -873,16 +887,16 @@ impl Reader {
                 }
             }
         }
-        match cards.try_send(request) {
+        match cards.try_send(Queued { request, _bytes: None }) {
             Ok(()) => {}
             // Dropping the request aborts its reply (4029 here, said first).
-            Err(TrySendError::Full(request)) => {
+            Err(TrySendError::Full(queued)) => {
                 handle.close_now(close::LIMIT, "the hub is busy");
-                drop(request);
+                drop(queued);
             }
-            Err(TrySendError::Closed(request)) => {
+            Err(TrySendError::Closed(queued)) => {
                 handle.close_now(close::HUB_GONE, "the hub is not accepting cards");
-                drop(request);
+                drop(queued);
             }
         }
         Ok(())
@@ -897,9 +911,15 @@ impl Reader {
         total: usize,
         rx: mpsc::UnboundedReceiver<Incoming>,
         handle: &Arc<HubStream>,
-        cards: mpsc::Sender<CardRequest>,
+        cards: mpsc::Sender<Queued>,
     ) {
-        let (Ok(room), Ok(place)) = (self.uploads.clone().try_acquire_owned(), cards.try_reserve_owned()) else {
+        // At most MAX_MCP_BODY (`mcp_body_len`).
+        let bytes = u32::try_from(total).unwrap_or(u32::MAX);
+        let (Ok(room), Ok(bytes), Ok(place)) = (
+            self.uploads.clone().try_acquire_owned(),
+            self.upload_bytes.clone().try_acquire_many_owned(bytes),
+            cards.try_reserve_owned(),
+        ) else {
             // Dropping the request aborts its reply (4029 here, said first).
             handle.close_now(close::LIMIT, "the hub is busy");
             return;
@@ -909,7 +929,7 @@ impl Reader {
             stream: handle.clone(),
         };
         tokio::spawn(async move {
-            let mut body = Vec::with_capacity(request.body.len());
+            let mut body = Vec::with_capacity(total);
             body.extend_from_slice(&request.body);
             while body.len() < total {
                 match tokio::time::timeout(UPLOAD_IDLE, rx.recv()).await {
@@ -924,7 +944,10 @@ impl Reader {
             }
             drop(room);
             request.body = Bytes::from(body);
-            place.send(request);
+            place.send(Queued {
+                request,
+                _bytes: Some(bytes),
+            });
         });
     }
 

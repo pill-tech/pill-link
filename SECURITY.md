@@ -52,8 +52,15 @@ something other than what was released (checksums, signatures, image contents).
 - **MCP requests pass through, and stay nowhere.** `/mcp/{hub_id}` is the one route that carries a
   caller's credential (`Authorization`) in the clear, for agents that cannot dial an encrypted
   tunnel. Both relays hold it only while they pass it on: never stored, counted or logged. The hub
-  checks it. Only `/mcp/{hub_id}/oauth/authorize` may be a page, and no script runs in it
-  ([`docs/protocol.md`](docs/protocol.md#mcp-mcphub_id)).
+  checks it ([`docs/protocol.md`](docs/protocol.md#mcp-mcphub_id)).
+- **Hubs' pages off the relay's domain.** Anyone can register a hub, so nothing a hub writes for a
+  person to read is shown on the domain pairing links use unless whoever runs the relay opts in. Its
+  OAuth authorization page, `/mcp/{hub_id}/oauth/authorize`, is served on
+  `PILL_LINK_MCP_AUTHORIZE_ORIGIN` alone, a host that answers only that and `/healthz`, and is a 404
+  everywhere with none set. No script runs in it, and its forms post only to itself. An origin that is
+  malformed, or on the hostname of the relay, the app, the secret form, the cards or the downloads
+  origin, stops the Rust relay from starting and turns the page off on the Cloudflare relay
+  ([`docs/protocol.md`](docs/protocol.md#authorize-origin)).
 - **Origin binding.** Hubs sign the relay's origin (scheme, host and port, never a path) into their
   proof of key, and the relay refuses a proof signed for any other origin, so a proof captured at
   one relay is useless at another. `PILL_LINK_PUBLIC_URL` must be exactly the origin hubs dial; it

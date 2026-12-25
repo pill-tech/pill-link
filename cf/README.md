@@ -247,13 +247,27 @@ hub's cookies, redirects or links; an active or malformed `Content-Type` (HTML, 
 
 `/mcp/{hub_id}`, the OAuth endpoints below it and its two discovery documents under `/.well-known/`
 are a hub's MCP server, for agents that can only be given a URL (docs/protocol.md, "MCP"), always on,
-on the relay's own host alone. The Worker limits them per address (`MCP_LIMITER`, 300 a minute;
-`CARD_LIMITER` while it is unbound), answers preflights and refuses what the protocol does not allow
-without waking the hub. Only hubs that dialed with `?mcp=1` are asked.
+on the relay's own host alone. The Worker limits them per address (`MCP_ADDRESS_LIMITER`, 3,000 a
+minute, before the hub id is read), then per address and hub (`MCP_LIMITER`, 300 a minute;
+`CARD_LIMITER` while it is unbound), since a hosted agent's many users share its addresses. It answers
+preflights and refuses what the protocol does not allow without waking the hub. Only hubs that dialed
+with `?mcp=1` are asked.
+
+**The OAuth authorization page needs an origin of its own.** `/mcp/{hub_id}/oauth/authorize` is a
+page a hub writes, and anyone can register a hub, so it is a 404 that wakes no hub until
+`PILL_LINK_MCP_AUTHORIZE_ORIGIN` is set: an origin on a separate registrable domain, with a custom
+domain route of its own beside the relay's. That host answers only those pages and `/healthz`, and the
+relay's own answers 404 to them, never a redirect. A malformed one, or one on the hostname of the
+public URL, the app, the secret form, the cards or the downloads origin, **fails closed**: a 404
+everywhere. A self-hosted relay whose hubs are all its owner's may set
+`PILL_LINK_MCP_AUTHORIZE_ALLOW_RELAY_ORIGIN=1` instead. Until one is set, agents that sign in with OAuth
+cannot connect; those given a key can. pill.link's is to be `https://auth.pillusercontent.com`: the
+steps are in `wrangler.toml`, in the order they must be deployed.
 
 A body's first 64 KiB goes in `CardOpen`; the rest is streamed through the Worker and the object, a
 64 KiB piece at a time and only as the hub's socket drains, so a 4 MiB upload never waits in memory
-whole. Answers wait in the cards' 8 MiB budget. The caller's `Authorization` is in the request head
+whole. The first part has 30 s to arrive and the rest 60 s more. A hub takes 8 such uploads at once, 2
+from one address, so that nobody who knows its id can hold them all. Answers wait in the cards' 8 MiB budget. The caller's `Authorization` is in the request head
 the object passes on, and nowhere else.
 
 `/agent/SKILL.md` and `/agent/pill-agent.mjs` are static files bundled in

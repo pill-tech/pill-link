@@ -231,6 +231,8 @@ All settings come from environment variables; `pill-link --help` lists them, and
 | `PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN` | `0` | `1`: with no cards origin set, serve cards on the relay's own origin, sandboxed. Any hub's pages then appear on the domain your pairing links use: for a relay whose hubs are all yours. **Before this setting existed, that was the default:** a relay that serves cards with no cards origin must now set one of the two |
 | `PILL_LINK_DOWNLOADS_ORIGIN` | unset (downloads on the relay's own origin) | the origin downloads (`/d/{hub_id}/{token}`) are served on, such as `https://dl.example.com`, best on a separate registrable domain; never on the hostname of the relay, the app, the cards origin or the secret form. It answers nothing but downloads and `/healthz`, and the relay's own origin then serves none: `/d/…` there is a 404 |
 | `PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN` | `0` | `1`: with a downloads origin set, `/d/…` on the relay's own origin is a 307 there instead of a 404, for links handed out before |
+| `PILL_LINK_MCP_AUTHORIZE_ORIGIN` | unset (off: 404) | the origin hubs' OAuth authorization pages (`/mcp/{hub_id}/oauth/authorize`) are served on, such as `https://auth.example.com`, best on a separate registrable domain; never on the hostname of the relay, the app, the secret form, the cards or the downloads origin. It answers only those and `/healthz` |
+| `PILL_LINK_MCP_AUTHORIZE_ALLOW_RELAY_ORIGIN` | `0` | `1`: with no such origin, serve them on the relay's own. Any hub's page then appears on the domain your pairing links use: only for a relay whose hubs are all yours |
 | `PILL_LINK_CLIENT_IP_HEADER` | unset (peer address) | client address header from a trusted proxy, such as `fly-client-ip` |
 | `PILL_LINK_METRICS_TOKEN` | unset (`/metrics` off) | bearer token for Prometheus `/metrics` (16+ characters) |
 | `PILL_LINK_MAX_FRAME` | `17408` | largest frame payload, in bytes (17408 to 1048576). A card's `CardOpen` (up to 81,933 bytes) is the one frame that may exceed it: hubs that take cards accept it |
@@ -254,7 +256,8 @@ All settings come from environment variables; `pill-link --help` lists them, and
 | `PILL_LINK_RATE_PAIR` | `60/20` | pairing links opened per minute per address |
 | `PILL_LINK_RATE_SECRET` | `60/20` | secret links opened per minute per address |
 | `PILL_LINK_RATE_CARD` | `60/60` | card and download requests (`/c/…`, `/d/…`) per minute per address, counted before the hub id is read |
-| `PILL_LINK_RATE_MCP` | `300/300` | MCP requests (`/mcp/…` and its `/.well-known/` documents) per minute per address, counted before the hub id is read |
+| `PILL_LINK_RATE_MCP` | `300/300` | MCP requests (`/mcp/…` and its `/.well-known/` documents) per minute per address and hub |
+| `PILL_LINK_RATE_MCP_ADDRESS` | ten times `PILL_LINK_RATE_MCP` | the same over every hub, counted before the hub id is read |
 | `PILL_LINK_MAX_DOWNLOAD_BYTES` | `2147483648` | the largest download body (`/d/{hub_id}/{token}`), in bytes (1 MiB to 16 GiB): a longer declared length is a 502, a longer stream is cut off. Streamed through a window of `min(1 MiB, card share / 8)` (256 KiB at the default 2 MiB per-hub card share), never held whole: about `window / RTT` of throughput per download |
 | `PILL_LINK_DOWNLOAD_LIFETIME_SECS` | `1800` | the longest a download may be open, in whole seconds (60 to 14400), however steadily it moves |
 | `PILL_LINK_RATE_STREAM_OPEN` | `600/120` | new streams per minute per address per hub; a hub takes ten times that from all addresses |
@@ -273,6 +276,7 @@ All settings come from environment variables; `pill-link --help` lists them, and
 | `GET`/`HEAD`/`POST /c/{hub_id}/{token}[/…]` | cards (off until a cards origin is set, or `PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN=1`): plain HTTP a hub that opted in answers through its connection (not end-to-end encrypted: cards are public links), sandboxed CSP, brute-force protection on `/unlock`, a static 503 when the hub is offline ([`docs/protocol.md`](docs/protocol.md#cards-chub_idtoken)) |
 | `GET`/`HEAD /d/{hub_id}/{token}[/{filename}]` | one-shot downloads: a hub that dialed `?downloads=1` streams a file through its connection, always as an attachment nothing can run (sandboxed CSP, `nosniff`, `private, no-store`), on `PILL_LINK_DOWNLOADS_ORIGIN` when it is set, else the relay's own origin, up to `PILL_LINK_MAX_DOWNLOAD_BYTES` ([`docs/protocol.md`](docs/protocol.md#downloads-dhub_idtokenfilename)) |
 | `GET`/`POST`/`DELETE /mcp/{hub_id}[/…]`, `GET /.well-known/oauth-*/mcp/{hub_id}` | the MCP server of a hub that dialed `?mcp=1`, for agents that can only be given a URL: plain HTTPS passed on, not end-to-end encrypted, never stored or logged ([`docs/protocol.md`](docs/protocol.md#mcp-mcphub_id)) |
+| `GET`/`POST /mcp/{hub_id}/oauth/authorize` | that hub's OAuth authorization page (off until `PILL_LINK_MCP_AUTHORIZE_ORIGIN` is set, and then on that origin alone, or `PILL_LINK_MCP_AUTHORIZE_ALLOW_RELAY_ORIGIN=1`): sandboxed, no script runs in it ([`docs/protocol.md`](docs/protocol.md#authorize-origin)) |
 | `GET /agent/SKILL.md`, `/agent/pill-agent.mjs` | the skill for external agents, static |
 | `GET /metrics` | Prometheus text, with the bearer token only |
 | `WS /v1/hub/connect/{hub_id}` | hubs (the legacy `/v1/hub/connect` still works here, for older hubs) |

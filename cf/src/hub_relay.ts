@@ -37,7 +37,7 @@
 
 import { DurableObject } from "cloudflare:workers";
 
-import { type AddressTier, fullTier, pendingToEvict, streamToEvict } from "./address.ts";
+import { type AddressTier, type OpenStream, fullTier, pendingToEvict, streamToEvict } from "./address.ts";
 import { base64urlDecode, base64urlEncode, isHubAuth, randomBytes, verifyAuth } from "./auth.ts";
 import {
   CARD_HEAD_TIMEOUT_MS,
@@ -86,12 +86,14 @@ import {
   downloadOffline,
   takesDownloads,
 } from "./download.ts";
-import { relayOrigin, requestAddressTiers } from "./http.ts";
+import { addressKey, relayOrigin, requestAddressTiers } from "./http.ts";
 import {
   MAX_MCP_BODY,
   MAX_MCP_RESPONSE,
   MAX_MCP_UPLOADS,
+  MAX_MCP_UPLOADS_PER_ADDRESS,
   MCP_HEAD_TIMEOUT_MS,
+  MCP_UPLOAD_TIMEOUT_MS,
   type McpRoute,
   Pieces,
   mcpAnswer,
@@ -102,6 +104,7 @@ import {
   mcpHeadRoute,
   mcpOffline,
   mcpOpening,
+  mcpTooManyUploads,
   takesMcp,
 } from "./mcp.ts";
 import {
@@ -158,7 +161,9 @@ export interface Env {
   SECRET_LIMITER?: RateLimit;
   /** Card requests (`/c/…`) per address, before the hub id is read (src/card.ts). */
   CARD_LIMITER?: RateLimit;
-  /** MCP requests (`/mcp/…`) per address, before the hub id is read (src/mcp.ts); unbound: CARD_LIMITER. */
+  /** MCP requests (`/mcp/…`) per address, before the hub id is read (src/mcp.ts). */
+  MCP_ADDRESS_LIMITER?: RateLimit;
+  /** MCP requests per address and hub; unbound: CARD_LIMITER. */
   MCP_LIMITER?: RateLimit;
   /**
    * Where cards are served (`https://cards.pill.link`): `/c/…` elsewhere is a
@@ -183,6 +188,18 @@ export interface Env {
    * is a 307 there. Unset: a 404. Neither wakes the hub.
    */
   PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN?: string;
+  /**
+   * Where hubs' OAuth authorization pages (`/mcp/{hub_id}/oauth/authorize`)
+   * are served (`https://auth.example.com`), on a host of its own: it answers
+   * only those and `/healthz`, and they are a 404 elsewhere. Unset: a 404
+   * everywhere, unless PILL_LINK_MCP_AUTHORIZE_ALLOW_RELAY_ORIGIN opts in.
+   */
+  PILL_LINK_MCP_AUTHORIZE_ORIGIN?: string;
+  /**
+   * `1` or `true`: with no such origin set, serve them on the relay's own (a
+   * self-hosted relay; still sandboxed).
+   */
+  PILL_LINK_MCP_AUTHORIZE_ALLOW_RELAY_ORIGIN?: string;
   /**
    * Optional zero-knowledge metrics (src/metrics.ts): a Workers Analytics
    * Engine dataset and the secret pepper of hub cohort hashes. Both or
@@ -789,8 +806,8 @@ export class HubRelay extends DurableObject<Env> {
   private readonly cards = new Map<number, CardStream>();
   /** Every card not yet ended, its body's tail still unread included (`cards` lets go at the hub's Close). */
   private readonly liveCards = new Set<CardStream>();
-  /** MCP requests whose bodies are still on their way to the hub. */
-  private mcpUploads = 0;
+  /** MCP requests whose bodies are still on their way to the hub, by the address they come from. */
+  private readonly mcpUploads = new Set<OpenStream>();
   /** The guard's storage reads and writes, one after another: parallel unlocks never read a stale record. */
   private guardChain: Promise<unknown> = Promise.resolve();
   /** Guard records past GUARD_MAX_RECORDS, in memory only (lost to a hibernation; never refused an unlock for it). */
@@ -2160,7 +2177,10 @@ export class HubRelay extends DurableObject<Env> {
     const headBytes = await pieces.take(Math.min(headLen, MAX_CARD_HEAD));
     const head = decodeRequestHead(new TextDecoder().decode(headBytes));
     const total = head ? mcpBodyLength(head.headers) : 0;
-    if (!head || !(total <= MAX_MCP_BODY)) return mcpError("endpoint", 400, "bad MCP request");
+    if (!head || !(total >= 0 && total <= MAX_MCP_BODY)) {
+      pieces.cancel();
+      return mcpError("endpoint", 400, "bad MCP request");
+    }
     const route = mcpHeadRoute(head.path);
     const body = await pieces.take(mcpOpening(total));
     const rest = total - body.length;
@@ -2170,9 +2190,14 @@ export class HubRelay extends DurableObject<Env> {
       pieces.cancel();
       return mcpOffline(route);
     }
-    if (this.cardsFull() || (rest > 0 && this.mcpUploads >= MAX_MCP_UPLOADS)) {
+    if (this.cardsFull() || (rest > 0 && this.mcpUploads.size >= MAX_MCP_UPLOADS)) {
       pieces.cancel();
       return mcpBusy(route);
+    }
+    // Anyone may know a hub's id: one address must not hold every place the hub has for long bodies.
+    if (rest > 0 && fullTier([...this.mcpUploads], requestAddressTiers(request), MAX_MCP_UPLOADS_PER_ADDRESS, MAX_MCP_UPLOADS)) {
+      pieces.cancel();
+      return mcpTooManyUploads(route);
     }
     const { card, answer } = this.openCard(hub, headBytes, body, {
       facts: { method: head.method, subpath: head.path, cookie: false },
@@ -2184,7 +2209,7 @@ export class HubRelay extends DurableObject<Env> {
       servedAt: null,
       guard: null,
     });
-    if (rest > 0) void this.mcpUpload(hub.ws, card, pieces, rest);
+    if (rest > 0) void this.mcpUpload(hub.ws, card, pieces, rest, addressKey(request));
     else this.awaitHead(card);
     await this.probeIfQuiet(hub.ws, hub.att);
     return answer;
@@ -2195,14 +2220,20 @@ export class HubRelay extends DurableObject<Env> {
    * so one piece (64 KiB) is held here at most. No credit is counted: a whole body and its frames' overhead fit the
    * window every stream starts with (MAX_MCP_BODY, WINDOW), so the hub never has to grant any.
    */
-  private async mcpUpload(ws: WebSocket, card: CardStream, pieces: Pieces, left: number): Promise<void> {
-    this.mcpUploads += 1;
+  private async mcpUpload(ws: WebSocket, card: CardStream, pieces: Pieces, left: number, from: string): Promise<void> {
+    const place = { key: from, at: Date.now() };
+    this.mcpUploads.add(place);
     let idle: ReturnType<typeof setTimeout> | null = null;
     // Cancelled, the read that waits for the caller ends too.
     const stop = (status: number, code: number, reason: string, message = reason) => {
       this.cardAbort(card, status, code, reason, message);
       pieces.cancel();
     };
+    // However steadily it trickles: a place among the uploads is never held longer.
+    const deadline = setTimeout(
+      () => stop(408, CODE.IDLE_TIMEOUT, "the request body took too long"),
+      MCP_UPLOAD_TIMEOUT_MS,
+    );
     try {
       while (left > 0) {
         idle = setTimeout(() => stop(408, CODE.IDLE_TIMEOUT, "the request body stopped"), CARD_IDLE_TIMEOUT_MS);
@@ -2228,7 +2259,8 @@ export class HubRelay extends DurableObject<Env> {
       stop(400, CODE.GOING_AWAY, "the request body was cut short");
     } finally {
       if (idle !== null) clearTimeout(idle);
-      this.mcpUploads -= 1;
+      clearTimeout(deadline);
+      this.mcpUploads.delete(place);
     }
   }
 

@@ -69,7 +69,13 @@ SETTINGS (environment):
                                      https://dl.example.com (default: this relay's own origin)
     PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN  1 sends /d/ on this relay's own origin there (307)
                                      instead of answering 404 (default 0)
-    PILL_LINK_RATE_MCP               /mcp/ requests, per minute[/burst] per address (default 300/300)
+    PILL_LINK_RATE_MCP               /mcp/ requests, per minute[/burst] per address and hub (default 300/300)
+    PILL_LINK_RATE_MCP_ADDRESS       the same over every hub, per address (default 10x that)
+    PILL_LINK_MCP_AUTHORIZE_ORIGIN   origin hubs' OAuth pages (/mcp/{hub_id}/oauth/authorize) are served
+                                     on, and nowhere else, e.g. https://auth.example.com
+                                     (default: none, they are off)
+    PILL_LINK_MCP_AUTHORIZE_ALLOW_RELAY_ORIGIN  1 serves them on this relay's own origin when no
+                                     such origin is set (default 0: they answer 404)
     PILL_LINK_MAX_DOWNLOAD_BYTES     largest /d/ download body, 1 MiB to 16 GiB (default 2147483648)
     PILL_LINK_DOWNLOAD_LIFETIME_SECS longest a /d/ download may be open, 60 to 14400 (default 1800)
     PILL_LINK_PUSH_TOPICS            APNs bundle ids a push may name, comma-separated (default dev.pill.app)

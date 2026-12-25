@@ -196,6 +196,7 @@ test("MCP requests through the relay to the Rust echo hub: 4 MiB each way in wor
   const chunked = await call(new Blob(["{}"]).stream());
   assert.equal(await chunked.text(), "{}", "short, chunked: taken whole");
   assert.equal((await fetch(mcp, { method: "OPTIONS" })).status, 204);
+  assert.equal((await fetch(`${mcp}/oauth/authorize`)).status, 404, "a hub's page needs an origin of its own");
   assert.equal((await fetch(`${relay}/agent/SKILL.md`)).headers.get("content-type"), "text/markdown; charset=utf-8");
   assert.equal(((await (await fetch(`${relay}/v1/hub/${id}/status`)).json()) as { online?: boolean }).online, true);
 });

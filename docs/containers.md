@@ -55,6 +55,7 @@ The proxy needs WebSockets on and idle timeouts above the relay's 20 s ping; see
 | `PILL_LINK_SECRETS_URL` | unset | where secret-intake links send browsers, as `<url>/{hub_id}?relay=…`: a plain http(s) URL with a host and no fragment |
 | `PILL_LINK_CARDS_ORIGIN` | unset (cards off: `404`) | the origin cards (`/c/{hub_id}/{token}`) are served on, such as `https://cards.example.com`. It must reach this relay too: the bundled Caddy serves `PILL_LINK_PUBLIC_URL` alone, so give it a proxy of your own |
 | `PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN` | unset (off) | `1`: with no cards origin, serve cards on the relay's own origin, sandboxed. Any hub's pages then appear on the domain your pairing links use: only for a relay whose hubs are all yours |
+| `PILL_LINK_MCP_AUTHORIZE_ORIGIN` / `PILL_LINK_MCP_AUTHORIZE_ALLOW_RELAY_ORIGIN` | unset (off: `404`) | the same two for hubs' OAuth authorization pages (`/mcp/{hub_id}/oauth/authorize`), which agents that sign in over MCP need |
 | `PILL_LINK_CLIENT_IP_HEADER` | `x-forwarded-for` | empty for a TCP proxy, to count peers by their own address |
 | `PILL_LINK_METRICS_TOKEN` | unset | enables `/metrics` |
 | `PILL_LINK_BIND` / `PILL_LINK_PORT` | `127.0.0.1` / `8080` | where the relay is published on the host; `0.0.0.0` only for a proxy on another machine, and then trust its header only if nothing else can reach the port |

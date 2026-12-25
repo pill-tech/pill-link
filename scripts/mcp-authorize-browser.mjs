@@ -1,12 +1,13 @@
 // The MCP authorization page's CSP in real browsers (Chromium and WebKit, via
 // Playwright): run by scripts/card-csp-browser.sh against a real Rust relay
-// and the card_page_hub example. The page is on the relay's own origin, so no
-// script may run in it; what an authorization needs must work without one: its
-// style, a form posted back to the hub, polling with
-// <meta http-equiv="refresh">, and the last redirect to the client's callback
-// on another origin. A form to anywhere else is refused.
+// and the card_page_hub example. No script may run in the page; what an
+// authorization needs must work without one: its style, a form posted back to
+// itself, polling with <meta http-equiv="refresh">, and the last redirect to
+// the client's callback on another origin. A form to anywhere else is refused,
+// the rest of the hub's own MCP routes included.
 //
-// Env: AUTHORIZE_URL (https://<relay>/mcp/<hub_id>/oauth/authorize).
+// Env: AUTHORIZE_URL (<origin>/mcp/<hub_id>/oauth/authorize), served on the
+// authorize origin or the relay's own.
 
 import http from "node:http";
 import { chromium, webkit } from "playwright";
@@ -38,12 +39,13 @@ for (const [name, launcher] of Object.entries({ chromium, webkit })) {
   check((await page.title()) === "authorize", `${name}: no inline script ran (title ${await page.title()})`);
   check((await page.locator("h1").evaluate((el) => getComputedStyle(el).color)) === "rgb(1, 2, 3)", `${name}: the page is styled`);
 
-  reached.length = 0;
-  await submit(page, "away");
-  await page.waitForTimeout(500);
-  check(page.url() === url && reached.length === 0, `${name}: a form to another site is refused (${page.url()})`);
-
-  await page.goto(url, { waitUntil: "load" });
+  for (const [form, where] of [["away", "another site"], ["sibling", "the hub's token endpoint"]]) {
+    reached.length = 0;
+    await submit(page, form);
+    await page.waitForTimeout(500);
+    check(page.url() === url && reached.length === 0, `${name}: a form to ${where} is refused (${page.url()})`);
+    await page.goto(url, { waitUntil: "load" });
+  }
   await submit(page, "approve");
   await page.waitForURL((to) => to.href.startsWith(callback), { timeout: 10_000 }).catch(() => {});
   check(page.url() === `${callback}?code=1`, `${name}: form, refresh and redirect reach the client (${page.url()})`);

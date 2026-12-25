@@ -107,6 +107,7 @@ const DOT: &str =
 async fn authorize(request: CardRequest, hub_id: &str) {
     let CardRequest { head: asked, reply, .. } = request;
     let own = format!("{}/mcp/{hub_id}/oauth/authorize", asked.origin);
+    let sibling = own.replace("/authorize", "/token");
     let (step, callback) = asked.query.split_once("cb=").unwrap_or(("", ""));
     let to = |status: u16, url: String| {
         let mut head = head("text/plain");
@@ -129,7 +130,8 @@ async fn authorize(request: CardRequest, hub_id: &str) {
         _ => html(format!(
             r#"<style>h1 {{ color: rgb(1, 2, 3) }}</style><script>document.title = "script ran"</script><h1>Approve</h1>
 <form id="approve" method="post" action="{own}?cb={callback}"><button>Approve</button></form>
-<form id="away" method="post" action="{callback}"><button>Away</button></form>"#
+<form id="away" method="post" action="{callback}"><button>Away</button></form>
+<form id="sibling" method="post" action="{sibling}"><button>Sibling</button></form>"#
         )),
     };
     let _ = reply.respond(status, &head, body.as_bytes()).await;

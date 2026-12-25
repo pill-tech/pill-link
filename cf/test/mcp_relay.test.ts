@@ -146,8 +146,8 @@ function setup(t: TestContext, options: Options = {}) {
   const opens = () => hub.frames().filter((f) => f.kind === "card-open");
   const closes = () => hub.frames().filter((f) => f.kind === "close");
   const held = () => {
-    const r = relay as unknown as { heldToCards: number; mcpUploads: number; liveCards: Set<unknown>; cards: Map<number, unknown> };
-    return { toCards: r.heldToCards, uploads: r.mcpUploads, live: r.liveCards.size, open: r.cards.size };
+    const r = relay as unknown as { heldToCards: number; mcpUploads: Set<unknown>; liveCards: Set<unknown>; cards: Map<number, unknown> };
+    return { toCards: r.heldToCards, uploads: r.mcpUploads.size, live: r.liveCards.size, open: r.cards.size };
   };
   return { relay, hub, env, woken, stored, ask, send, head, opens, closes, held };
 }
@@ -239,7 +239,11 @@ test("a call reaches the hub whole, credential and all, and its answer comes bac
       ["content-length", "8"],
     ],
   });
-  assert.deepEqual([...s.woken[0]!.headers], [["content-type", "application/octet-stream"]], "in no header of the inner request");
+  assert.deepEqual(
+    [...s.woken[0]!.headers],
+    [["cf-connecting-ip", "203.0.113.9"], ["content-type", "application/octet-stream"]],
+    "the inner request has the address, for the upload cap, and never the credential",
+  );
 
   await s.head(stream, 200, [
     ["content-type", "application/json"],
@@ -291,8 +295,79 @@ test("discovery and OAuth paths reach the hub as it serves them itself; a 401 ke
   assert.deepEqual(s.held(), NOTHING);
 });
 
+const AUTH = "https://auth.example.net";
+
+test("the authorization page is a 404 that wakes no hub, unless it has an origin of its own or the relay opts in", async (t) => {
+  const page = `${MCP}/oauth/authorize`;
+  for (const env of [
+    {},
+    { PILL_LINK_MCP_AUTHORIZE_ALLOW_RELAY_ORIGIN: "0" },
+    { PILL_LINK_MCP_AUTHORIZE_ORIGIN: AUTH },
+    { PILL_LINK_MCP_AUTHORIZE_ORIGIN: AUTH, PILL_LINK_MCP_AUTHORIZE_ALLOW_RELAY_ORIGIN: "1" },
+    // Unusable: no host's, never the relay's after all.
+    { PILL_LINK_MCP_AUTHORIZE_ORIGIN: "https://pill.link", PILL_LINK_MCP_AUTHORIZE_ALLOW_RELAY_ORIGIN: "1" },
+  ]) {
+    const s = setup(t, { env });
+    for (const method of ["GET", "POST", "PUT", "OPTIONS"]) {
+      const answer = await s.ask(page, { method });
+      assert.equal(answer.headers.get("location"), null, "never sent on either");
+      await assertRefused(answer, 404, `${method} ${JSON.stringify(env)}`, false);
+    }
+    assert.equal(s.woken.length, 0);
+    t.mock.timers.reset();
+  }
+});
+
+test("the authorize origin's host answers the page and /healthz, nothing else, and wakes no hub for the rest", async (t) => {
+  const s = setup(t, { env: { PILL_LINK_MCP_AUTHORIZE_ORIGIN: AUTH } });
+  assert.equal((await s.ask("/healthz", {}, AUTH)).status, 200);
+  for (const path of [
+    "/",
+    MCP,
+    `${MCP}/oauth/token`,
+    `${MCP}/oauth/register`,
+    `${MCP}/oauth/authorize/`,
+    `${MCP}/oauth/%61uthorize`,
+    "/mcp/NOPE/oauth/authorize",
+    `/.well-known/oauth-authorization-server${MCP}`,
+    `/pair/${HUB}`,
+    `/v1/hub/${HUB}/status`,
+    "/agent/SKILL.md",
+  ]) {
+    for (const origin of [AUTH, `${AUTH}:8443`]) {
+      const answer = await s.ask(path, {}, origin);
+      assert.equal(answer.status, 404, `${origin}${path}`);
+      assert.equal(answer.headers.get("access-control-allow-origin"), null);
+    }
+  }
+  for (const method of ["OPTIONS", "DELETE", "HEAD"]) {
+    const answer = await s.ask(`${MCP}/oauth/authorize`, { method }, AUTH);
+    assert.equal(answer.status, 405, method);
+    assert.equal(answer.headers.get("allow"), "GET, POST");
+  }
+  assert.equal(s.woken.length, 0);
+
+  const pending = s.ask(`${MCP}/oauth/authorize?r=1`, {}, AUTH);
+  await until("asked", () => s.opens().length === 1);
+  assert.equal(opened(s).head.origin, AUTH, "the hub is told where the page is");
+  await s.head(opened(s).stream, 303, [["location", `${AUTH}${MCP}/oauth/authorize?r=2`]]);
+  await s.send({ kind: "close", stream: opened(s).stream, code: 1000, reason: "" });
+  const page = await pending;
+  assertOwnHeaders(page, "the page", false);
+  assert.equal(page.headers.get("location"), `${MCP}/oauth/authorize?r=2`);
+  assert.ok(page.headers.get("content-security-policy")!.includes(`form-action ${AUTH}${MCP}/oauth/authorize;`));
+
+  const token = s.ask(`${MCP}/oauth/token`, post("a=b"));
+  await until("the rest stays on the relay", () => s.opens().length === 2);
+  assert.equal(opened(s).head.origin, "https://pill.link");
+  await s.head(opened(s).stream, 200, [["content-type", "text/html"], ["location", "https://claude.ai/cb"]]);
+  await s.send({ kind: "close", stream: opened(s).stream, code: 1000, reason: "" });
+  assert.equal((await token).headers.get("content-type"), "application/octet-stream", "never a page");
+  assert.equal((await token).headers.get("location"), null);
+});
+
 test("the authorization page: HTML, sandboxed, no CORS, and only it may redirect to a client", async (t) => {
-  const s = setup(t);
+  const s = setup(t, { env: { PILL_LINK_MCP_AUTHORIZE_ALLOW_RELAY_ORIGIN: "1" } });
   const pending = s.ask(`${MCP}/oauth/authorize?client_id=${"c".repeat(6000)}`, { headers: { Accept: "text/html" } });
   await until("asked", () => s.opens().length === 1);
   await s.head(opened(s).stream, 200, [["content-type", "text/html"]]);
@@ -303,7 +378,7 @@ test("the authorization page: HTML, sandboxed, no CORS, and only it may redirect
   const csp = page.headers.get("content-security-policy")!;
   assert.match(csp, /default-src 'none'/);
   assert.doesNotMatch(csp, /script-src|allow-same-origin/);
-  assert.ok(csp.includes(`form-action https://pill.link${MCP}/oauth/;`), csp);
+  assert.ok(csp.includes(`form-action https://pill.link${MCP}/oauth/authorize;`), csp);
 
   const back = s.ask(`${MCP}/oauth/authorize?r=1`);
   await until("asked again", () => s.opens().length === 2);
@@ -326,11 +401,10 @@ test("refused without waking the hub", async (t) => {
     assert.equal(answer.status, 405, `${method} ${path}`);
     assert.equal(answer.headers.get("allow"), allow);
   }
-  // The page a person approves on: a script is not even told it may ask.
-  const authorize = await s.ask(`${MCP}/oauth/authorize`, { method: "OPTIONS" });
-  await assertRefused(authorize, 405, "preflight of the page", false);
   await assertRefused(await s.ask(`${MCP}?${"q".repeat(8193)}`), 414, "query");
   await assertRefused(await s.ask(MCP, { headers: { Authorization: `Bearer ${"x".repeat(4096)}` } }), 431, "a long credential");
+  await assertRefused(await s.ask(MCP, { headers: { Authorization: "Bearer é" } }), 400, "a credential that is not ASCII");
+  await assertRefused(await s.ask(MCP, post("x", { "Content-Encoding": "gzip" })), 415, "an encoded body");
   await assertRefused(await s.ask(MCP, post("x", { "Content-Length": String(4 * MIB + 1) })), 413, "declared too long");
   await assertRefused(await s.ask(MCP, post(new Uint8Array(KIB64 + 1))), 411, "over 64 KiB, length not said");
   assert.equal(s.woken.length, 0);
@@ -343,23 +417,36 @@ test("refused without waking the hub", async (t) => {
   assert.equal(s.woken.length, 0, "a preflight is answered at the edge");
 });
 
-test("MCP_LIMITER counts per address before the id is read, and CARD_LIMITER stands in while it is unbound", async (t) => {
+test("limited per address before the id is read, then per address and hub, with CARD_LIMITER while MCP_LIMITER is unbound", async (t) => {
   const limiter = (success: boolean) => {
     const keys: string[] = [];
     return { keys, limit: async ({ key }: { key: string }) => (keys.push(key), { success }) };
   };
-  const [open, shut] = [limiter(true), limiter(false)];
   const s = setup(t);
-  const from = { headers: { "CF-Connecting-IP": "203.0.113.9" } };
-  for (const bound of [{ MCP_LIMITER: shut, CARD_LIMITER: open }, { CARD_LIMITER: shut }]) {
-    for (const path of [MCP, "/mcp/NOPE", `/.well-known/oauth-protected-resource${MCP}`]) {
-      const answer = await worker.fetch(new Request(`https://pill.link${path}`, from), { ...s.env, ...bound }, {});
-      assert.equal(answer.headers.get("retry-after"), "60");
-      await assertRefused(answer, 429, path);
-    }
+  const from = { headers: { "CF-Connecting-IP": "2001:db8::9" } };
+  const key = "2001:db8:0:0::/64";
+  const ask = (path: string, bound: Record<string, unknown>) =>
+    worker.fetch(new Request(`https://pill.link${path}`, from), { ...s.env, ...bound }, {});
+  const assertLimited = async (answer: Response, what: string) => {
+    assert.equal(answer.headers.get("retry-after"), "60");
+    await assertRefused(answer, 429, what);
+  };
+
+  let [address, hub, card] = [limiter(false), limiter(true), limiter(true)];
+  for (const path of [MCP, "/mcp/NOPE", `/.well-known/oauth-protected-resource${MCP}`]) {
+    await assertLimited(await ask(path, { MCP_ADDRESS_LIMITER: address, MCP_LIMITER: hub, CARD_LIMITER: card }), path);
   }
-  assert.deepEqual(shut.keys, Array(6).fill("203.0.113.9"));
-  assert.deepEqual(open.keys, [], "a card's allowance is never spent beside MCP_LIMITER");
+  assert.deepEqual([address.keys, hub.keys, card.keys], [[key, key, key], [], []]);
+
+  [address, hub, card] = [limiter(true), limiter(false), limiter(true)];
+  await assertLimited(await ask(MCP, { MCP_ADDRESS_LIMITER: address, MCP_LIMITER: hub, CARD_LIMITER: card }), "per hub");
+  assert.equal((await ask("/mcp/NOPE", { MCP_ADDRESS_LIMITER: address, MCP_LIMITER: hub })).status, 404);
+  assert.deepEqual([address.keys, hub.keys, card.keys], [[key, key], [`${key} ${HUB}`], []]);
+
+  // The key is never a card's (the bare address): a card's allowance is not spent.
+  card = limiter(false);
+  await assertLimited(await ask(MCP, { CARD_LIMITER: card }), "the fallback");
+  assert.deepEqual(card.keys, [`${key} ${HUB}`]);
   assert.equal(s.woken.length, 0);
 });
 
@@ -455,23 +542,96 @@ test("a caller that stops, or leaves, partway through its body frees everything 
   assert.deepEqual(s.held(), NOTHING);
 });
 
-test("nine long bodies at once: the ninth is busy, while a short call still goes through", async (t) => {
+/** A long body that sends its first 64 KiB and then nothing, from `address`. */
+function stalled(s: Setup, address: string) {
+  const body = new ReadableStream<Uint8Array>({ start: (c) => c.enqueue(new Uint8Array(KIB64)) });
+  const headers = { "Content-Length": String(MIB), "CF-Connecting-IP": address };
+  return s.ask(MCP, { ...post(body, headers), duplex: "half" } as RequestInit);
+}
+
+test("one address has two long bodies on their way to a hub at most, and never keeps others out", async (t) => {
   const s = setup(t);
-  const long = () => {
-    const body = new ReadableStream<Uint8Array>({ start: (c) => c.enqueue(new Uint8Array(KIB64)) });
-    return s.ask(MCP, { ...post(body, { "Content-Length": String(MIB) }), duplex: "half" } as RequestInit);
-  };
-  const waiting = Array.from({ length: 8 }, long);
-  await until("eight", () => s.held().uploads === 8);
-  const ninth = await long();
-  assert.equal(ninth.headers.get("retry-after"), "30");
-  await assertRefused(ninth, 503, "busy");
-  const short = s.ask(MCP, post("{}"));
-  await until("a short one", () => s.opens().length === 9);
+  const waiting = [stalled(s, "203.0.113.9"), stalled(s, "203.0.113.9")];
+  await until("two", () => s.held().uploads === 2);
+  const third = await stalled(s, "203.0.113.9");
+  assert.equal(third.headers.get("retry-after"), "30");
+  await assertRefused(third, 429, "a third");
+  // An IPv6 caller counts by its /64, then its /56 (4) and /48 (8).
+  for (const [address, takes] of [
+    ["2001:db8:1:100::1", true],
+    ["2001:db8:1:100::2", true],
+    ["2001:db8:1:100::3", false],
+    ["2001:db8:1:101::1", true],
+    ["2001:db8:1:102::1", true],
+    ["2001:db8:1:103::1", false],
+  ] as const) {
+    const held = s.held().uploads;
+    const answer = stalled(s, address);
+    if (takes) {
+      await until(address, () => s.held().uploads === held + 1);
+      waiting.push(answer);
+    } else await assertRefused(await answer, 429, address);
+  }
+  const short = s.ask(MCP, post("{}", { "CF-Connecting-IP": "203.0.113.9" }));
+  await until("a short call from it still goes through", () => s.opens().length === waiting.length + 1);
   t.mock.timers.tick(60_000);
   await Promise.all([...waiting, short]);
   await until("all freed", () => s.held().uploads === 0);
+  const again = stalled(s, "203.0.113.9");
+  await until("its places came back", () => s.held().uploads === 1);
+  t.mock.timers.tick(30_000);
+  assert.equal((await again).status, 408);
   assert.deepEqual(s.held(), NOTHING);
+});
+
+test("nine long bodies at once, from nine addresses: the ninth is busy", async (t) => {
+  const s = setup(t);
+  const waiting = Array.from({ length: 8 }, (_, i) => stalled(s, `198.51.100.${i}`));
+  await until("eight", () => s.held().uploads === 8);
+  const ninth = await stalled(s, "198.51.100.8");
+  assert.equal(ninth.headers.get("retry-after"), "30");
+  await assertRefused(ninth, 503, "busy");
+  t.mock.timers.tick(30_000);
+  await Promise.all(waiting);
+  await until("all freed", () => s.held().uploads === 0);
+  assert.deepEqual(s.held(), NOTHING);
+});
+
+test("a long body has 60 s in all, however steadily it trickles", async (t) => {
+  const s = setup(t);
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  const body = new ReadableStream<Uint8Array>({ start: (c) => void (controller = c) });
+  const pending = s.ask(MCP, { ...post(body, { "Content-Length": String(4 * MIB) }), duplex: "half" } as RequestInit);
+  controller.enqueue(new Uint8Array(KIB64));
+  await until("asked", () => s.opens().length === 1);
+  await settle();
+  for (const at of [20, 40, 59]) {
+    controller.enqueue(new Uint8Array(KIB64));
+    await settle();
+    t.mock.timers.tick(at === 59 ? 19_000 : 20_000);
+    await settle();
+    assert.equal(s.held().uploads, 1, `${at} s`);
+  }
+  t.mock.timers.tick(1_000);
+  await assertRefused(await pending, 408, "too long");
+  await until("freed", () => s.held().uploads === 0);
+  assert.equal(s.closes().at(-1)?.code, 4008);
+  assert.deepEqual(s.held(), NOTHING);
+});
+
+test("a request the Worker never made is refused and let go of", async (t) => {
+  const s = setup(t);
+  let cancelled = false;
+  const head = JSON.stringify({ method: "POST", token: "", path: "/mcp", query: "", origin: "", headers: [["content-length", "-1"]] });
+  const envelope = new Uint8Array(4 + head.length);
+  new DataView(envelope.buffer).setUint32(0, head.length);
+  envelope.set(utf8.encode(head), 4);
+  const body = new ReadableStream<Uint8Array>({ start: (c) => c.enqueue(envelope), cancel: () => void (cancelled = true) });
+  const answer = await s.relay.fetch(new Request(`https://do${MCP}`, { method: "POST", body, duplex: "half" } as RequestInit));
+  assert.equal(answer.status, 400);
+  await settle();
+  assert.equal(cancelled, true);
+  assert.equal(s.hub.sent.length, 0);
 });
 
 test("an event stream passes on as it comes, and a caller that leaves ends it at the hub", async (t) => {

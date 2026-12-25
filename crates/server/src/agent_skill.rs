@@ -1,7 +1,7 @@
 //! `/agent/SKILL.md` and `/agent/pill-agent.mjs`: the skill an external
 //! agent with a shell of its own fetches to pair with a hub. Static files,
 //! the same for everyone, bundled from `crates/server/agent-skill/`
-//! (`scripts/sync-agent-skill.sh`, which writes the Cloudflare relay's copy
+//! (`scripts/sync-agent-skill.mjs`, which writes the Cloudflare relay's copy
 //! too).
 
 use axum::http::{HeaderName, header};
