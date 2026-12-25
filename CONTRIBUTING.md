@@ -35,6 +35,7 @@ cargo test --workspace --locked
                                      # adds the service CLI)
 ./scripts/test-docker.sh             # the image, the release image, compose plain and --profile tls
 ./scripts/test-commit-identity.sh    # the commit identity guard
+./scripts/check-workflows.sh         # the workflow security check (its tests: test-check-workflows.sh)
 ```
 
 `scripts/check.sh` runs the Rust, web and Cloudflare checks in one go; CI
@@ -52,7 +53,8 @@ TypeScript) and both relays (Rust and Cloudflare) pass.
   address (`scripts/check-commit-identity.sh`, run in CI). External contributions land through a
   maintainer, so open a pull request as usual.
 - Every GitHub Action in `.github/workflows` is pinned to a full commit SHA, with its version in a
-  comment.
+  comment. `scripts/check-workflows.sh` (run in CI) checks this and the other workflow rules it
+  lists.
 
 ## Releases
 

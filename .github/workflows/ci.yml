@@ -34,6 +34,11 @@ jobs:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PUSH_AFTER_SHA: ${{ github.event.after }}
         run: ./scripts/check-commit-identity.sh
+      - name: Workflow security check
+        if: ${{ !cancelled() }}
+        run: |
+          bash scripts/test-check-workflows.sh
+          bash scripts/check-workflows.sh
 
   rust:
     name: Rust
@@ -62,7 +67,7 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
-      - run: npm ci
+      - run: npm ci --ignore-scripts --no-audit --no-fund
         working-directory: web
       - run: npm run typecheck
         working-directory: web
@@ -84,7 +89,7 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
-      - run: npm ci
+      - run: npm ci --ignore-scripts --no-audit --no-fund
         working-directory: cf
       - run: npm run typecheck
         working-directory: cf
@@ -96,7 +101,7 @@ jobs:
       - name: Bundle pill.link (--env production)
         run: npx wrangler deploy --dry-run --env production --outdir dist-production
         working-directory: cf
-      - run: npm ci
+      - run: npm ci --ignore-scripts --no-audit --no-fund
         working-directory: web
       - run: ./scripts/interop-cf.sh
 

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Every check CI runs, in one go: formatting, clippy and tests with warnings
 # as errors, the TypeScript typecheck and tests, the live interop tests, the
-# commit identity guard, install.sh, the Homebrew formula and the service
-# CLI, and (with --docker) the container image and both compose modes.
+# commit identity guard, the workflow security check, install.sh, the
+# Homebrew formula and the service CLI, and (with --docker) the container
+# image and both compose modes.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export RUSTFLAGS="-D warnings"
@@ -21,13 +22,13 @@ step "cargo test"
 cargo test --workspace
 
 step "web: typecheck and tests"
-(cd web && npm ci --no-audit --no-fund && npm run typecheck && npm test)
+(cd web && npm ci --ignore-scripts --no-audit --no-fund && npm run typecheck && npm test)
 
 step "interop: TypeScript client through a real relay to a Rust hub"
 ./scripts/interop.sh
 
 step "cf: typecheck, tests, bundle"
-(cd cf && npm ci --no-audit --no-fund && npm run typecheck && npm test && npx wrangler deploy --dry-run --outdir dist \
+(cd cf && npm ci --ignore-scripts --no-audit --no-fund && npm run typecheck && npm test && npx wrangler deploy --dry-run --outdir dist \
   && npm run build:production)
 
 step "interop: through the Cloudflare relay in workerd"
@@ -35,6 +36,10 @@ step "interop: through the Cloudflare relay in workerd"
 
 step "commit identity guard"
 ./scripts/test-commit-identity.sh
+
+step "workflow security check"
+./scripts/test-check-workflows.sh
+./scripts/check-workflows.sh
 
 step "packaging: install.sh, Homebrew formula, service CLI"
 cargo build --locked -p pill-link-server --bin pill-link
