@@ -20,6 +20,17 @@ test("security headers on every plain answer, HSTS over HTTPS only", () => {
   assert.equal(withSecurityHeaders(text("x"), true).headers.get("strict-transport-security"), "max-age=31536000; includeSubDomains");
 });
 
+test("the security headers leave a declared length and its body alone", async () => {
+  const sized = withSecurityHeaders(new Response("hello", { status: 206, headers: { "Content-Length": "5" } }), true);
+  assert.equal(sized.status, 206);
+  assert.equal(sized.headers.get("content-length"), "5");
+  assert.equal(await sized.text(), "hello");
+  // HEAD: a length, and no body.
+  const head = withSecurityHeaders(new Response(null, { headers: { "Content-Length": "5" } }), true);
+  assert.equal(head.headers.get("content-length"), "5");
+  assert.equal(head.body, null);
+});
+
 test("addresses are limited per IPv4 address or IPv6 /64", () => {
   const key = (ip: string) => addressKey(new Request("https://pill.link/", { headers: { "CF-Connecting-IP": ip } }));
   assert.equal(key("203.0.113.9"), "203.0.113.9");

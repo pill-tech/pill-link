@@ -4,7 +4,8 @@
 // streamed under the card window (a payload past a card's 64 MiB cap, one
 // window at a time), the download cap enforced on the declared length (502
 // before any byte) and on the streamed bytes (cut off, 4029), HEAD, the
-// 30-minute lifetime, and every way a download ends leaving nothing held.
+// 30-minute lifetime, a body held to exactly its declared length, and every
+// way a download ends leaving nothing held.
 
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
@@ -459,6 +460,166 @@ test("a full 2 GiB download fits the hub's fair-use burst", () => {
   const bucket = new hubRelay.ByteBucket(hubRelay.HUB_BYTES_BURST, hubRelay.HUB_BYTES_PER_SEC, 0);
   const frame = 16 * 1024 * 1024;
   for (let sent = 0; sent < download.MAX_DOWNLOAD_RESPONSE; sent += frame) assert.ok(bucket.take(frame, 0), `at ${sent}`);
+});
+
+/** workerd's FixedLengthStream, which Node lacks: errors on a byte too many, or an end too soon. */
+class FakeFixedLengthStream extends TransformStream<Uint8Array, Uint8Array> {
+  constructor(length: number) {
+    let left = length;
+    super({
+      transform(chunk, controller) {
+        left -= chunk.length;
+        if (left < 0) throw new TypeError("too many bytes");
+        controller.enqueue(chunk);
+      },
+      flush() {
+        if (left > 0) throw new TypeError("too few bytes");
+      },
+    });
+  }
+}
+
+/** Runs `check` with the body as Node has it, then through a FixedLengthStream, as in workerd. */
+function bothWays(name: string, check: (t: TestContext) => Promise<void>): void {
+  test(name, check);
+  test(`${name} (through a FixedLengthStream)`, async (t) => {
+    const scope = globalThis as { FixedLengthStream?: unknown };
+    scope.FixedLengthStream = FakeFixedLengthStream;
+    try {
+      await check(t);
+    } finally {
+      delete scope.FixedLengthStream;
+    }
+  });
+}
+
+/** Reads until the body ends or fails: the bytes that came, and whether it ended as a whole one does. */
+async function drain(answer: Response): Promise<{ bytes: number; whole: boolean }> {
+  const reader = answer.body!.getReader();
+  let bytes = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return { bytes, whole: true };
+      bytes += value.length;
+    }
+  } catch {
+    return { bytes, whole: false };
+  }
+}
+
+const sized = (length: number | string): [string, string][] => [["content-type", "application/zip"], ["content-length", String(length)]];
+
+bothWays("a body of exactly its declared length is whole: many frames, one, or none", async (t) => {
+  const s = setup(t);
+  for (const frames of [[1000, 1000, 500], [7], []]) {
+    const length = frames.reduce((sum, n) => sum + n, 0);
+    const { stream, answer } = await opened(s, sized(length));
+    assert.equal(answer.headers.get("content-length"), String(length));
+    const got = drain(answer);
+    for (const n of frames) await s.send({ kind: "data", stream, payload: new Uint8Array(n) });
+    await s.send({ kind: "close", stream, code: 1000, reason: "" });
+    assert.deepEqual(await got, { bytes: length, whole: true }, String(frames));
+    assert.deepEqual(s.held(), zeroHeld, String(frames));
+  }
+  assert.deepEqual(s.closes(), [], "each ended by the hub alone");
+});
+
+bothWays("a hub that ends normally (1000) short of the declared length: the body fails, and nothing stays held", async (t) => {
+  const s = setup(t);
+  for (const [read, sent] of [[true, 400], [false, 400], [true, 0]] as const) {
+    const { stream, answer } = await opened(s, sized(1000));
+    const early = read ? drain(answer) : null;
+    if (sent > 0) await s.send({ kind: "data", stream, payload: new Uint8Array(sent) });
+    await settle();
+    await s.send({ kind: "close", stream, code: 1000, reason: "" });
+    // Let go of at once, bytes still waiting for the caller or not.
+    assert.deepEqual(s.held(), zeroHeld);
+    const got = await (early ?? drain(answer));
+    assert.equal(got.whole, false);
+    assert.ok(got.bytes <= sent);
+  }
+  assert.deepEqual(s.closes(), [], "the hub ended the streams itself");
+  assert.equal(s.hub.closed, null);
+});
+
+bothWays("a hub that sends past the declared length is cut off (4000), and none of that frame is passed on", async (t) => {
+  const s = setup(t);
+  const { stream, answer } = await opened(s, sized(1000));
+  const got = drain(answer);
+  await s.send({ kind: "data", stream, payload: new Uint8Array(600) });
+  await settle();
+  await s.send({ kind: "data", stream, payload: new Uint8Array(401) });
+  assert.deepEqual(s.closes(), [{ kind: "close", stream, code: 4000, reason: "download body exceeded content-length" }]);
+  assert.deepEqual(await got, { bytes: 600, whole: false });
+  assert.deepEqual(s.held(), zeroHeld);
+  assert.equal(s.hub.closed, null, "that stream alone");
+});
+
+bothWays("an empty file is whole at once; its stream waits for the hub's Close, and a byte after all is cut off (4000)", async (t) => {
+  const s = setup(t);
+  const { stream, answer } = await opened(s, sized(0));
+  assert.equal(answer.headers.get("content-length"), "0");
+  assert.equal((await answer.arrayBuffer()).byteLength, 0);
+  assert.equal(s.held().live, 1);
+  await s.send({ kind: "data", stream, payload: new Uint8Array(1) });
+  assert.deepEqual(s.closes(), [{ kind: "close", stream, code: 4000, reason: "download body exceeded content-length" }]);
+  assert.deepEqual(s.held(), zeroHeld);
+  // A hub that never closes it holds a place no longer than a body gone quiet does.
+  await opened(s, sized(0));
+  t.mock.timers.tick(30_000);
+  assert.equal(s.closes().at(-1)?.kind === "close" && s.closes().at(-1)?.reason, "download body idle");
+  assert.deepEqual(s.held(), zeroHeld);
+});
+
+bothWays("a sized body the hub aborts (1011), or leaves quiet for 30 s, fails", async (t) => {
+  const s = setup(t);
+  for (const end of ["abort", "idle"]) {
+    const { stream, answer } = await opened(s, sized(1000));
+    const got = drain(answer);
+    await s.send({ kind: "data", stream, payload: new Uint8Array(400) });
+    await settle();
+    if (end === "abort") await s.send({ kind: "close", stream, code: 1011, reason: "" });
+    else t.mock.timers.tick(30_000);
+    assert.deepEqual(await got, { bytes: 400, whole: false }, end);
+    assert.deepEqual(s.held(), zeroHeld, end);
+  }
+});
+
+bothWays("a caller that leaves a sized body: the hub is told 1001, and nothing stays held", async (t) => {
+  const s = setup(t);
+  const { stream, answer } = await opened(s, sized(5000));
+  const reader = answer.body!.getReader();
+  await s.send({ kind: "data", stream, payload: new Uint8Array(1000) });
+  await reader.read();
+  await s.send({ kind: "data", stream, payload: new Uint8Array(1000) });
+  await reader.cancel();
+  await settle();
+  assert.deepEqual(s.closes(), [{ kind: "close", stream, code: 1001, reason: "caller gone" }]);
+  assert.deepEqual(s.held(), zeroHeld);
+});
+
+bothWays("a card is held to its declared length too; one that declares two lengths, or none, streams as it comes", async (t) => {
+  const s = setup(t, { cards: true });
+  const ask = async (headers: [string, string][]) => {
+    const pending = s.askCard();
+    await settle();
+    const stream = s.opens().at(-1)!.stream;
+    await s.head(stream, 200, headers);
+    return { stream, answer: await pending };
+  };
+  const short = await ask([["content-length", "10"]]);
+  const got = drain(short.answer);
+  await s.send({ kind: "close", stream: short.stream, code: 1000, reason: "" });
+  assert.deepEqual(await got, { bytes: 0, whole: false });
+  for (const headers of [[["content-length", "5"], ["content-length", "6"]], []] as [string, string][][]) {
+    const { stream, answer } = await ask(headers);
+    const all = drain(answer);
+    await s.send({ kind: "data", stream, payload: new Uint8Array(6) });
+    await s.send({ kind: "close", stream, code: 1000, reason: "" });
+    assert.deepEqual(await all, { bytes: 6, whole: true });
+  }
+  assert.deepEqual(s.held(), zeroHeld);
 });
 
 test("HEAD: the head only, no body; the relay ends the stream itself (1000)", async (t) => {

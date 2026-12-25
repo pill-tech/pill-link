@@ -109,14 +109,14 @@ export async function newHubKeys(): Promise<HubKeys> {
 /**
  * A hub speaking the protocol by hand on `/v1/hub/connect/{pathId}`. Answers
  * the challenge (unless `answer` is false); resolves with the peer and the
- * relay's first answer after that (welcome or bye).
+ * relay's first answer after that (welcome or bye). `query`: what it opts in to (`?downloads=1`).
  */
 export async function rawHub(
   relay: string,
   keys: HubKeys,
-  options: { pathId?: string; answer?: boolean; origin?: string; tsShift?: number } = {},
+  options: { pathId?: string; answer?: boolean; origin?: string; tsShift?: number; query?: string } = {},
 ): Promise<{ hub: Peer; answer: Record<string, unknown> | null; challenge: Record<string, unknown> }> {
-  const hub = new Peer(`${wsBase(relay)}/v1/hub/connect/${options.pathId ?? keys.hubId}`);
+  const hub = new Peer(`${wsBase(relay)}/v1/hub/connect/${options.pathId ?? keys.hubId}${options.query ?? ""}`);
   await hub.opened;
   const challenge = await hub.nextJson();
   if (options.answer === false) return { hub, answer: null, challenge };

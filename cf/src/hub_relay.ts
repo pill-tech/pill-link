@@ -665,8 +665,10 @@ type CardStream = {
   cookieBase: string;
   /** The origin the card is served at (the Worker's {@link CARD_ORIGIN_HEADER}), for its CSP and redirects; null: `connect-src 'none'`. */
   servedAt: string | null;
-  /** HEAD, 204, 205, 304: whatever body the hub sends is dropped. */
+  /** Nothing of a body goes to the caller: HEAD, 204, 205, 304, or a declared length of 0. */
   bodyless: boolean;
+  /** The body length the hub declared (`content-length`): exactly this many bytes, or the body fails. Null: none declared. */
+  expectedLength: number | null;
   controller: ReadableStreamDefaultController<Uint8Array> | null;
   /** Body frames from the hub, waiting for the caller to read them, and their cost (charged to heldToCards). */
   queue: Uint8Array[];
@@ -687,6 +689,14 @@ type CardStream = {
 
 /** The reason a stream past its hub's fair-use bucket is closed with (4029). */
 export const HUB_RATE_LIMIT = "hub transfer rate limit";
+
+/** The `content-length` an answer goes out with, or null: none, not one plain number, or more than `max`. */
+function declaredLength(headers: Headers, max: number): number | null {
+  const value = headers.get("content-length")?.trim() ?? "";
+  if (!/^\d+$/.test(value)) return null;
+  const length = Number(value);
+  return Number.isSafeInteger(length) && length <= max ? length : null;
+}
 
 const TAG_HUB = "hub";
 const TAG_DEVICE = "dev";
@@ -2132,6 +2142,7 @@ export class HubRelay extends DurableObject<Env> {
       drainTimer: undefined,
       lifeTimer: undefined,
       bodyless: false,
+      expectedLength: null,
       controller: null,
       queue: [],
       queuedCost: 0,
@@ -2503,6 +2514,14 @@ export class HubRelay extends DurableObject<Env> {
       this.cardEnd(card, CODE.NORMAL, "");
       return;
     }
+    card.expectedLength = declaredLength(headers, card.maxBody);
+    this.cardIdle(card);
+    if (card.expectedLength === 0) {
+      // Whole already. The stream stays open for the hub's Close, so a byte it sends after all is still caught.
+      card.bodyless = true;
+      answer(new Response(new Uint8Array(0), { status, headers }));
+      return;
+    }
     const body = new ReadableStream<Uint8Array>(
       {
         start: (controller) => {
@@ -2513,8 +2532,14 @@ export class HubRelay extends DurableObject<Env> {
       },
       { highWaterMark: 0 },
     );
-    this.cardIdle(card);
-    answer(new Response(body, { status, headers }));
+    if (card.expectedLength === null || typeof FixedLengthStream !== "function") {
+      answer(new Response(body, { status, headers }));
+      return;
+    }
+    // workerd sends a Content-Length only for a body whose length it knows; any other goes out unframed, and one cut
+    // off partway can then read as whole. (Node, in the tests, has no FixedLengthStream and keeps the header as it is.)
+    headers.set("content-length", String(card.expectedLength));
+    answer(new Response(body.pipeThrough(new FixedLengthStream(card.expectedLength)), { status, headers }));
   }
 
   /** Hub → caller: a body frame waits until the caller reads it; its credit goes back as it is read. */
@@ -2523,6 +2548,10 @@ export class HubRelay extends DurableObject<Env> {
     const cost = dataCost(payload.length);
     if (card.owed + cost > card.window) return this.cardAbort(card, 502, CODE.PROTOCOL, "data beyond the window");
     card.owed += cost;
+    card.total += payload.length;
+    if (card.expectedLength !== null && card.total > card.expectedLength) {
+      return this.cardAbort(card, 502, CODE.PROTOCOL, `${cardName(card)} body exceeded content-length`);
+    }
     if (card.bodyless) {
       // Nobody reads it: its credit goes straight back.
       card.drained += cost;
@@ -2533,7 +2562,6 @@ export class HubRelay extends DurableObject<Env> {
     // Its own budget, never the tunnels': a caller that stops reading cuts off its own card, nothing else.
     if (this.heldToCards + cost > MAX_HELD_TO_CARDS) return this.cardAbort(card, 502, CODE.LIMIT, `${cardName(card)} buffer full`);
     if (!this.fairUse(payload.length, now)) return this.cardAbort(card, 502, CODE.LIMIT, HUB_RATE_LIMIT);
-    card.total += payload.length;
     if (card.total > card.maxBody) return this.cardAbort(card, 502, CODE.LIMIT, `${cardName(card)} body too large`);
     // A view into the hub's message: copied, since it waits for the caller.
     card.queue.push(payload.slice());
@@ -2595,17 +2623,27 @@ export class HubRelay extends DurableObject<Env> {
   /**
    * The hub said the body is complete (1000): its stream is over; the caller reads what is left, still within the
    * drain and lifetime clocks, and the card still counts against the hub's card cap (`maxCardsPerHub`) until it has.
+   * Short of the length it declared, the body is cut off at once instead: never one that reads as whole.
    */
   private cardComplete(card: CardStream): void {
     card.complete = true;
     this.cards.delete(card.stream);
+    if (this.cardShort(card)) return;
     if (card.idleTimer !== undefined) clearTimeout(card.idleTimer);
     card.idleTimer = undefined;
     if (card.bodyless || card.queue.length === 0) this.cardFinish(card);
   }
 
+  /** Cuts off a body that ended short of its declared length. The hub is not told: it closed the stream itself. */
+  private cardShort(card: CardStream): boolean {
+    if (card.bodyless || card.expectedLength === null || card.total === card.expectedLength) return false;
+    this.cardAbort(card, 502, null, `${cardName(card)} body shorter than content-length`);
+    return true;
+  }
+
   /** Closes the caller's body (all of it read) and lets go of the card. */
   private cardFinish(card: CardStream): void {
+    if (this.cardShort(card)) return;
     try {
       card.controller?.close();
     } catch {

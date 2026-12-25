@@ -5,7 +5,8 @@
 //! never wake the hub, the opt-in apart from cards, where they are served
 //! (the downloads origin, else the relay's own), the non-executable attachment headers, a body
 //! past a card's 64 MiB cap streamed under the window, the download cap on
-//! declared and streamed bytes, HEAD, the lifetime, and cleanup.
+//! declared and streamed bytes, a body held to exactly its declared length,
+//! HEAD, the lifetime, and cleanup.
 
 mod common;
 
@@ -54,13 +55,19 @@ async fn send(addr: SocketAddr, method: &str, path: &str, headers: &[(&str, &str
 /// One exchange read whole: the status, the head (lower case) and the raw
 /// body (still chunked, if it was).
 async fn http(addr: SocketAddr, method: &str, path: &str, headers: &[(&str, &str)]) -> (u16, String, Vec<u8>) {
+    split(&raw_http(addr, method, path, headers).await)
+}
+
+/// As [`http`], but what came as it came: a body cut off at once may take the
+/// head, not yet written out, with it.
+async fn raw_http(addr: SocketAddr, method: &str, path: &str, headers: &[(&str, &str)]) -> Vec<u8> {
     let mut stream = send(addr, method, path, headers).await;
     let mut raw = Vec::new();
     // A body cut off may end in a reset: what came before it is the answer.
     let _ = tokio::time::timeout(Duration::from_secs(20), stream.read_to_end(&mut raw))
         .await
         .expect("an answer in time");
-    split(&raw)
+    raw
 }
 
 fn split(raw: &[u8]) -> (u16, String, Vec<u8>) {
@@ -203,6 +210,19 @@ async fn answer(request: CardRequest, seen: Arc<Seen>) {
         Some("over.bin") => {
             // Declares nothing, then sends past the cap.
             stream_bytes(reply, CardResponseHead::default(), 2 * MIB, &seen).await;
+        }
+        // `{declared}-{sent}.len`: declares one length, sends another, and
+        // ends normally.
+        Some(name) if name.ends_with(".len") => {
+            let (declared, sent) = name.trim_end_matches(".len").split_once('-').unwrap();
+            let head = answer_head(&[("content-length", declared)]);
+            stream_bytes(reply, head, sent.parse().unwrap(), &seen).await;
+        }
+        Some("aborted.bin") => {
+            let mut reply = reply;
+            let _ = reply.head(200, &answer_head(&[("content-length", "1000")])).await;
+            let _ = reply.body(&[7; 400]).await;
+            reply.abort("the file went away");
         }
         Some("trickle.bin") => {
             let mut reply = reply;
@@ -857,6 +877,62 @@ async fn streamed_bytes_past_the_cap_are_cut_off() {
     eventually("the hub was told", || seen.cut.load(Ordering::SeqCst) == 1).await;
     eventually("its slot is free", || relay.relay().cards_open() == 0).await;
     eventually("nothing held", || relay.relay().card_buffered_bytes() == 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_body_is_exactly_its_declared_length_or_fails() {
+    let mut config = download_config();
+    config.metrics_token = Some(METRICS_TOKEN.into());
+    let relay = relay(config).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let (_seen, _hub) = hub(&relay, &identity, false, true).await;
+    let get = |name: &str| {
+        let path = link(&identity, &format!("/{name}"));
+        let addr = relay.addr();
+        async move { http(addr, "GET", &path, &[]).await }
+    };
+
+    // Exactly it, over one frame, several, or none at all.
+    for length in ["1000", "200000", "0"] {
+        let (status, head, body) = get(&format!("{length}-{length}.len")).await;
+        assert_eq!(status, 200, "{head}");
+        assert_eq!(header(&head, "content-length"), Some(length), "{head}");
+        assert_eq!(body.len().to_string(), length);
+    }
+    assert_eq!(count(&relay, "protocol_errors_total").await, 0);
+
+    // Short of it though the hub ended normally, past it, or cut off by the
+    // hub: never an answer that reads as whole. Past it, the frame that
+    // crosses is not passed on even in the part that would fit.
+    let mut errors = 0;
+    for (name, declared, most, breaks) in [
+        ("200000-100000.len", 200_000, 100_000, true),
+        ("1000-0.len", 1000, 0, true),
+        ("100000-1000000.len", 100_000, 99_999, true),
+        ("aborted.bin", 1000, 400, false),
+    ] {
+        let raw = raw_http(relay.addr(), "GET", &link(&identity, &format!("/{name}")), &[]).await;
+        if !raw.is_empty() {
+            let (status, head, body) = split(&raw);
+            assert_eq!(status, 200, "{name}: {head}");
+            let length = declared.to_string();
+            assert_eq!(header(&head, "content-length"), Some(length.as_str()), "{name}");
+            assert!(body.len() <= most, "{name}: {} bytes", body.len());
+        }
+        errors += u64::from(breaks);
+        assert_eq!(count(&relay, "protocol_errors_total").await, errors, "{name}");
+    }
+
+    // HEAD declares a length and carries nothing.
+    let path = link(&identity, "/1000-0.len");
+    let (status, head, body) = http(relay.addr(), "HEAD", &path, &[]).await;
+    assert_eq!((status, body.len()), (200, 0));
+    assert_eq!(header(&head, "content-length"), Some("1000"), "{head}");
+    assert_eq!(count(&relay, "protocol_errors_total").await, errors);
+
+    eventually("their slots are free", || relay.relay().cards_open() == 0).await;
+    eventually("nothing held", || relay.relay().card_buffered_bytes() == 0).await;
+    assert_eq!(relay.relay().hubs_online(), 1, "the hub's connection is untouched");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

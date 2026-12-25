@@ -8,8 +8,8 @@
 //! guard, and only then a stream to the hub.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
@@ -490,6 +490,17 @@ impl Stream {
     }
 }
 
+/// The body length a hub's answer declares: its first plain
+/// `content-length`, the one every answer's headers are filtered to.
+fn declared_length(answer: &CardResponseHead) -> Option<u64> {
+    let mut lengths = answer
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .map(|(_, value)| value.trim_matches([' ', '\t']));
+    lengths.find(|value| is_plain_length(value))?.parse().ok()
+}
+
 /// Why a card stream's head never came.
 pub(crate) enum HeadFailure {
     /// Not within the head timeout (the hub is told 4008).
@@ -521,6 +532,9 @@ pub(crate) struct CardState {
     polled_at: AtomicU64,
     /// Body bytes passed on so far.
     sent: AtomicU64,
+    /// The body length the hub's head declared ([`declared_length`]): the
+    /// body carries exactly this much, or fails. Unset: none declared.
+    expected_length: OnceLock<u64>,
     /// How long it may be open in all, and the most its body may carry.
     lifetime: Duration,
     max_body: u64,
@@ -555,6 +569,7 @@ impl CardState {
             opened_at: relay.now_ms(),
             polled_at: AtomicU64::new(relay.now_ms()),
             sent: AtomicU64::new(0),
+            expected_length: OnceLock::new(),
             slot: std::sync::Mutex::new(Some(slot)),
             lifetime,
             max_body,
@@ -583,7 +598,12 @@ impl CardState {
                 Err(HeadFailure::Timeout)
             }
             Ok(Some(DeviceOut::CardHead(status, json))) => match serde_json::from_slice::<CardResponseHead>(&json) {
-                Ok(answer) if (200..=599).contains(&status) => Ok((status, answer)),
+                Ok(answer) if (200..=599).contains(&status) => {
+                    if let Some(length) = declared_length(&answer) {
+                        let _ = self.expected_length.set(length);
+                    }
+                    Ok((status, answer))
+                }
                 _ => {
                     Metrics::inc(&relay.metrics.protocol_errors_total);
                     self.end(close::PROTOCOL, &format!("bad {} head", self.kind.name()));
@@ -677,6 +697,12 @@ impl CardState {
             Ok(Some(DeviceOut::Data(bytes, charge))) => {
                 let cost = data_cost(bytes.len());
                 let sent = self.sent.fetch_add(bytes.len() as u64, Ordering::SeqCst) + bytes.len() as u64;
+                if self.expected_length.get().is_some_and(|&length| sent > length) {
+                    Metrics::inc(&self.relay.metrics.protocol_errors_total);
+                    let why = format!("{name} body exceeded content-length");
+                    self.end(close::PROTOCOL, &why);
+                    return cut(&why);
+                }
                 if sent > self.max_body {
                     let why = format!("{name} body too large");
                     self.end(close::LIMIT, &why);
@@ -692,10 +718,15 @@ impl CardState {
             }
             Ok(Some(DeviceOut::Close(code, _))) => {
                 self.finish();
-                if code == close::NORMAL {
-                    None
-                } else {
+                let sent = self.sent.load(Ordering::SeqCst);
+                if code != close::NORMAL {
                     cut(&format!("the hub cut the {name} off"))
+                } else if self.expected_length.get().is_some_and(|&length| sent != length) {
+                    // Never an end that reads as whole.
+                    Metrics::inc(&self.relay.metrics.protocol_errors_total);
+                    cut("hub closed response body before declared content-length")
+                } else {
+                    None
                 }
             }
             Ok(Some(DeviceOut::CardHead(..))) => {
@@ -803,6 +834,25 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("allow-"), "{text}");
+    }
+
+    #[test]
+    fn a_declared_length_is_the_first_plain_one() {
+        let declared = |values: &[&str]| {
+            declared_length(&CardResponseHead {
+                headers: values
+                    .iter()
+                    .map(|v| ("Content-Length".to_owned(), (*v).to_owned()))
+                    .collect(),
+            })
+        };
+        assert_eq!(declared(&[]), None);
+        assert_eq!(declared(&["0"]), Some(0));
+        assert_eq!(declared(&[" 0012\t", "7"]), Some(12));
+        assert_eq!(declared(&["-1", "7"]), Some(7));
+        for bad in ["", "+1", "1.5", "1, 1", "0x10", "99999999999999999999"] {
+            assert_eq!(declared(&[bad]), None, "{bad}");
+        }
     }
 
     #[test]
