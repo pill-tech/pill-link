@@ -379,8 +379,9 @@ export const MAX_HUB_BUFFERED = 8 * 1024 * 1024;
 export const MAX_HELD_TOTAL = 48 * 1024 * 1024;
 /**
  * Card bodies waiting for their callers (`heldToCards`): a budget of their own, never the tunnels', so anonymous card
- * callers that stop reading can never shed a tunnel (4029). 32 cards' full windows; past it, the card whose frame would
- * not fit is cut off (4029, "card buffer full"). With the three budgets above: 56 MiB, under the 128 MiB isolate.
+ * callers that stop reading can never shed a tunnel (4029). 32 cards' full windows, or four downloads' (DOWNLOAD_WINDOW);
+ * past it, the card whose frame would not fit is cut off (4029, "card buffer full"). With the three budgets above:
+ * 56 MiB, under the 128 MiB isolate.
  */
 export const MAX_HELD_TO_CARDS = 8 * 1024 * 1024;
 /** Hub-bound credit is handed back once a quarter of the stream's window has drained to its device (coalesced). */
@@ -656,6 +657,7 @@ type CardStream = {
   /** The caller's answer, until the hub's head (null after). */
   answer: ((response: Response) => void) | null;
   headTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Nothing has come from the hub, which may send, since this timer started; stopped while a body waits for the caller. */
   idleTimer: ReturnType<typeof setTimeout> | undefined;
   /** The caller has left queued body bytes unread since this timer started (cut off at CARD_DRAIN_TIMEOUT_MS). */
   drainTimer: ReturnType<typeof setTimeout> | undefined;
@@ -2567,6 +2569,7 @@ export class HubRelay extends DurableObject<Env> {
     card.queue.push(payload.slice());
     card.queuedCost += cost;
     this.heldToCards += cost;
+    // From here the wait is the caller's, not the hub's: the idle clock stops until the caller has read it all.
     this.cardIdle(card);
     // The caller has this long to read it (the clock runs while anything of it waits here).
     card.drainTimer ??= setTimeout(() => this.cardAbort(card, 502, CODE.IDLE_TIMEOUT, "the caller is not reading"), CARD_DRAIN_TIMEOUT_MS);
@@ -2604,8 +2607,10 @@ export class HubRelay extends DurableObject<Env> {
       } catch {
         // The caller is gone: cancel() ends the stream.
       }
-      if (!card.complete) this.cardGrant(card, false);
-      else if (card.queue.length === 0) this.cardFinish(card);
+      if (!card.complete) {
+        this.cardGrant(card, false);
+        this.cardIdle(card);
+      } else if (card.queue.length === 0) this.cardFinish(card);
     }
     waiting?.();
   }
@@ -2655,9 +2660,16 @@ export class HubRelay extends DurableObject<Env> {
     this.cardEnd(card, null, "");
   }
 
-  /** (Re)starts the body's idle clock: 30 s with nothing from the hub cuts it off (4008). */
+  /**
+   * (Re)starts the body's idle clock: 30 s with nothing from the hub cuts it off (4008). It runs only while nothing
+   * waits for the caller. While something does, the hub may be out of credit through no fault of its own, and the
+   * caller's drain clock runs instead. With nothing waiting the hub always has credit: all it is owed is what was read
+   * and not yet granted, under a quarter of the window ({@link cardGrant}).
+   */
   private cardIdle(card: CardStream): void {
     if (card.idleTimer !== undefined) clearTimeout(card.idleTimer);
+    card.idleTimer = undefined;
+    if (card.ended || card.complete || card.queue.length > 0) return;
     card.idleTimer = setTimeout(() => this.cardAbort(card, 504, CODE.IDLE_TIMEOUT, `${cardName(card)} body idle`), CARD_IDLE_TIMEOUT_MS);
   }
 

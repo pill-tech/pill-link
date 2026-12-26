@@ -291,7 +291,7 @@ test("every answer carries the download security headers, over anything the hub 
   assert.equal(headers.get("content-type"), "application/zip");
   const offline = downloadOffline();
   assert.equal(offline.status, 503);
-  assert.equal(offline.headers.get("retry-after"), "30");
+  assert.equal(offline.headers.get("retry-after"), "5");
   assert.equal(offline.headers.get("content-type"), "text/plain; charset=utf-8");
   assert.equal(offline.headers.get("cache-control"), "private, no-store, no-transform");
   assert.equal(offline.headers.get("content-security-policy"), DOWNLOAD_CSP);

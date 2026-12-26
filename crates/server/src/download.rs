@@ -31,8 +31,8 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use pill_link_protocol::card::{CardRequestHead, MAX_CARD_HEAD, MAX_CARD_HEADER_VALUE, MAX_CARD_QUERY};
 use pill_link_protocol::download::{
-    DOWNLOAD_ALLOW, DOWNLOAD_REQUEST_HEADERS, DOWNLOAD_SECURITY_HEADERS, DOWNLOAD_WINDOW, DownloadRefusal,
-    download_answer_headers, download_method_allowed, parse_download_path,
+    DOWNLOAD_ALLOW, DOWNLOAD_REQUEST_HEADERS, DOWNLOAD_RETRY_AFTER_S, DOWNLOAD_SECURITY_HEADERS, DOWNLOAD_WINDOW,
+    DownloadRefusal, download_answer_headers, download_method_allowed, parse_download_path,
 };
 use pill_link_protocol::{HubId, close};
 
@@ -77,18 +77,18 @@ fn redirect(relay: &Relay, downloads: &str, path: &str) -> Response {
 }
 
 /// The credit a hub gets toward the relay on a download stream:
-/// [`DOWNLOAD_WINDOW`] (1 MiB), never more than an eighth of one hub's card
-/// share, and never less than the relay's `window` (what cards get). Eight
-/// slow callers' full windows fit the share, as eight 1 MiB windows fit the
-/// Cloudflare relay's 8 MiB: a few downloads left unread never cut off the
-/// hub's other cards and downloads. 256 KiB at the default 2 MiB share,
-/// 1 MiB from an 8 MiB one.
+/// [`DOWNLOAD_WINDOW`] (2 MiB), never more than a quarter of one hub's card
+/// share, and never less than the relay's `window` (what cards get). Four
+/// slow callers' full windows fit the share, as four 2 MiB windows fit the
+/// Cloudflare relay's 8 MiB: up to three downloads left unread never cut off
+/// the hub's other cards and downloads. 512 KiB at the default 2 MiB share,
+/// 2 MiB from an 8 MiB one.
 pub(crate) fn download_window(config: &crate::Config) -> u32 {
-    let eighth = u32::try_from(config.card_buffer_per_hub / 8).unwrap_or(u32::MAX);
-    config.window.max(DOWNLOAD_WINDOW).min(eighth).max(config.window)
+    let quarter = u32::try_from(config.card_buffer_per_hub / 4).unwrap_or(u32::MAX);
+    config.window.max(DOWNLOAD_WINDOW).min(quarter).max(config.window)
 }
 
-/// The hub is not connected, or takes no downloads: 503, try again in 30 s.
+/// The hub is not connected, or takes no downloads: 503, try again shortly.
 fn offline(relay: &Relay) -> Response {
     with_retry_after(
         own(
@@ -96,11 +96,11 @@ fn offline(relay: &Relay) -> Response {
             StatusCode::SERVICE_UNAVAILABLE,
             "this Pill Hub is offline; try again shortly\n",
         ),
-        30,
+        DOWNLOAD_RETRY_AFTER_S,
     )
 }
 
-/// The hub is at its cap: 503, try again in 30 s.
+/// The hub is at its cap: 503, try again shortly.
 fn busy(relay: &Relay) -> Response {
     with_retry_after(
         own(
@@ -108,7 +108,7 @@ fn busy(relay: &Relay) -> Response {
             StatusCode::SERVICE_UNAVAILABLE,
             "this Pill Hub is busy; try again shortly\n",
         ),
-        30,
+        DOWNLOAD_RETRY_AFTER_S,
     )
 }
 
@@ -317,27 +317,27 @@ mod tests {
     }
 
     #[test]
-    fn a_download_window_is_at_most_an_eighth_of_the_hubs_card_share() {
-        // The default 2 MiB share: 256 KiB, eight full windows.
+    fn a_download_window_is_at_most_a_quarter_of_the_hubs_card_share() {
+        // The default 2 MiB share: 512 KiB, four full windows.
         let defaults = crate::Config::default();
         assert_eq!(defaults.card_buffer_per_hub, 2 * 1024 * 1024);
-        assert_eq!(download_window(&defaults), 256 * 1024);
+        assert_eq!(download_window(&defaults), 512 * 1024);
         assert!(download_window(&defaults) > defaults.window);
-        // An 8 MiB share or more: the whole 1 MiB.
+        // An 8 MiB share or more: the whole 2 MiB.
         for share in [8 * 1024 * 1024, 16 * 1024 * 1024] {
             let big = crate::Config {
                 card_buffer_per_hub: share,
                 card_buffer_budget: 16 * 1024 * 1024,
                 ..crate::Config::default()
             };
-            assert_eq!(download_window(&big), 1024 * 1024, "{share}");
+            assert_eq!(download_window(&big), 2 * 1024 * 1024, "{share}");
         }
-        // A smaller share: an eighth of it, but never less than a card's window.
+        // A smaller share: a quarter of it, but never less than a card's window.
         let small = crate::Config {
             card_buffer_per_hub: 1200 * 1024,
             ..crate::Config::default()
         };
-        assert_eq!(download_window(&small), 150 * 1024);
+        assert_eq!(download_window(&small), 300 * 1024);
         let tiny = crate::Config {
             card_buffer_per_hub: 100 * 1024,
             ..crate::Config::default()

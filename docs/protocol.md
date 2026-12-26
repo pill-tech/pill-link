@@ -739,7 +739,7 @@ A hub opts in by dialing with `?downloads=1`, apart from cards
 downloads: true, .. }`). A relay sends a hub a download only if it opted
 in to downloads, and a card only if it opted in to cards; a hub that is
 not connected, or did not opt in, gets `503` (`text/plain`,
-`Retry-After: 30`).
+`Retry-After: 5`: a hub whose connection dropped is back in a second or two).
 
 ### Requests
 
@@ -789,15 +789,15 @@ the redirect setting does nothing.
 
 A download is a card stream: the same `CardOpen`, `CardHead`, `Data`,
 `Window` and `Close` frames, budget and per-hub cap, with a larger window:
-`DOWNLOAD_WINDOW`, 1 MiB (cards: `CARD_WINDOW`, 256 KiB on Cloudflare, the
+`DOWNLOAD_WINDOW`, 2 MiB (cards: `CARD_WINDOW`, 256 KiB on Cloudflare, the
 relay's `window` on the Rust relay). Either way a hub's card memory
-holds eight slow callers' full windows: Cloudflare gives 1 MiB (eight in
-its 8 MiB), and the Rust relay `min(1 MiB, card_buffer_per_hub / 8)`,
-never below its `window` (256 KiB at the default 2 MiB per-hub share,
-1 MiB from an 8 MiB share). A stream moves at most a
+holds four slow callers' full windows: Cloudflare gives 2 MiB (four in
+its 8 MiB), and the Rust relay `min(2 MiB, card_buffer_per_hub / 4)`,
+never below its `window` (512 KiB at the default 2 MiB per-hub share,
+2 MiB from an 8 MiB share). A stream moves at most a
 window per round trip between the relay and the hub, so a download's
-throughput is about `window / RTT`: 1 MiB at 100 ms is about 10 MiB/s, at
-20 ms about 50 MiB/s. The request head's `path` is `/d` (no filename) or `/d/<filename>`
+throughput is about `window / RTT`: 2 MiB at 100 ms is about 20 MiB/s, at
+20 ms about 100 MiB/s. The request head's `path` is `/d` (no filename) or `/d/<filename>`
 (the raw segment), disjoint from every card subpath (`/`, `/og.png`,
 `/unlock`, `/action`, `/assets/…`), so a hub tells them apart by the path
 (`CardRequestHead::is_download`, `download_filename` in
@@ -819,12 +819,12 @@ caller reads.
 | --- | --- |
 | Largest body | `PILL_LINK_MAX_DOWNLOAD_BYTES`: 2 GiB (2,147,483,648 bytes) by default, 1 MiB to 16 GiB, on both relays. A `content-length` past it is refused before any byte (`502`, and `Close` 4029 to the hub); a body that streams past it is cut off (4029, "download body too large") |
 | Lifetime | `PILL_LINK_DOWNLOAD_LIFETIME_SECS`: 30 minutes in all by default (cards: 5), 60 s to 14,400 s (4 h), on both relays; then cut off (4008, "download lifetime") |
-| Window | credit in flight per download (throughput about `window / RTT`): Cloudflare `DOWNLOAD_WINDOW`, 1 MiB; Rust `min(1 MiB, card_buffer_per_hub / 8)`, never below `window` (256 KiB at the default 2 MiB share) |
+| Window | credit in flight per download (throughput about `window / RTT`): Cloudflare `DOWNLOAD_WINDOW`, 2 MiB; Rust `min(2 MiB, card_buffer_per_hub / 4)`, never below `window` (512 KiB at the default 2 MiB share) |
 | Head | within 30 s (`504`, 4008) |
-| Idle | 30 s with nothing from the hub (4008) |
+| Idle | 30 s with nothing from the hub while nothing waits for the caller (4008): a slow caller, whose unread window keeps the hub from sending, never counts against the hub |
 | Unread | 30 s with a waiting body the caller does not read (4008) |
 | Per hub | downloads count as cards: at most 64 open, never more than a quarter of the hub's stream cap; past it `503` busy |
-| Memory | the card budgets (Rust: 2 MiB per hub, 16 MiB relay-wide; Cloudflare: 8 MiB), never the tunnels'; eight slow callers' full windows fit a hub's share on either relay |
+| Memory | the card budgets (Rust: 2 MiB per hub, 16 MiB relay-wide; Cloudflare: 8 MiB), never the tunnels'; four slow callers' full windows fit a hub's share on either relay |
 
 On Cloudflare a full 2 GiB download fits the hub's fair-use burst
 (`PILL_LINK_HUB_BYTES_BURST`, 2 GiB, refilled at 100 MiB/s), which still
@@ -1100,7 +1100,7 @@ All configurable (see the README). The defaults:
 | MCP requests | 3,000 a minute per address, and 300 per address and hub, each in bursts of as many |
 | card unlocks | per card and address: locked 60 s at 5 failures, 15 min at 10, 1 h at 15, 24 h from 20; per card: a 15 min cooldown after 30 failures in 15 min |
 | card answers | head within 30 s, body idle at most 30 s, at most 64 MiB |
-| downloads | as card answers, but a larger window (1 MiB on Cloudflare; `min(1 MiB, card share / 8)` on Rust), at most `PILL_LINK_MAX_DOWNLOAD_BYTES` (2 GiB; 1 MiB to 16 GiB) and open at most `PILL_LINK_DOWNLOAD_LIFETIME_SECS` (30 min; 1 min to 4 h) |
+| downloads | as card answers, but a larger window (2 MiB on Cloudflare; `min(2 MiB, card share / 4)` on Rust), at most `PILL_LINK_MAX_DOWNLOAD_BYTES` (2 GiB; 1 MiB to 16 GiB) and open at most `PILL_LINK_DOWNLOAD_LIFETIME_SECS` (30 min; 1 min to 4 h) |
 | new streams | 600 a minute per address per hub, bursts of 120; ten times that per hub from every address |
 | pings | 10 at once per connection, then one a second |
 

@@ -258,7 +258,7 @@ All settings come from environment variables; `pill-link --help` lists them, and
 | `PILL_LINK_RATE_CARD` | `60/60` | card and download requests (`/c/…`, `/d/…`) per minute per address, counted before the hub id is read |
 | `PILL_LINK_RATE_MCP` | `300/300` | MCP requests (`/mcp/…` and its `/.well-known/` documents) per minute per address and hub |
 | `PILL_LINK_RATE_MCP_ADDRESS` | ten times `PILL_LINK_RATE_MCP` | the same over every hub, counted before the hub id is read |
-| `PILL_LINK_MAX_DOWNLOAD_BYTES` | `2147483648` | the largest download body (`/d/{hub_id}/{token}`), in bytes (1 MiB to 16 GiB): a longer declared length is a 502, a longer stream is cut off. Streamed through a window of `min(1 MiB, card share / 8)` (256 KiB at the default 2 MiB per-hub card share), never held whole: about `window / RTT` of throughput per download |
+| `PILL_LINK_MAX_DOWNLOAD_BYTES` | `2147483648` | the largest download body (`/d/{hub_id}/{token}`), in bytes (1 MiB to 16 GiB): a longer declared length is a 502, a longer stream is cut off. Streamed through a window of `min(2 MiB, card share / 4)` (512 KiB at the default 2 MiB per-hub card share), never held whole: about `window / RTT` of throughput per download |
 | `PILL_LINK_DOWNLOAD_LIFETIME_SECS` | `1800` | the longest a download may be open, in whole seconds (60 to 14400), however steadily it moves |
 | `PILL_LINK_RATE_STREAM_OPEN` | `600/120` | new streams per minute per address per hub; a hub takes ten times that from all addresses |
 | `PILL_LINK_HSTS_INCLUDE_SUBDOMAINS` | `0` | `1` adds `includeSubDomains` to `Strict-Transport-Security` |

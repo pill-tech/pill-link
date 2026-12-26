@@ -22,6 +22,8 @@ axum = { version = "0.8", default-features = false, features = ["ws", "http1", "
 hyper = { version = "1.6", default-features = false, features = ["server", "http1"] }
 hyper-util = { version = "0.1.10", default-features = false, features = ["tokio", "server", "http1"] }
 tower = { version = "0.5.2", default-features = false, features = ["util"] }
+# TCP keepalive on a hub's connection (the version tokio already pulls in).
+socket2 = "0.6"
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 bytes = "1.10"

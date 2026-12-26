@@ -737,6 +737,7 @@ dependencies = [
  "rand_core 0.6.4",
  "rustls",
  "serde_json",
+ "socket2",
  "thiserror",
  "tokio",
  "tokio-rustls",

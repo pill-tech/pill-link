@@ -32,9 +32,12 @@ export const MIN_DOWNLOAD_LIFETIME_SECS = 60;
 export const MAX_DOWNLOAD_LIFETIME_SECS = 14_400;
 /**
  * The hub's credit toward the relay on a download stream (CardOpen's window; cards: 256 KiB). A stream moves at most a
- * window per round trip, so a download's throughput is about `DOWNLOAD_WINDOW / RTT` (1 MiB at 100 ms: ~10 MiB/s).
+ * window per round trip, so a download's throughput is about `DOWNLOAD_WINDOW / RTT` (2 MiB at 100 ms: ~20 MiB/s).
+ * It holds three of the hub's largest frames (MAX_FRAME, 512 KiB + 64), so the hub sends the next while the last is
+ * granted back (1 MiB held one and a part: a round trip's wait each), and four slow callers' full windows fit
+ * MAX_HELD_TO_CARDS.
  */
-export const DOWNLOAD_WINDOW = 1024 * 1024;
+export const DOWNLOAD_WINDOW = 2 * 1024 * 1024;
 /** The CSP on every download answer: nothing loads, runs, submits or frames it. */
 export const DOWNLOAD_CSP = "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 /**
@@ -52,8 +55,8 @@ export const DOWNLOAD_REQUEST_HEADERS: readonly string[] = ["range", "if-range"]
 export const DOWNLOAD_ANSWER_HEADERS: readonly string[] = ["content-length", "content-range", "accept-ranges", "etag"];
 /** The head's `path` with no filename; with one, `/d/<filename>`. Disjoint from every card subpath. */
 export const DOWNLOAD_SUBPATH = "/d";
-/** What the offline and busy answers ask callers to wait, in seconds. */
-export const DOWNLOAD_RETRY_AFTER_S = 30;
+/** What the offline and busy answers ask callers to wait, in seconds: a hub whose connection dropped is back in 1 or 2. */
+export const DOWNLOAD_RETRY_AFTER_S = 5;
 
 /** What decides where this relay serves downloads. */
 export interface DownloadsGateEnv {

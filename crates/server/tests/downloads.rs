@@ -352,7 +352,7 @@ async fn a_hub_without_downloads_is_offline_to_them() {
     // Not connected at all.
     let (status, head, body) = http(relay.addr(), "GET", &link(&identity, "/app.zip"), &[]).await;
     assert_eq!(status, 503);
-    assert_eq!(header(&head, "retry-after"), Some("30"));
+    assert_eq!(header(&head, "retry-after"), Some("5"));
     assert_eq!(header(&head, "content-type"), Some("text/plain; charset=utf-8"));
     assert!(String::from_utf8_lossy(&body).contains("offline"));
     assert_download_headers(&head);
@@ -1034,7 +1034,7 @@ async fn downloads_are_rate_limited_with_cards_before_the_hub_id_is_read() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn slow_downloads_never_crowd_out_the_hubs_other_cards() {
     // Three callers that read nothing each hold a full download window at
-    // the relay; at an eighth of the hub's card share apiece they never cut
+    // the relay; at a quarter of the hub's card share apiece they never cut
     // each other off (4029), and a card on the same hub is still served.
     let mut config = download_config();
     config.card_drain_timeout = Duration::from_secs(120);
@@ -1056,7 +1056,7 @@ async fn slow_downloads_never_crowd_out_the_hubs_other_cards() {
         slow.push(stream);
     }
     let share = download_config().card_buffer_per_hub;
-    let window = share / 8;
+    let window = share / 4;
     // Each caller's socket buffers fill, then its window waits at the relay.
     let mut held = 0;
     for _ in 0..600 {
@@ -1086,6 +1086,45 @@ async fn slow_downloads_never_crowd_out_the_hubs_other_cards() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_caller_is_never_taken_for_an_idle_hub() {
+    // The hub is out of credit while its caller reads nothing: the caller's
+    // (drain) clock runs then, never the hub's (idle) one.
+    let mut config = download_config();
+    config.card_idle_timeout = Duration::from_millis(400);
+    config.card_drain_timeout = Duration::from_secs(60);
+    let relay = relay(config).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let (seen, _hub) = hub(&relay, &identity, false, true).await;
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    let mut stream = socket.connect(relay.addr()).await.unwrap();
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        link(&identity, "/huge.bin"),
+        relay.addr()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let window = download_config().card_buffer_per_hub / 4;
+    eventually("the hub is out of credit", || {
+        relay.relay().card_buffered_bytes() >= window * 3 / 4
+    })
+    .await;
+    // Several idle timeouts with nothing from the hub.
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    assert_eq!(seen.cut.load(Ordering::SeqCst), 0);
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(120), stream.read_to_end(&mut raw))
+        .await
+        .unwrap()
+        .unwrap();
+    let (status, head, body) = split(&raw);
+    assert_eq!(status, 200, "{head}");
+    assert_eq!(body.len() as u64, HUGE, "whole");
+    assert_eq!(seen.cut.load(Ordering::SeqCst), 0);
+    eventually("nothing held", || relay.relay().card_buffered_bytes() == 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn downloads_count_against_the_hubs_card_cap() {
     let mut config = download_config();
     config.max_cards_per_hub = 1;
@@ -1101,7 +1140,7 @@ async fn downloads_count_against_the_hubs_card_cap() {
     let (status, head, body) = http(relay.addr(), "GET", &link(&identity, "/app.zip"), &[]).await;
     assert_eq!(status, 503, "{head}");
     assert!(String::from_utf8_lossy(&body).contains("busy"));
-    assert_eq!(header(&head, "retry-after"), Some("30"));
+    assert_eq!(header(&head, "retry-after"), Some("5"));
     let (status, _, _) = http(relay.addr(), "GET", &card(&identity), &[]).await;
     assert_eq!(status, 503, "cards share the cap");
     drop(held);

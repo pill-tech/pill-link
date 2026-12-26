@@ -44,10 +44,16 @@ pub const MAX_DOWNLOAD_LIFETIME_SECS: u64 = 14_400;
 /// The hub's credit toward the relay on a download stream (`CardOpen`'s
 /// window; cards get the relay's `window`, 256 KiB on Cloudflare). A
 /// stream moves at most a window per round trip, so a download's
-/// throughput is about `DOWNLOAD_WINDOW / RTT` (1 MiB at 100 ms: ~10 MiB/s).
-/// The Rust relay holds it to an eighth of a hub's card share (256 KiB at
-/// its default 2 MiB), so eight slow callers' windows always fit it.
-pub const DOWNLOAD_WINDOW: u32 = 1024 * 1024;
+/// throughput is about `DOWNLOAD_WINDOW / RTT` (2 MiB at 100 ms: ~20 MiB/s).
+/// It holds three of the Cloudflare relay's largest frames (512 KiB + 64),
+/// so a hub sends the next while the last is granted back. The Rust relay
+/// holds it to a quarter of a hub's card share (512 KiB at its default
+/// 2 MiB), so four slow callers' windows always fit it, as on Cloudflare.
+pub const DOWNLOAD_WINDOW: u32 = 2 * 1024 * 1024;
+/// What the offline and busy answers to a download ask callers to wait
+/// (`Retry-After`), in seconds: a hub whose connection dropped is back in
+/// one or two.
+pub const DOWNLOAD_RETRY_AFTER_S: u64 = 5;
 /// The `Content-Security-Policy` on every download answer: nothing loads,
 /// runs, submits or frames it.
 pub const DOWNLOAD_CSP: &str =
