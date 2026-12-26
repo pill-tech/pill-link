@@ -21,7 +21,7 @@ const SIGNATURE_CONTEXT: &[u8] = b"pill-link/v1/e2e-signature";
 const TRANSCRIPT_CONTEXT_V2: &[u8] = b"pill-link/v2/e2e-transcript";
 const SIGNATURE_CONTEXT_V2: &[u8] = b"pill-link/v2/e2e-signature";
 const LABELS_V1: [&[u8]; 3] = [b"pill-link/v1 c2h", b"pill-link/v1 h2c", b"pill-link/v1 sid"];
-const LABELS_V2: [&[u8]; 3] = [b"pill-link/v2 c2h", b"pill-link/v2 h2c", b"pill-link/v2 sid"];
+pub(crate) const LABELS_V2: [&[u8]; 3] = [b"pill-link/v2 c2h", b"pill-link/v2 h2c", b"pill-link/v2 sid"];
 
 pub(crate) struct Keys {
     pub c2h: Zeroizing<[u8; 32]>,
@@ -41,7 +41,7 @@ pub(crate) fn transcript(hub_key: &HubKey, client: &[u8; 32], hub: &[u8; 32]) ->
 
 /// Version 2's transcript: the whole hello (the device's offer with it) and
 /// the hub's choice of fragment, under the hub's signature.
-fn transcript_v2(hub_key: &HubKey, hello: &[u8], hub: &[u8; 32], fragment: u32) -> [u8; 32] {
+pub(crate) fn transcript_v2(hub_key: &HubKey, hello: &[u8], hub: &[u8; 32], fragment: u32) -> [u8; 32] {
     Sha256::new()
         .chain_update(TRANSCRIPT_CONTEXT_V2)
         .chain_update(hub_key.as_bytes())
@@ -64,7 +64,12 @@ pub(crate) fn derive(th: &[u8; 32], secret: &StaticSecret, peer: &[u8; 32]) -> R
     derive_with(th, secret, peer, LABELS_V1)
 }
 
-fn derive_with(th: &[u8; 32], secret: &StaticSecret, peer: &[u8; 32], labels: [&[u8]; 3]) -> Result<Keys, CryptoError> {
+pub(crate) fn derive_with(
+    th: &[u8; 32],
+    secret: &StaticSecret,
+    peer: &[u8; 32],
+    labels: [&[u8]; 3],
+) -> Result<Keys, CryptoError> {
     let shared = secret.diffie_hellman(&PublicKey::from(*peer));
     if !shared.was_contributory() {
         return Err(CryptoError::WeakKey);
@@ -158,10 +163,10 @@ impl Initiator {
     /// as a version 1 handshake).
     pub fn finish(self, reply: &[u8]) -> Result<Session, CryptoError> {
         let v1_reply = reply.len() == REPLY_LEN && &reply[..4] == MAGIC;
-        if let Some(offer) = self.offer {
-            if !v1_reply {
-                return self.finish_v2(reply, offer);
-            }
+        if let Some(offer) = self.offer
+            && !v1_reply
+        {
+            return self.finish_v2(reply, offer);
         }
         if reply.len() != REPLY_LEN || &reply[..4] != MAGIC || reply[4] != REPLY {
             return Err(CryptoError::Malformed);

@@ -68,7 +68,7 @@ for the full analysis.
 | `crates/client` (`pill-link-client`) | Both tunnel ends for Rust: `HubConnection` / `serve()` for hubs, `connect_device()` for screens and nodes, `PairingLink` |
 | `crates/server` (`pill-link-server`) | The relay: the `pill-link` binary, built on axum and tokio, with no database, and `pill-link service` (launchd / systemd) |
 | `web/src/tunnel.ts` | Browser client (WebCrypto with a bundled ChaCha20-Poly1305, and bundled X25519 / Ed25519 where WebCrypto lacks them), with no dependencies |
-| `web/test/vectors.json` | Test vectors the Rust and TypeScript sides both check against |
+| `web/test/vectors.json`, `web/test/vectors-v2.json` | Test vectors (protocol versions 1 and 2) the Rust and TypeScript sides both check against |
 | `cf/` | The same relay on Cloudflare Workers + Durable Objects: it serves `pill.link`, and deploys to your account in one click |
 | `docker-compose.yml`, `docker/`, `Dockerfile` | The container image and the compose setup, with optional Caddy auto-TLS ([docs/containers.md](docs/containers.md)) |
 | `install.sh`, `fly.toml`, `render.yaml`, `railway.toml` | Native installs and one-click deploy templates ([docs/self-hosting.md](docs/self-hosting.md)) |

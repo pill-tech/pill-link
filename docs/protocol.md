@@ -11,8 +11,9 @@ someone hostile, can refuse service, but it cannot read, change, reorder,
 replay or forge a byte, and it cannot pose as the hub.
 
 This document is the full specification. `web/test/vectors.json` pins every
-byte of it: the Rust crates and the TypeScript client are both tested
-against it.
+byte of version 1: the Rust crates and the TypeScript client are both tested
+against it. `web/test/vectors-v2.json` pins version 2's handshake and frames
+the same way, for the Rust crates and a client that speaks version 2.
 
 - [Identity](#identity)
 - [Hub connection](#hub-connection-v1hubconnecthub_id)

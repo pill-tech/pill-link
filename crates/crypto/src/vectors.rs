@@ -1,69 +1,79 @@
-//! Test vectors shared with the TypeScript client (`web/test/vectors.json`).
+//! Test vectors shared with the TypeScript clients: version 1
+//! (`web/test/vectors.json`) and version 2 (`web/test/vectors-v2.json`).
 //!
-//! The test recomputes every value from fixed secrets and checks it equals
-//! the committed file, so the Rust and TypeScript sides cannot drift apart.
-//! `PILL_LINK_WRITE_VECTORS=1` rewrites the file instead.
+//! The tests recompute every value from fixed secrets and check it equals
+//! the committed files, so the Rust and TypeScript sides cannot drift apart,
+//! nor can an upgrade of a cipher crate change a byte on the wire.
+//! `PILL_LINK_WRITE_VECTORS=1` rewrites the files instead.
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
 
-use crate::handshake::{derive, transcript};
-use crate::{HubIdentity, Initiator, KIND_CLOSE, KIND_FINAL, KIND_MORE, MAX_FRAGMENT, respond_with_secret};
+use crate::handshake::{LABELS_V2, derive, derive_with, transcript, transcript_v2};
+use crate::{
+    HubIdentity, Initiator, KIND_CLOSE, KIND_FINAL, KIND_MORE, MAX_FRAGMENT, MAX_FRAGMENT_V2, Session, Suite,
+    respond_limited_with_secret, respond_with_secret,
+};
 
 const PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/test/vectors.json");
+const PATH_V2: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/test/vectors-v2.json");
+
+const HUB_SECRET: [u8; 32] = [0x11; 32];
+const CLIENT_SECRET: [u8; 32] = [0x22; 32];
+const HUB_EPHEMERAL_SECRET: [u8; 32] = [0x33; 32];
+/// What the version 2 vectors' hub agrees: neither the device's offer nor
+/// version 1's fragment, so a side that takes either one instead fails.
+const FRAGMENT_V2: usize = 32 * 1024;
 
 fn b64(bytes: impl AsRef<[u8]>) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-fn build() -> Value {
-    let hub_secret = [0x11u8; 32];
-    let client_secret = [0x22u8; 32];
-    let hub_ephemeral_secret = [0x33u8; 32];
-    let hub = HubIdentity::from_secret_bytes(&hub_secret);
+/// Seals `items` in order: each frame's kind, data and sealed bytes.
+fn frames(session: &mut Session, items: &[(u8, Vec<u8>)]) -> Value {
+    items
+        .iter()
+        .map(|(kind, data)| {
+            let sealed = session.seal(*kind, data).unwrap();
+            json!({ "kind": kind, "data": b64(data), "sealed": b64(sealed) })
+        })
+        .collect()
+}
 
-    let init = Initiator::from_secret(hub.hub_key(), client_secret);
+/// What the device sends in both files, with one full fragment in it.
+fn client_items(fragment: usize) -> Vec<(u8, Vec<u8>)> {
+    vec![
+        (KIND_FINAL, br#"{"t":"pair","token":"tok","name":"Pixel 9"}"#.to_vec()),
+        (KIND_FINAL, Vec::new()),
+        (KIND_MORE, (0..fragment).map(|i| (i % 256) as u8).collect()),
+        (KIND_FINAL, b"tail".to_vec()),
+        (KIND_CLOSE, b"bye".to_vec()),
+    ]
+}
+
+/// What the hub sends in both files.
+fn hub_items() -> Vec<(u8, Vec<u8>)> {
+    vec![
+        (KIND_FINAL, br#"{"t":"pair_waiting","request":"prq_1"}"#.to_vec()),
+        (KIND_FINAL, b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok".to_vec()),
+        (KIND_CLOSE, Vec::new()),
+    ]
+}
+
+fn build() -> Value {
+    let hub = HubIdentity::from_secret_bytes(&HUB_SECRET);
+
+    let init = Initiator::from_secret(hub.hub_key(), CLIENT_SECRET);
     let hello = init.hello();
-    let (mut hub_session, reply) = respond_with_secret(&hub, &hello, hub_ephemeral_secret).unwrap();
+    let (mut hub_session, reply) = respond_with_secret(&hub, &hello, HUB_EPHEMERAL_SECRET).unwrap();
     let mut device_session = init.finish(&reply).unwrap();
 
     let client_public: [u8; 32] = hello[5..].try_into().unwrap();
     let hub_public: [u8; 32] = reply[5..37].try_into().unwrap();
     let th = transcript(&hub.hub_key(), &client_public, &hub_public);
-    let keys = derive(&th, &x25519_dalek::StaticSecret::from(client_secret), &hub_public).unwrap();
+    let keys = derive(&th, &x25519_dalek::StaticSecret::from(CLIENT_SECRET), &hub_public).unwrap();
     assert_eq!(keys.sid, device_session.session_id());
-
-    let frames = |session: &mut crate::Session, items: &[(u8, Vec<u8>)]| -> Value {
-        Value::Array(
-            items
-                .iter()
-                .map(|(kind, data)| {
-                    let sealed = session.seal(*kind, data).unwrap();
-                    json!({ "kind": kind, "data": b64(data), "sealed": b64(sealed) })
-                })
-                .collect(),
-        )
-    };
-    let big: Vec<u8> = (0..MAX_FRAGMENT).map(|i| (i % 256) as u8).collect();
-    let client_to_hub = frames(
-        &mut device_session,
-        &[
-            (KIND_FINAL, br#"{"t":"pair","token":"tok","name":"Pixel 9"}"#.to_vec()),
-            (KIND_FINAL, Vec::new()),
-            (KIND_MORE, big.clone()),
-            (KIND_FINAL, b"tail".to_vec()),
-            (KIND_CLOSE, b"bye".to_vec()),
-        ],
-    );
-    let hub_to_client = frames(
-        &mut hub_session,
-        &[
-            (KIND_FINAL, br#"{"t":"pair_waiting","request":"prq_1"}"#.to_vec()),
-            (KIND_FINAL, b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok".to_vec()),
-            (KIND_CLOSE, Vec::new()),
-        ],
-    );
 
     let origin = "https://pill.link";
     let auth = pill_link_protocol::auth::sign_auth_with(
@@ -78,19 +88,19 @@ fn build() -> Value {
 
     json!({
         "about": "pill.link protocol v1 test vectors. All byte strings are unpadded base64url. Generated by crates/crypto/src/vectors.rs; do not edit by hand.",
-        "hub_secret": b64(hub_secret),
+        "hub_secret": b64(HUB_SECRET),
         "hub_key": hub.hub_key().to_string(),
         "hub_id": hub.hub_id().to_string(),
-        "client_ephemeral_secret": b64(client_secret),
-        "hub_ephemeral_secret": b64(hub_ephemeral_secret),
+        "client_ephemeral_secret": b64(CLIENT_SECRET),
+        "hub_ephemeral_secret": b64(HUB_EPHEMERAL_SECRET),
         "hello": b64(&hello),
         "reply": b64(&reply),
         "transcript": b64(th),
         "c2h_key": b64(*keys.c2h),
         "h2c_key": b64(*keys.h2c),
         "session_id": b64(keys.sid),
-        "client_to_hub": client_to_hub,
-        "hub_to_client": hub_to_client,
+        "client_to_hub": frames(&mut device_session, &client_items(MAX_FRAGMENT)),
+        "hub_to_client": frames(&mut hub_session, &hub_items()),
         "auth": {
             "origin": auth.origin,
             "challenge": auth.challenge,
@@ -102,38 +112,64 @@ fn build() -> Value {
     })
 }
 
-#[test]
-fn vectors_match_the_committed_file() {
+fn build_v2() -> Value {
+    let hub = HubIdentity::from_secret_bytes(&HUB_SECRET);
+
+    let init = Initiator::from_secret_v2(hub.hub_key(), CLIENT_SECRET, MAX_FRAGMENT_V2);
+    let hello = init.hello();
+    let (mut hub_session, reply) =
+        respond_limited_with_secret(&hub, &hello, HUB_EPHEMERAL_SECRET, FRAGMENT_V2).unwrap();
+    let mut device_session = init.finish(&reply).unwrap();
+    assert_eq!(device_session.suite(), Suite::V2 { fragment: FRAGMENT_V2 });
+
+    let hub_public: [u8; 32] = reply[5..37].try_into().unwrap();
+    let th = transcript_v2(&hub.hub_key(), &hello, &hub_public, FRAGMENT_V2 as u32);
+    let secret = x25519_dalek::StaticSecret::from(CLIENT_SECRET);
+    let keys = derive_with(&th, &secret, &hub_public, LABELS_V2).unwrap();
+    assert_eq!(keys.sid, device_session.session_id());
+
+    json!({
+        "about": "pill.link protocol v2 (PLK2, AES-256-GCM) test vectors. All byte strings are unpadded base64url. Generated by crates/crypto/src/vectors.rs; do not edit by hand.",
+        "hub_secret": b64(HUB_SECRET),
+        "hub_key": hub.hub_key().to_string(),
+        "client_ephemeral_secret": b64(CLIENT_SECRET),
+        "hub_ephemeral_secret": b64(HUB_EPHEMERAL_SECRET),
+        "max_fragment": MAX_FRAGMENT_V2,
+        "fragment": FRAGMENT_V2,
+        "hello": b64(&hello),
+        "reply": b64(&reply),
+        "transcript": b64(th),
+        "c2h_key": b64(*keys.c2h),
+        "h2c_key": b64(*keys.h2c),
+        "session_id": b64(keys.sid),
+        "client_to_hub": frames(&mut device_session, &client_items(FRAGMENT_V2)),
+        "hub_to_client": frames(&mut hub_session, &hub_items()),
+    })
+}
+
+/// Checks `build`'s values against the file at `path`, or writes them there
+/// with `PILL_LINK_WRITE_VECTORS=1`.
+fn check_committed(path: &str, build: fn() -> Value) {
     let built = build();
     // The same inputs give the same bytes.
     assert_eq!(built, build());
     if std::env::var("PILL_LINK_WRITE_VECTORS").is_ok_and(|v| v == "1") {
         let text = serde_json::to_string_pretty(&built).unwrap() + "\n";
-        std::fs::write(PATH, text).unwrap();
+        std::fs::write(path, text).unwrap();
         return;
     }
-    let text = std::fs::read_to_string(PATH)
-        .unwrap_or_else(|e| panic!("{PATH}: {e}; run with PILL_LINK_WRITE_VECTORS=1 to make it"));
+    let text = std::fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("{path}: {e}; run with PILL_LINK_WRITE_VECTORS=1 to make it"));
     let committed: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(
         committed, built,
-        "web/test/vectors.json is out of date; rerun with PILL_LINK_WRITE_VECTORS=1"
+        "{path} is out of date; rerun with PILL_LINK_WRITE_VECTORS=1"
     );
 }
 
-#[test]
-fn vectors_open_on_the_other_side() {
-    // The sealed frames in the file open with fresh sessions made from the
-    // same secrets, in order.
-    let v = build();
-    let hub = HubIdentity::from_secret_bytes(&[0x11; 32]);
-    let init = Initiator::from_secret(hub.hub_key(), [0x22; 32]);
-    let (mut hub_session, reply) = respond_with_secret(&hub, &init.hello(), [0x33; 32]).unwrap();
-    let mut device_session = init.finish(&reply).unwrap();
-    for (list, session) in [
-        ("client_to_hub", &mut hub_session),
-        ("hub_to_client", &mut device_session),
-    ] {
+/// Opens every sealed frame in `v`, in order, with the other side's session.
+fn open_all(v: &Value, hub_session: &mut Session, device_session: &mut Session) {
+    for (list, session) in [("client_to_hub", hub_session), ("hub_to_client", device_session)] {
         for frame in v[list].as_array().unwrap() {
             let sealed = URL_SAFE_NO_PAD.decode(frame["sealed"].as_str().unwrap()).unwrap();
             let data = URL_SAFE_NO_PAD.decode(frame["data"].as_str().unwrap()).unwrap();
@@ -143,4 +179,35 @@ fn vectors_open_on_the_other_side() {
             );
         }
     }
+}
+
+#[test]
+fn vectors_match_the_committed_file() {
+    check_committed(PATH, build);
+}
+
+#[test]
+fn v2_vectors_match_the_committed_file() {
+    check_committed(PATH_V2, build_v2);
+}
+
+#[test]
+fn vectors_open_on_the_other_side() {
+    // The sealed frames in the file open with fresh sessions made from the
+    // same secrets, in order.
+    let hub = HubIdentity::from_secret_bytes(&HUB_SECRET);
+    let init = Initiator::from_secret(hub.hub_key(), CLIENT_SECRET);
+    let (mut hub_session, reply) = respond_with_secret(&hub, &init.hello(), HUB_EPHEMERAL_SECRET).unwrap();
+    let mut device_session = init.finish(&reply).unwrap();
+    open_all(&build(), &mut hub_session, &mut device_session);
+}
+
+#[test]
+fn v2_vectors_open_on_the_other_side() {
+    let hub = HubIdentity::from_secret_bytes(&HUB_SECRET);
+    let init = Initiator::from_secret_v2(hub.hub_key(), CLIENT_SECRET, MAX_FRAGMENT_V2);
+    let (mut hub_session, reply) =
+        respond_limited_with_secret(&hub, &init.hello(), HUB_EPHEMERAL_SECRET, FRAGMENT_V2).unwrap();
+    let mut device_session = init.finish(&reply).unwrap();
+    open_all(&build_v2(), &mut hub_session, &mut device_session);
 }
