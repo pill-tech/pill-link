@@ -2,15 +2,14 @@
 //! messages into frames.
 
 use aes_gcm::Aes256Gcm;
-use chacha20poly1305::aead::{Aead, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
+use chacha20poly1305::ChaCha20Poly1305;
 
 use crate::{CryptoError, KIND_CLOSE, KIND_FINAL, KIND_MORE, MAGIC, MAGIC_V2, MAX_FRAGMENT, TAG_LEN};
 
-fn nonce(counter: u64) -> Nonce {
+fn nonce(counter: u64) -> [u8; 12] {
     let mut bytes = [0u8; 12];
     bytes[4..].copy_from_slice(&counter.to_be_bytes());
-    Nonce::from(bytes)
+    bytes
 }
 
 /// Which version a session speaks: its AEAD, its associated data and its
@@ -48,25 +47,44 @@ enum Cipher {
     Aes(Box<Aes256Gcm>),
 }
 
+/// A frame failed to seal or open.
+struct AeadError;
+
+// `aes-gcm` 0.11 and `chacha20poly1305` 0.10 are built on different versions
+// of the `aead` traits, so each arm names its own.
 impl Cipher {
     fn new(suite: Suite, key: &[u8; 32]) -> Self {
         match suite {
-            Suite::V1 => Cipher::ChaCha(ChaCha20Poly1305::new(key.into())),
-            Suite::V2 { .. } => Cipher::Aes(Box::new(Aes256Gcm::new(key.into()))),
+            Suite::V1 => Cipher::ChaCha(chacha20poly1305::KeyInit::new(key.into())),
+            Suite::V2 { .. } => Cipher::Aes(Box::new(aes_gcm::KeyInit::new(key.into()))),
         }
     }
 
-    fn encrypt(&self, nonce: &Nonce, payload: Payload<'_, '_>) -> Result<Vec<u8>, chacha20poly1305::aead::Error> {
+    fn encrypt(&self, nonce: &[u8; 12], msg: &[u8], aad: &[u8]) -> Result<Vec<u8>, AeadError> {
         match self {
-            Cipher::ChaCha(c) => c.encrypt(nonce, payload),
-            Cipher::Aes(c) => c.encrypt(nonce, payload),
+            Cipher::ChaCha(c) => {
+                use chacha20poly1305::aead::{Aead, Payload};
+                c.encrypt(nonce.into(), Payload { msg, aad }).map_err(|_| AeadError)
+            }
+            Cipher::Aes(c) => {
+                use aes_gcm::aead::{Aead, Payload};
+                c.encrypt(nonce.into(), Payload { msg, aad }).map_err(|_| AeadError)
+            }
         }
     }
 
-    fn decrypt(&self, nonce: &Nonce, payload: Payload<'_, '_>) -> Result<Vec<u8>, chacha20poly1305::aead::Error> {
+    fn decrypt(&self, nonce: &[u8; 12], sealed: &[u8], aad: &[u8]) -> Result<Vec<u8>, AeadError> {
         match self {
-            Cipher::ChaCha(c) => c.decrypt(nonce, payload),
-            Cipher::Aes(c) => c.decrypt(nonce, payload),
+            Cipher::ChaCha(c) => {
+                use chacha20poly1305::aead::{Aead, Payload};
+                c.decrypt(nonce.into(), Payload { msg: sealed, aad })
+                    .map_err(|_| AeadError)
+            }
+            Cipher::Aes(c) => {
+                use aes_gcm::aead::{Aead, Payload};
+                c.decrypt(nonce.into(), Payload { msg: sealed, aad })
+                    .map_err(|_| AeadError)
+            }
         }
     }
 }
@@ -107,13 +125,7 @@ impl Sealer {
         plaintext.extend_from_slice(data);
         let sealed = self
             .cipher
-            .encrypt(
-                &nonce(self.counter),
-                Payload {
-                    msg: plaintext.as_slice(),
-                    aad: self.suite.aad(),
-                },
-            )
+            .encrypt(&nonce(self.counter), &plaintext, self.suite.aad())
             .map_err(|_| CryptoError::TooLarge)?;
         self.counter += 1;
         Ok(sealed)
@@ -162,13 +174,7 @@ impl Opener {
             self.dead = true;
             return Err(CryptoError::TooLarge);
         }
-        let Ok(mut plaintext) = self.cipher.decrypt(
-            &nonce(self.counter),
-            Payload {
-                msg: sealed,
-                aad: self.suite.aad(),
-            },
-        ) else {
+        let Ok(mut plaintext) = self.cipher.decrypt(&nonce(self.counter), sealed, self.suite.aad()) else {
             self.dead = true;
             return Err(CryptoError::Decrypt);
         };
@@ -395,9 +401,18 @@ mod tests {
 
     #[test]
     fn nonces_are_unique_per_counter() {
-        let nonces: std::collections::HashSet<_> = (0..10_000u64).map(|i| nonce(i).to_vec()).collect();
+        let nonces: std::collections::HashSet<_> = (0..10_000u64).map(nonce).collect();
         assert_eq!(nonces.len(), 10_000);
-        assert_eq!(nonce(1).as_slice(), &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(nonce(1), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    }
+
+    /// Both ciphers wipe their keys when dropped. For AES-GCM this holds only
+    /// with `aes-gcm`'s `zeroize` feature, so it stops compiling without it.
+    #[test]
+    fn ciphers_wipe_their_keys_on_drop() {
+        fn wiped_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        wiped_on_drop::<ChaCha20Poly1305>();
+        wiped_on_drop::<Aes256Gcm>();
     }
 
     #[test]
