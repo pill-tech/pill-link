@@ -356,7 +356,7 @@ impl CardRecord {
             tier.fails = tier.fails.saturating_add(1);
             tier.last_fail = now;
             let step = CARD_STEP * u32::try_from(times).unwrap_or(u32::MAX);
-            if tier.fails % step == 0 || tier.fails >= 4 * step {
+            if tier.fails.is_multiple_of(step) || tier.fails >= 4 * step {
                 let level = (tier.fails / step).clamp(1, 4) as usize;
                 let before = tier.locked_until;
                 tier.locked_until = before.max(now + CARD_LOCKS_MS[level - 1]);

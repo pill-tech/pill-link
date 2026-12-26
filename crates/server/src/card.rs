@@ -447,7 +447,7 @@ pub(crate) struct Slot {
 }
 
 impl Slot {
-    // `fetch_update` is deprecated for `try_update`, which Rust 1.85 (`rust-version`) lacks.
+    // `fetch_update` is deprecated for `try_update`, which Rust 1.88 (`rust-version`) lacks.
     #[allow(deprecated)]
     pub(crate) fn take(hub: &Arc<HubHandle>, counter: fn(&HubHandle) -> &AtomicUsize, max: usize) -> Option<Self> {
         counter(hub)

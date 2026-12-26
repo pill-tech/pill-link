@@ -21,6 +21,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 step "cargo test"
 cargo test --workspace
 
+step "rust-version: builds on the oldest Rust declared"
+./scripts/check-msrv.sh
+
 step "web: typecheck and tests"
 (cd web && npm ci --ignore-scripts --no-audit --no-fund && npm run typecheck && npm test)
 

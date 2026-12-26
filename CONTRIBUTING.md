@@ -27,6 +27,7 @@ Requirements: Rust stable (`rust-toolchain.toml`), Node.js 22.18+, and Docker fo
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
+./scripts/check-msrv.sh              # the oldest Rust the workspace declares (needs rustup)
 (cd web && npm ci && npm run typecheck && npm test)
 (cd cf && npm ci && npm run typecheck && npm test)
 ./scripts/interop.sh                 # the TypeScript client through a real relay to a Rust hub
