@@ -334,6 +334,14 @@ mod tests {
         (device_session, hub_session)
     }
 
+    /// A device's secret is held behind a pointer: held inline, every move of
+    /// an [`Initiator`] would leave a copy on the stack.
+    #[test]
+    fn an_initiator_moves_without_its_secret() {
+        let public_parts = size_of::<[u8; 32]>() + size_of::<HubKey>() + size_of::<Option<u32>>();
+        assert!(size_of::<Initiator>() <= size_of::<usize>() + public_parts);
+    }
+
     #[test]
     fn both_sides_agree() {
         let (mut device, mut hub) = pair();

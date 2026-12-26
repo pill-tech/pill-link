@@ -486,8 +486,9 @@ mod tests {
     }
 
     /// Wiping the stack must not need more of it than a small thread has: the
-    /// largest frames seal and open on 128 KiB. Pill's test profile optimises
-    /// dependencies; with nothing optimised, a scan saw them use about 25 KiB.
+    /// largest frames seal and open on 128 KiB. With nothing optimised, as in
+    /// pill-link's own tests, a scan saw them use about 25 KiB; Pill tests its
+    /// copy of this crate with dependencies optimised.
     #[test]
     fn the_stack_wipe_fits_a_small_stack() {
         let work = || {

@@ -42,6 +42,12 @@ cargo test --workspace --locked
 `scripts/check.sh` runs the Rust, web and Cloudflare checks in one go; CI
 (`.github/workflows/ci.yml`) runs all of them.
 
+No test here can show that keys are wiped from the stack. Pill's
+[`pill-link-stack-scan`](https://github.com/pill-tech/pill/tree/main/pill/scripts/pill-link-stack-scan)
+can, and its README says how to run it on a checkout of this repository. Run it whenever the Rust
+toolchain updates (`rust-toolchain.toml` follows `stable`, so no commit here marks it), and before
+merging a change to `channel.rs`, `handshake.rs` or the version of a crate that handles keys.
+
 To change the wire format, update `docs/protocol.md`, regenerate the vectors with
 `PILL_LINK_WRITE_VECTORS=1 cargo test -p pill-link-crypto vectors`, and make both clients (Rust and
 TypeScript) and both relays (Rust and Cloudflare) pass.
