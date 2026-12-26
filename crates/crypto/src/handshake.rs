@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
-use crate::channel::{Session, Suite};
+use crate::channel::{Session, Suite, with_stack_wiped};
 use crate::identity::HubIdentity;
 use crate::{
     CryptoError, HELLO_LEN, HELLO_V2_LEN, MAGIC, MAGIC_V2, MAX_FRAGMENT_V2, MIN_FRAGMENT, REPLY_LEN, REPLY_V2_LEN,
@@ -89,7 +89,8 @@ pub(crate) fn derive_with(
 
 /// The device's side of a handshake.
 pub struct Initiator {
-    secret: StaticSecret,
+    /// Boxed, so moving this does not leave copies of it on the stack.
+    secret: Box<StaticSecret>,
     public: [u8; 32],
     expected: HubKey,
     /// Version 2's offer: the most plaintext per frame this side takes.
@@ -101,8 +102,9 @@ impl Initiator {
     /// Starts a handshake with the hub whose key the device was given.
     pub fn new(expected: HubKey) -> Self {
         // The secret goes straight into a StaticSecret, which wipes it when
-        // dropped; no plain copy of it is made.
-        Self::with_secret(expected, StaticSecret::random_from_rng(OsRng))
+        // dropped; the copies that making and using it leave on the stack are
+        // wiped here.
+        with_stack_wiped(|| Self::with_secret(expected, StaticSecret::random_from_rng(OsRng)))
     }
 
     /// Starts a version 2 handshake, offering fragments of up to
@@ -128,13 +130,13 @@ impl Initiator {
     #[doc(hidden)]
     pub fn from_secret(expected: HubKey, secret: [u8; 32]) -> Self {
         let secret = Zeroizing::new(secret);
-        Self::with_secret(expected, StaticSecret::from(*secret))
+        with_stack_wiped(|| Self::with_secret(expected, StaticSecret::from(*secret)))
     }
 
     fn with_secret(expected: HubKey, secret: StaticSecret) -> Self {
         let public = PublicKey::from(&secret).to_bytes();
         Self {
-            secret,
+            secret: Box::new(secret),
             public,
             expected,
             offer: None,
@@ -162,6 +164,10 @@ impl Initiator {
     /// hub answers version 2, or version 1 (signed as version 1: the same
     /// as a version 1 handshake).
     pub fn finish(self, reply: &[u8]) -> Result<Session, CryptoError> {
+        with_stack_wiped(|| self.finish_any(reply))
+    }
+
+    fn finish_any(self, reply: &[u8]) -> Result<Session, CryptoError> {
         let v1_reply = reply.len() == REPLY_LEN && &reply[..4] == MAGIC;
         if let Some(offer) = self.offer
             && !v1_reply
@@ -222,7 +228,7 @@ pub fn respond_limited(
     hello: &[u8],
     max_fragment: usize,
 ) -> Result<(Session, Vec<u8>), CryptoError> {
-    respond_any(identity, hello, StaticSecret::random_from_rng(OsRng), max_fragment)
+    with_stack_wiped(|| respond_any(identity, hello, StaticSecret::random_from_rng(OsRng), max_fragment))
 }
 
 /// [`respond_limited`] with a given ephemeral secret. Only for tests.
@@ -234,7 +240,7 @@ pub fn respond_limited_with_secret(
     max_fragment: usize,
 ) -> Result<(Session, Vec<u8>), CryptoError> {
     let secret = Zeroizing::new(secret);
-    respond_any(identity, hello, StaticSecret::from(*secret), max_fragment)
+    with_stack_wiped(|| respond_any(identity, hello, StaticSecret::from(*secret), max_fragment))
 }
 
 fn respond_any(
@@ -289,7 +295,7 @@ pub fn respond_with_secret(
     secret: [u8; 32],
 ) -> Result<(Session, Vec<u8>), CryptoError> {
     let secret = Zeroizing::new(secret);
-    respond_inner(identity, hello, StaticSecret::from(*secret))
+    with_stack_wiped(|| respond_inner(identity, hello, StaticSecret::from(*secret)))
 }
 
 fn respond_inner(
