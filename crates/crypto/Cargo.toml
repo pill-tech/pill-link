@@ -11,6 +11,11 @@ publish.workspace = true
 
 [dependencies]
 pill-link-protocol.workspace = true
+# `zeroize`: `aes`'s wipes the expanded round keys as a cipher is dropped, and
+# `aes-gcm`'s wipes the GHASH key it derives while making one. The GHASH key the
+# cipher keeps is not wiped: `aes-gcm` 0.10 does not pass the feature on to
+# `ghash`. (`chacha20poly1305` 0.10 always wipes its key.)
+aes.workspace = true
 aes-gcm.workspace = true
 chacha20poly1305.workspace = true
 ed25519-dalek.workspace = true
