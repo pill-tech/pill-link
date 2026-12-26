@@ -31,11 +31,11 @@ export const DOWNLOAD_LIFETIME_MS = 1_800_000;
 export const MIN_DOWNLOAD_LIFETIME_SECS = 60;
 export const MAX_DOWNLOAD_LIFETIME_SECS = 14_400;
 /**
- * The hub's credit toward the relay on a download stream (CardOpen's window; cards: 256 KiB). A stream moves at most a
+ * The most credit a hub gets toward the relay on a download stream (CardOpen's window; cards: 256 KiB), what one gets
+ * alone; downloads open at once share the card budget (downloadWindow in src/hub_relay.ts). A stream moves at most a
  * window per round trip, so a download's throughput is about `DOWNLOAD_WINDOW / RTT` (2 MiB at 100 ms: ~20 MiB/s).
  * It holds three of the hub's largest frames (MAX_FRAME, 512 KiB + 64), so the hub sends the next while the last is
- * granted back (1 MiB held one and a part: a round trip's wait each), and four slow callers' full windows fit
- * MAX_HELD_TO_CARDS.
+ * granted back (1 MiB held one and a part: a round trip's wait each).
  */
 export const DOWNLOAD_WINDOW = 2 * 1024 * 1024;
 /** The CSP on every download answer: nothing loads, runs, submits or frames it. */
@@ -305,12 +305,12 @@ export function downloadRedirect(downloads: string, path: string): Response {
   return new Response(null, { status: 307, headers: { ...downloadSecurityHeaders(), Location: `${downloads}${path}` } });
 }
 
-/** No hub with that id is connected, or it takes no downloads: 503, try again in 30 s. */
+/** No hub with that id is connected, or it takes no downloads: 503, try again in 5 s. */
 export function downloadOffline(): Response {
   return downloadError(503, "this Pill Hub is offline; try again shortly", { "Retry-After": String(DOWNLOAD_RETRY_AFTER_S) });
 }
 
-/** The hub is at its cap: 503 busy, try again in 30 s. */
+/** The hub is at its cap: 503 busy, try again in 5 s. */
 export function downloadBusy(): Response {
   return downloadError(503, "this Pill Hub is busy; try again shortly", { "Retry-After": String(DOWNLOAD_RETRY_AFTER_S) });
 }

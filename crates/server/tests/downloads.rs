@@ -1034,7 +1034,7 @@ async fn downloads_are_rate_limited_with_cards_before_the_hub_id_is_read() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn slow_downloads_never_crowd_out_the_hubs_other_cards() {
     // Three callers that read nothing each hold a full download window at
-    // the relay; at a quarter of the hub's card share apiece they never cut
+    // the relay; sharing the hub's card share they never cut
     // each other off (4029), and a card on the same hub is still served.
     let mut config = download_config();
     config.card_drain_timeout = Duration::from_secs(120);
@@ -1056,17 +1056,18 @@ async fn slow_downloads_never_crowd_out_the_hubs_other_cards() {
         slow.push(stream);
     }
     let share = download_config().card_buffer_per_hub;
-    let window = share / 4;
+    // 512, 384 and 288 KiB of the default 2 MiB.
+    let windows = share / 4 + share * 3 / 16 + share * 9 / 64;
     // Each caller's socket buffers fill, then its window waits at the relay.
     let mut held = 0;
     for _ in 0..600 {
         held = relay.relay().card_buffered_bytes();
-        if held >= 3 * window * 3 / 4 {
+        if held >= windows * 3 / 4 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(held >= 3 * window * 3 / 4, "three windows held: {held}");
+    assert!(held >= windows * 3 / 4, "three windows held: {held}");
     assert!(held <= share, "within the hub's card share: {held}");
     assert_eq!(relay.relay().cards_open(), 3);
     assert_eq!(seen.cut.load(Ordering::SeqCst), 0, "no download cut off another");
@@ -1083,6 +1084,68 @@ async fn slow_downloads_never_crowd_out_the_hubs_other_cards() {
         0,
         "the tunnels' share was never touched"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn eight_slow_downloads_and_a_fast_one_all_arrive_whole() {
+    // Eight callers that read nothing at first, their windows full at the
+    // relay, then a fast one while they read on: 1,907 KiB of windows in the
+    // default 2 MiB share. At a quarter of it apiece five would not fit.
+    const LENGTH: u64 = 12 * MIB;
+    let mut config = download_config();
+    config.card_drain_timeout = Duration::from_secs(120);
+    let relay = relay(config).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let (seen, _hub) = hub(&relay, &identity, true, true).await;
+    let mut slow = Vec::new();
+    for _ in 0..8 {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        let mut stream = socket.connect(relay.addr()).await.unwrap();
+        let request = format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            link(&identity, &format!("/{LENGTH}-{LENGTH}.len")),
+            relay.addr()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        slow.push(stream);
+    }
+    let share = download_config().card_buffer_per_hub;
+    let mut held = 0;
+    for _ in 0..600 {
+        held = relay.relay().card_buffered_bytes();
+        if held >= share * 3 / 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(held >= share * 3 / 4, "their windows are full: {held}");
+    assert!(held <= share, "within it: {held}");
+    assert_eq!(seen.cut.load(Ordering::SeqCst), 0, "none cut off another");
+    let readers: Vec<_> = slow
+        .into_iter()
+        .map(|mut stream| {
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                tokio::time::timeout(Duration::from_secs(120), stream.read_to_end(&mut raw))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                raw
+            })
+        })
+        .collect();
+    let fast = link(&identity, &format!("/{LENGTH}-{LENGTH}.len"));
+    let (status, head, body) = http(relay.addr(), "GET", &fast, &[]).await;
+    assert_eq!((status, body.len() as u64), (200, LENGTH), "{head}");
+    for reader in readers {
+        let raw = reader.await.unwrap();
+        let (status, head, body) = split(&raw);
+        assert_eq!((status, body.len() as u64), (200, LENGTH), "{head}");
+    }
+    assert_eq!(seen.cut.load(Ordering::SeqCst), 0);
+    eventually("slots given back", || relay.relay().cards_open() == 0).await;
+    eventually("nothing held", || relay.relay().card_buffered_bytes() == 0).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

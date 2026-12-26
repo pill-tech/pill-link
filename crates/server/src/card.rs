@@ -30,6 +30,7 @@ use pill_link_protocol::mcp::{McpRoute, parse_mcp_path};
 use pill_link_protocol::{Frame, HubId, close};
 
 use crate::config::{hostname, split_authority};
+use crate::download::WindowShare;
 use crate::http::client_ip;
 use crate::limit::{UnlockAttempt, UnlockOutcome};
 use crate::metrics::Metrics;
@@ -470,11 +471,18 @@ impl Drop for Slot {
 /// back when the card's state goes.
 ///
 /// [`Config::max_cards_per_hub`]: crate::Config::max_cards_per_hub
-pub(crate) struct CardSlot(#[allow(dead_code)] Slot);
+///
+/// A download's holds its window's share of the hub's card memory too.
+pub(crate) struct CardSlot(#[allow(dead_code)] Slot, #[allow(dead_code)] Option<WindowShare>);
 
 impl CardSlot {
     pub(crate) fn take(hub: &Arc<HubHandle>, max: usize) -> Option<Self> {
-        Slot::take(hub, |h| &h.cards_open, max).map(CardSlot)
+        Slot::take(hub, |h| &h.cards_open, max).map(|slot| CardSlot(slot, None))
+    }
+
+    /// The same place, holding `share` for as long.
+    pub(crate) fn with_window(self, share: WindowShare) -> Self {
+        CardSlot(self.0, Some(share))
     }
 }
 

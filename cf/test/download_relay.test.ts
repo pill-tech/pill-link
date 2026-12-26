@@ -88,6 +88,7 @@ const hubRelay = (await import(new URL("../src/hub_relay.ts", import.meta.url).h
   CARD_DRAIN_TIMEOUT_MS: number;
   MAX_FRAME: number;
   MAX_HELD_TO_CARDS: number;
+  downloadWindow(promised: number): number;
   HUB_BYTES_BURST: number;
   HUB_BYTES_PER_SEC: number;
   ByteBucket: new (burst: number, perSec: number, now: number) => { take(bytes: number, now: number): boolean };
@@ -270,7 +271,6 @@ test("CardOpen carries the /d head; the hub's answer goes out as an attachment n
   assert.equal(open.window, download.DOWNLOAD_WINDOW, "a download's window is 2 MiB, a card's 256 KiB");
   assert.equal(download.DOWNLOAD_WINDOW, 2 * 1024 * 1024);
   assert.ok(download.DOWNLOAD_WINDOW >= 3 * (hubRelay.MAX_FRAME + 128), "three of the hub's largest frames");
-  assert.equal(hubRelay.MAX_HELD_TO_CARDS / download.DOWNLOAD_WINDOW, 4, "four slow callers' windows fit the card budget");
   assert.equal(open.body.length, 0, "no request body, ever");
   assert.deepEqual(JSON.parse(new TextDecoder().decode(open.head)), {
     method: "GET",
@@ -378,7 +378,7 @@ test("a payload past a card's 64 MiB cap streams one window at a time, never hel
   assert.equal(received, total);
   assert.ok(peak <= download.DOWNLOAD_WINDOW, `at most one window held (${peak})`);
   const granted = s.hub.frames().filter((f) => f.kind === "window").reduce((sum, f) => sum + (f.kind === "window" ? f.credit : 0), 0);
-  assert.ok(granted > total - download.DOWNLOAD_WINDOW / 4, "what was read was granted back to the hub, a quarter window at a time");
+  assert.ok(granted >= total, "every byte read was granted back to the hub");
   assert.deepEqual(s.held(), zeroHeld);
   assert.equal(s.hub.closed, null);
 });
@@ -675,17 +675,15 @@ test("a GET answered 204, 205 or 304 claims no length; HEAD keeps the file's", a
 
 test("a download that is never read past the budget is cut off as a download (4029, download buffer full)", async (t) => {
   const s = setup(t);
-  const quarter = download.DOWNLOAD_WINDOW / 4 - 128;
-  const streams: number[] = [];
-  // 8 MiB of card budget: four unread downloads' full windows.
-  for (let i = 0; i < 4; i++) {
+  // 8 MiB of card budget: 11 unread downloads' full windows.
+  for (let i = 0; i < 11; i++) {
     const { stream } = await opened(s);
-    streams.push(stream);
-    for (let j = 0; j < 4; j++) await s.send({ kind: "data", stream, payload: new Uint8Array(quarter) });
+    await fill(s, stream, windowOf(s, stream), 4);
   }
   assert.equal(s.closes().length, 0);
+  assert.ok(s.held().toCards <= hubRelay.MAX_HELD_TO_CARDS);
   const { stream } = await opened(s);
-  await s.send({ kind: "data", stream, payload: new Uint8Array(1) });
+  await fill(s, stream, windowOf(s, stream), 1);
   assert.deepEqual(s.closes().at(-1), { kind: "close", stream, code: 4029, reason: "download buffer full" });
 });
 
@@ -772,6 +770,170 @@ async function fill(s: ReturnType<typeof setup>, stream: number, window: number,
 function credited(s: ReturnType<typeof setup>, stream: number): number {
   return s.hub.frames().reduce((sum, f) => sum + (f.kind === "window" && f.stream === stream ? f.credit : 0), 0);
 }
+
+/** The window `stream` opened with. */
+function windowOf(s: ReturnType<typeof setup>, stream: number): number {
+  const open = s.opens().find((f) => f.stream === stream);
+  assert.ok(open?.kind === "card-open");
+  return open.window;
+}
+
+/**
+ * A file on its way as pill-link-client's CardReply sends it: `pieces`, each in frames of at most MAX_FRAME and the
+ * window, a frame only once there is credit for the whole of it. The caller reads when told to.
+ */
+class Transfer {
+  readonly stream: number;
+  readonly total: number;
+  received = 0;
+  done = false;
+  failed: unknown = null;
+  private readonly s: ReturnType<typeof setup>;
+  private readonly reader: ReadableStreamDefaultReader<Uint8Array>;
+  private readonly frames: number[] = [];
+  private readonly window: number;
+  private spent = 0;
+  private closed = false;
+  private reading = false;
+
+  constructor(s: ReturnType<typeof setup>, stream: number, answer: Response, pieces: number[]) {
+    this.s = s;
+    this.stream = stream;
+    this.reader = answer.body!.getReader() as ReadableStreamDefaultReader<Uint8Array>;
+    this.window = windowOf(s, stream);
+    this.total = pieces.reduce((sum, n) => sum + n, 0);
+    const most = Math.min(hubRelay.MAX_FRAME, this.window - 128);
+    for (const piece of pieces) for (let at = 0; at < piece; at += most) this.frames.push(Math.min(most, piece - at));
+  }
+
+  /** The hub sends all it has credit for, then its Close. */
+  async send(): Promise<void> {
+    if (this.closed || this.s.closes().some((f) => f.stream === this.stream)) return;
+    const credit = this.window + credited(this.s, this.stream);
+    while (this.frames.length > 0 && this.spent + this.frames[0]! + 128 <= credit) {
+      const size = this.frames.shift()!;
+      this.spent += size + 128;
+      await this.s.send({ kind: "data", stream: this.stream, payload: new Uint8Array(size) });
+    }
+    if (this.frames.length > 0) return;
+    this.closed = true;
+    await this.s.send({ kind: "close", stream: this.stream, code: 1000, reason: "" });
+  }
+
+  /** The caller asks for one frame more, unless it still waits for the last. */
+  async read(): Promise<void> {
+    if (this.done || this.failed || this.reading) return;
+    this.reading = true;
+    this.reader.read().then(
+      ({ value, done }) => {
+        this.reading = false;
+        this.received += value?.length ?? 0;
+        this.done = done;
+      },
+      (error: unknown) => {
+        this.failed = error;
+      },
+    );
+    await settle(2);
+  }
+
+  get whole(): boolean {
+    return this.done && this.received === this.total;
+  }
+}
+
+async function transfer(s: ReturnType<typeof setup>, pieces: number[]): Promise<Transfer> {
+  const total = pieces.reduce((sum, n) => sum + n, 0);
+  const { stream, answer } = await opened(s, [["content-type", "application/zip"], ["content-length", String(total)]]);
+  return new Transfer(s, stream, answer, pieces);
+}
+
+const KIB = 1024;
+const MIB = 1024 * KIB;
+
+test("a download's window is a quarter of the budget the others leave: 2 MiB alone, never below a card's, 11 in full", async (t) => {
+  const s = setup(t);
+  const windows: number[] = [];
+  const streams: number[] = [];
+  for (let i = 0; i < 14; i++) {
+    const { stream } = await opened(s);
+    streams.push(stream);
+    windows.push(windowOf(s, stream));
+  }
+  assert.deepEqual(windows.slice(0, 5), [2048, 1536, 1152, 864, 648].map((k) => k * KIB));
+  assert.deepEqual(windows.slice(8), Array(6).fill(CARD_WINDOW), "never below a card's");
+  assert.ok(windows.slice(0, 11).reduce((sum, w) => sum + w, 0) <= hubRelay.MAX_HELD_TO_CARDS, "11 fit in full");
+  // Given back as downloads end; cards take none of it.
+  for (const stream of streams) await s.send({ kind: "close", stream, code: 1011, reason: "" });
+  assert.equal(windowOf(s, (await opened(s)).stream), download.DOWNLOAD_WINDOW);
+});
+
+for (const [what, count, pieces] of [
+  ["8 kept files (64 KiB frames)", 8, Array(48).fill(64 * KIB)],
+  ["11 machine files (1 MiB pieces)", 11, Array(3).fill(MIB)],
+] as [string, number, number[]][]) {
+  test(`${what} to slow callers at once all arrive whole`, async (t) => {
+    const s = setup(t);
+    const all: Transfer[] = [];
+    for (let i = 0; i < count; i++) all.push(await transfer(s, pieces));
+    for (let second = 0; second < 200 && !all.every((x) => x.done || x.failed); second++) {
+      for (const x of all) await x.send();
+      t.mock.timers.tick(1000);
+      for (const x of all) await x.read();
+    }
+    assert.deepEqual(s.closes(), [], "none cut off another");
+    assert.deepEqual(all.map((x) => x.whole), all.map(() => true));
+    assert.deepEqual(s.held(), zeroHeld);
+  });
+}
+
+test("four callers that read a frame every 25 s leave room for a fast one; all five files arrive whole", async (t) => {
+  const s = setup(t);
+  const slow: Transfer[] = [];
+  for (let i = 0; i < 4; i++) slow.push(await transfer(s, Array(48).fill(64 * KIB)));
+  for (const x of slow) await x.send();
+  t.mock.timers.tick(10_000);
+  const fast = await transfer(s, Array(6).fill(MIB));
+  for (let i = 0; i < 100 && !fast.done && !fast.failed; i++) {
+    await fast.send();
+    await fast.read();
+  }
+  assert.deepEqual(s.closes(), []);
+  assert.ok(fast.whole);
+  for (let i = 0; i < 60 && !slow.every((x) => x.done || x.failed); i++) {
+    // The first of them 25 s after the hub sent, 10 s of it gone already.
+    t.mock.timers.tick(i === 0 ? 15_000 : 25_000);
+    for (const x of slow) {
+      await x.read();
+      await x.send();
+    }
+  }
+  assert.deepEqual(s.closes(), []);
+  assert.deepEqual(slow.map((x) => x.whole), [true, true, true, true]);
+  assert.deepEqual(s.held(), zeroHeld);
+});
+
+test("a small frame, then one that needs the whole window: granted as soon as nothing waits, on a small download and a card", async (t) => {
+  const s = setup(t, { cards: true });
+  for (let i = 0; i < 4; i++) await opened(s);
+  const small = await transfer(s, [150_000, hubRelay.MAX_FRAME]);
+  const window = windowOf(s, small.stream);
+  assert.ok(window < 683 * KIB && 150_128 < window / 4, `${window}`);
+  const pending = s.askCard();
+  await settle();
+  const stream = s.opens().at(-1)!.stream;
+  await s.head(stream, 200, [["content-type", "text/plain"]]);
+  const carded = new Transfer(s, stream, await pending, [1000, FULL_FRAME]);
+  for (const x of [small, carded]) {
+    // The caller keeps up: no time passes.
+    for (let i = 0; i < 4; i++) {
+      await x.send();
+      await x.read();
+    }
+    assert.ok(x.whole, `${x.received} of ${x.total}`);
+  }
+  assert.deepEqual(s.closes(), []);
+});
 
 test("a slow caller, a frame every 15 s, is never taken for an idle hub: the hub is out of credit, and the file arrives whole", async (t) => {
   const s = setup(t);

@@ -379,9 +379,9 @@ export const MAX_HUB_BUFFERED = 8 * 1024 * 1024;
 export const MAX_HELD_TOTAL = 48 * 1024 * 1024;
 /**
  * Card bodies waiting for their callers (`heldToCards`): a budget of their own, never the tunnels', so anonymous card
- * callers that stop reading can never shed a tunnel (4029). 32 cards' full windows, or four downloads' (DOWNLOAD_WINDOW);
- * past it, the card whose frame would not fit is cut off (4029, "card buffer full"). With the three budgets above:
- * 56 MiB, under the 128 MiB isolate.
+ * callers that stop reading can never shed a tunnel (4029). 32 cards' full windows, or 11 downloads' ({@link
+ * downloadWindow}); past it, the card whose frame would not fit is cut off (4029, "card buffer full"). With the three
+ * budgets above: 56 MiB, under the 128 MiB isolate.
  */
 export const MAX_HELD_TO_CARDS = 8 * 1024 * 1024;
 /** Hub-bound credit is handed back once a quarter of the stream's window has drained to its device (coalesced). */
@@ -601,6 +601,15 @@ type Flow = {
  * window − 128 bytes on it, so 256 KiB still moves a card at a good pace while 32 cards fit the card budget in full.
  */
 export const CARD_WINDOW = 256 * 1024;
+/**
+ * The window a download opens with: a quarter of the card budget the hub's open downloads were not promised (`promised`:
+ * their windows, added up), at most DOWNLOAD_WINDOW and at least a card's. One alone gets 2 MiB, the next 1.5 MiB, then
+ * 1.125 MiB, down to 256 KiB: the first 11 fit the budget in full however slowly they are read, so slow callers do not
+ * cut each other off.
+ */
+export function downloadWindow(promised: number): number {
+  return Math.max(CARD_WINDOW, Math.min(DOWNLOAD_WINDOW, Math.floor((MAX_HELD_TO_CARDS - promised) / 4)));
+}
 /** How long a card body may wait unread by its caller (some of it queued here) before the card is cut off (4008). */
 export const CARD_DRAIN_TIMEOUT_MS = 30_000;
 /** The longest a card may be open in all, however steadily its hub trickles (4008): it keeps the object awake. */
@@ -652,7 +661,7 @@ type CardStream = {
   mcp: { route: McpRoute; hubId: string; origin: string } | null;
   /** The most its body may carry: MAX_CARD_RESPONSE, MAX_MCP_RESPONSE, or the download cap. */
   maxBody: number;
-  /** The hub's credit toward the relay on it (CardOpen's window): CARD_WINDOW, or DOWNLOAD_WINDOW for a download. */
+  /** The hub's credit toward the relay on it (CardOpen's window): CARD_WINDOW, or {@link downloadWindow} for a download. */
   window: number;
   /** The caller's answer, until the hub's head (null after). */
   answer: ((response: Response) => void) | null;
@@ -2113,7 +2122,7 @@ export class HubRelay extends DurableObject<Env> {
       download: isDownload ? { filename: filename || null } : null,
       mcp: null,
       maxBody: isDownload ? this.cfg.maxDownloadBytes : MAX_CARD_RESPONSE,
-      window: isDownload ? DOWNLOAD_WINDOW : CARD_WINDOW,
+      window: isDownload ? downloadWindow(this.promisedToDownloads()) : CARD_WINDOW,
       cookieBase: `/c/${hub.att.id}/${head.token}`,
       servedAt: request.headers.get(CARD_ORIGIN_HEADER),
       guard,
@@ -2122,6 +2131,13 @@ export class HubRelay extends DurableObject<Env> {
     // A hub that went quiet may be gone without a close: ask it (its streams, this one too, end if it is).
     await this.probeIfQuiet(hub.ws, hub.att);
     return answer;
+  }
+
+  /** The windows of the downloads open now, added up: each counts until its caller has read the last of it. */
+  private promisedToDownloads(): number {
+    let promised = 0;
+    for (const card of this.liveCards) if (card.download) promised += card.window;
+    return promised;
   }
 
   /**
@@ -2615,10 +2631,13 @@ export class HubRelay extends DurableObject<Env> {
     waiting?.();
   }
 
-  /** Grants the hub what the caller took, once a quarter of the window is owed (or at once). */
+  /**
+   * Grants the hub what the caller took, once a quarter of the window is owed, or nothing more waits for the caller (or
+   * at once): the hub's next frame may need the whole window, and nothing else would come to grant the rest.
+   */
   private cardGrant(card: CardStream, now: boolean): void {
     if (card.drained === 0 || card.ended || card.complete) return;
-    if (!now && card.drained < card.window / 4) return;
+    if (!now && card.queue.length > 0 && card.drained < card.window / 4) return;
     const hub = this.hub();
     if (hub) safeSend(hub.ws, encode({ kind: "window", stream: card.stream, credit: card.drained }));
     card.owed -= card.drained;
@@ -2663,8 +2682,8 @@ export class HubRelay extends DurableObject<Env> {
   /**
    * (Re)starts the body's idle clock: 30 s with nothing from the hub cuts it off (4008). It runs only while nothing
    * waits for the caller. While something does, the hub may be out of credit through no fault of its own, and the
-   * caller's drain clock runs instead. With nothing waiting the hub always has credit: all it is owed is what was read
-   * and not yet granted, under a quarter of the window ({@link cardGrant}).
+   * caller's drain clock runs instead. With nothing waiting the hub has its whole window: all that was read is granted
+   * by then ({@link cardGrant}).
    */
   private cardIdle(card: CardStream): void {
     if (card.idleTimer !== undefined) clearTimeout(card.idleTimer);

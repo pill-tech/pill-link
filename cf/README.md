@@ -231,7 +231,7 @@ is otherwise dropped) without waking the hub, and hands the hub's object a `/d` 
 `range` and `if-range`. Only hubs that dialed with `?downloads=1` are asked (apart from
 `?cards=1`); any other, or none, gets a plain-text 503 with `Retry-After: 5`.
 
-The file streams over a card stream within a 2 MiB window (`DOWNLOAD_WINDOW`; cards get 256 KiB),
+The file streams over a card stream within a 2 MiB window (`DOWNLOAD_WINDOW`; less while the hub has others open; cards get 256 KiB),
 so a download moves about `window / RTT` (2 MiB at 100 ms: ~20 MiB/s), from the same 8 MiB budget
 and per-hub card cap, for at most `PILL_LINK_DOWNLOAD_LIFETIME_SECS` (60 to 14,400; 1,800 by
 default), up to `PILL_LINK_MAX_DOWNLOAD_BYTES` (1 MiB to 16 GiB, 2 GiB by default); both are

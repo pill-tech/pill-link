@@ -161,6 +161,9 @@ pub(crate) struct HubHandle {
     pub card_budget: Arc<Semaphore>,
     /// Cards open to this hub now.
     pub cards_open: AtomicUsize,
+    /// The windows of the downloads among them, added up
+    /// ([`crate::download::WindowShare`]).
+    pub download_windows: AtomicUsize,
     /// Of those, the MCP requests whose bodies are still on their way to it.
     pub mcp_uploads: AtomicUsize,
     /// And how many of those each address has.
@@ -218,6 +221,7 @@ impl HubHandle {
             mcp: AtomicBool::new(false),
             card_budget: Arc::new(Semaphore::new(max_card_buffer)),
             cards_open: AtomicUsize::new(0),
+            download_windows: AtomicUsize::new(0),
             mcp_uploads: AtomicUsize::new(0),
             mcp_uploads_per_ip: ConcurrencyLimiter::new(MAX_MCP_UPLOADS_PER_ADDRESS),
         });

@@ -57,10 +57,12 @@ const MAX_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
 /// How long such a body may carry nothing before the hub gives it up.
 const UPLOAD_IDLE: Duration = Duration::from_secs(60);
 /// How long a hub's connection may be quiet before the system probes the
-/// relay's end of it (TCP keepalive), and how long it waits between probes:
-/// a connection a NAT or a network change dropped is found dead in about a
-/// minute (how many probes may go unanswered is the system's default: 8 to
-/// 10), rather than when the hub next has something to send.
+/// relay's end of it (TCP keepalive), and how long it waits between probes.
+/// It keeps a NAT's entry for a quiet connection alive, and finds one that
+/// was dropped while quiet. It does not find a dead link sooner while data
+/// is unacknowledged (Linux sends no probes then), the heartbeat's own ping
+/// included: the heartbeat ends such a connection, once the relay has been
+/// silent for three pings (60 s at the usual 20 s apart).
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(20);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 /// The largest per-stream window a hub accepts from a relay.
@@ -346,16 +348,17 @@ async fn open_socket(
     request: Request,
     config: WebSocketConfig,
 ) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, WsError> {
+    // Before dialing: there is no TLS to speak on the connection.
+    #[cfg(not(feature = "tls"))]
+    if request.uri().scheme_str() != Some("ws") {
+        return Err(UrlError::TlsFeatureNotEnabled.into());
+    }
     let socket = dial(&request).await?;
     #[cfg(feature = "tls")]
     let (ws, _) = tokio_tungstenite::client_async_tls_with_config(request, socket, Some(config), None).await?;
     #[cfg(not(feature = "tls"))]
-    let (ws, _) = {
-        if request.uri().scheme_str() != Some("ws") {
-            return Err(UrlError::TlsFeatureNotEnabled.into());
-        }
-        tokio_tungstenite::client_async_with_config(request, MaybeTlsStream::Plain(socket), Some(config)).await?
-    };
+    let (ws, _) =
+        tokio_tungstenite::client_async_with_config(request, MaybeTlsStream::Plain(socket), Some(config)).await?;
     Ok(ws)
 }
 
@@ -1344,6 +1347,18 @@ mod tests {
                 assert_eq!(socket.tcp_keepalive_interval().unwrap(), KEEPALIVE_INTERVAL, "{host}");
             }
         }
+    }
+
+    #[cfg(not(feature = "tls"))]
+    #[tokio::test]
+    async fn without_tls_a_wss_relay_is_refused_before_it_is_dialed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let request = hub_request(format!("wss://127.0.0.1:{port}/v1/hub/connect/x"), None).unwrap();
+        let result = open_socket(request, WebSocketConfig::default()).await;
+        assert!(matches!(result, Err(WsError::Url(UrlError::TlsFeatureNotEnabled))));
+        let dialed = tokio::time::timeout(Duration::from_millis(100), listener.accept()).await;
+        assert!(dialed.is_err(), "nothing connected");
     }
 
     #[tokio::test]

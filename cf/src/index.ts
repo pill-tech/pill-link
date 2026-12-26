@@ -46,7 +46,7 @@
 //                                  read); 405 (Allow: GET, HEAD) for other methods; 404
 //                                  for any other shape, without waking the hub; 414 past
 //                                  2,048 bytes of query (otherwise ignored, never passed
-//                                  on); 503 + Retry-After 30 when the hub is offline or
+//                                  on); 503 + Retry-After 5 when the hub is offline or
 //                                  takes no downloads. Every answer is an attachment
 //                                  nothing can run (sandbox CSP, nosniff, private,
 //                                  no-store), at most PILL_LINK_MAX_DOWNLOAD_BYTES.

@@ -41,14 +41,15 @@ pub const DOWNLOAD_LIFETIME_MS: u64 = 1_800_000;
 /// The bounds of `PILL_LINK_DOWNLOAD_LIFETIME_SECS`: 1 minute to 4 hours.
 pub const MIN_DOWNLOAD_LIFETIME_SECS: u64 = 60;
 pub const MAX_DOWNLOAD_LIFETIME_SECS: u64 = 14_400;
-/// The hub's credit toward the relay on a download stream (`CardOpen`'s
-/// window; cards get the relay's `window`, 256 KiB on Cloudflare). A
+/// The most credit a hub gets toward the relay on a download stream
+/// (`CardOpen`'s window; cards get the relay's `window`, 256 KiB on Cloudflare). A
 /// stream moves at most a window per round trip, so a download's
 /// throughput is about `DOWNLOAD_WINDOW / RTT` (2 MiB at 100 ms: ~20 MiB/s).
 /// It holds three of the Cloudflare relay's largest frames (512 KiB + 64),
-/// so a hub sends the next while the last is granted back. The Rust relay
-/// holds it to a quarter of a hub's card share (512 KiB at its default
-/// 2 MiB), so four slow callers' windows always fit it, as on Cloudflare.
+/// so a hub sends the next while the last is granted back. Downloads open
+/// at once share the hub's card memory: on both relays each opens with a
+/// quarter of what the others were not promised, so slow callers' windows
+/// fit it together.
 pub const DOWNLOAD_WINDOW: u32 = 2 * 1024 * 1024;
 /// What the offline and busy answers to a download ask callers to wait
 /// (`Retry-After`), in seconds: a hub whose connection dropped is back in
