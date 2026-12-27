@@ -507,6 +507,6 @@ Downloads are served at `dl.pillusercontent.com`: `[env.production.vars]` sets
 
 To move a relay to a new downloads domain, use two deploys, so that `/d/…` never leads to a host that
 does not answer yet (a new custom domain takes a while to get its certificate): first add only its
-route, deploy and make the first three checks above on it, then set the two settings and deploy
-again. Do not leave long between the two: until the second, the new host answers every route the
-relay's own does.
+route, deploy and make the first three checks above on it, then set `PILL_LINK_DOWNLOADS_ORIGIN` and
+deploy again. Do not leave long between the two: until the second, the new host answers every route
+the relay's own does.

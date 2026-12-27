@@ -197,10 +197,48 @@ const varsOf = (table: string) =>
 function prodSetting(setting: string): { value: string; on: boolean } | null {
   const source = readFileSync(new URL("../wrangler.toml", import.meta.url), "utf8");
   const vars = source.split("\n[env.production.vars]\n")[1]!.split(/\n\[/)[0]!;
-  const lines = [...vars.matchAll(new RegExp(`^(# *)?${setting} = "([^"]*)"$`, "gm"))];
-  assert.ok(lines.length <= 1, `${setting} is written once`);
-  return lines[0] ? { value: lines[0][2]!, on: lines[0][1] === undefined } : null;
+  return findProdSetting(vars, setting);
 }
+
+/** `setting = "…"` (or `'…'`) at the start of a line of `varsBlock` or of a comment in it, whatever follows the value. */
+function findProdSetting(varsBlock: string, setting: string): { value: string; on: boolean } | null {
+  const written = new RegExp(`^[ \\t]*(#[# \\t]*)?${setting}[ \\t]*=[ \\t]*(?:"([^"\\n]*)"|'([^'\\n]*)')`, "gm");
+  const lines = [...varsBlock.matchAll(written)];
+  assert.ok(lines.length <= 1, `${setting} is written once`);
+  return lines[0] ? { value: (lines[0][2] ?? lines[0][3])!, on: lines[0][1] === undefined } : null;
+}
+
+test("a production setting is found however it is spaced, quoted or commented, and never in prose", () => {
+  const find = (...lines: string[]) => findProdSetting(['OTHER = "x"', ...lines, 'MY_SETTING_TOO = "y"'].join("\n"), "MY_SETTING");
+  for (const line of [
+    'MY_SETTING = "v"',
+    'MY_SETTING="v"',
+    '  MY_SETTING\t=  "v"',
+    "\tMY_SETTING = 'v'",
+    'MY_SETTING = "v" # a note, "quoted"',
+    "MY_SETTING='v'# a note",
+  ]) {
+    assert.deepEqual(find(line), { value: "v", on: true }, line);
+    for (const mark of ["#", "# ", "#   ", "  #\t", "## "]) {
+      assert.deepEqual(find(mark + line), { value: "v", on: false }, mark + line);
+    }
+  }
+  assert.deepEqual(find('# MY_SETTING = "v" once its route answers'), { value: "v", on: false });
+  assert.deepEqual(find(`MY_SETTING = "it's"`), { value: "it's", on: true });
+  assert.deepEqual(find('MY_SETTING = ""'), { value: "", on: true });
+  for (const line of [
+    "# MY_SETTING here: it would send downloads on",
+    '# MY_SETTING: "v"',
+    '# Never set MY_SETTING = "v"',
+    'NOT_MY_SETTING = "v"',
+    "# MY_SETTING =",
+  ]) {
+    assert.equal(find(line), null, line);
+  }
+  for (const again of ['MY_SETTING = "v"', "#MY_SETTING='w' # later"]) {
+    assert.throws(() => find('# MY_SETTING = "v"', again), /MY_SETTING is written once/, again);
+  }
+});
 
 test("pill.link's downloads are on dl.pillusercontent.com alone: pill.link/d/… is a 404, never a redirect", () => {
   for (const table of ["vars", "env.production.vars"]) {
