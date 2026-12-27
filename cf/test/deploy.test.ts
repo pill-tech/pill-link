@@ -202,20 +202,14 @@ function prodSetting(setting: string): { value: string; on: boolean } | null {
   return lines[0] ? { value: lines[0][2]!, on: lines[0][1] === undefined } : null;
 }
 
-// Green at each step of the checklist in wrangler.toml: the route alone, then both vars, then the redirect gone.
-test("pill.link's downloads origin is dl.pillusercontent.com: routed first, usable once it is turned on", () => {
-  const origin = prodSetting("PILL_LINK_DOWNLOADS_ORIGIN");
-  const redirect = prodSetting("PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN");
-  assert.equal(origin?.value, "https://dl.pillusercontent.com");
-  if (redirect) {
-    assert.equal(redirect.value, "1");
-    assert.ok(origin.on || !redirect.on, "the redirect is never on without the origin it leads to");
+test("pill.link's downloads are on dl.pillusercontent.com alone: pill.link/d/… is a 404, never a redirect", () => {
+  for (const table of ["vars", "env.production.vars"]) {
+    assert.equal(toml.tables.get(table)?.has("PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN"), false, table);
   }
-  // As it is once turned on, beside every other setting production has.
-  const vars: Record<string, string> = { ...varsOf("env.production.vars"), PILL_LINK_DOWNLOADS_ORIGIN: origin.value };
-  if (redirect) vars.PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN = redirect.value;
-  assert.equal(downloadsOrigin(vars), "https://dl.pillusercontent.com", "the Worker accepts it");
-  assert.equal(downloadsRedirectRelayOrigin(vars), redirect !== null);
+  assert.equal(prodSetting("PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN"), null, "not written out for a deploy step either");
+  const vars = varsOf("env.production.vars");
+  assert.equal(downloadsOrigin(vars), "https://dl.pillusercontent.com", "set, and the Worker accepts it");
+  assert.equal(downloadsRedirectRelayOrigin(vars), false);
   assert.ok(prod!.get("routes")!.includes('"dl.pillusercontent.com"'), "its host is routed to this Worker");
   assert.equal(vars.PILL_LINK_PUBLIC_URL, "https://pill.link", "hubs still sign the relay's own origin");
 });

@@ -213,14 +213,11 @@ ANDROID_APP_LINK_SHA256_FINGERPRINTS = "99:C3:3B:6A:4E:22:79:B9:46:E4:36:10:CA:B
 #   PILL_LINK_CARDS_ORIGIN = "https://cards.pill.link"
 # Where download links are served: a separate registrable domain, so a file a
 # hub shares never comes from pill.link, the domain of every pairing link.
-# dl.pillusercontent.com answers only downloads and /healthz, and pill.link
-# serves no byte of a download.
+# dl.pillusercontent.com answers only downloads and /healthz, and
+# pill.link/d/… is a 404 that wakes no hub. Never set
+# PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN here: it would send pill.link/d/…
+# on to the downloads origin.
 PILL_LINK_DOWNLOADS_ORIGIN = "https://dl.pillusercontent.com"
-# The redirect is TEMPORARY, the v1.0.0 -> v1.0.1 transition: v1.0.0 hubs hand
-# out https://pill.link/d/… links, so pill.link answers them with a 307 to the
-# downloads origin until v1.0.1 (which links there itself) has soaked on
-# Stable. Then remove this line, and pill.link/d/… is a 404.
-PILL_LINK_DOWNLOADS_REDIRECT_RELAY_ORIGIN = "1"
 # Where hubs' OAuth authorization pages are served: on pill.link itself any hub
 # could show its own page, forms included, on the domain every pairing link
 # uses. Unset, this Worker answers 404 to every one of them, so deploying main
