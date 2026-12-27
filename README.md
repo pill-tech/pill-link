@@ -245,7 +245,7 @@ All settings come from environment variables; `pill-link --help` lists them, and
 | `PILL_LINK_MAX_PENDING_AUTH` | `256` | hub sockets that have not proved their key yet |
 | `PILL_LINK_MAX_CONNECTIONS` | `5500` | TCP connections of every kind; the relay stops accepting at the cap |
 | `PILL_LINK_MAX_CONNECTIONS_PER_IP` | `256` | TCP connections per address, counted at accept before any request; `0` turns it off. Not applied with `PILL_LINK_CLIENT_IP_HEADER` set (every peer is the proxy; the tunnel and hub caps apply) |
-| `PILL_LINK_WRITE_TIMEOUT_SECS` | `20` | a peer that takes longer to take one write is dropped |
+| `PILL_LINK_WRITE_TIMEOUT_SECS` | `45` | a peer that takes longer to take one write is dropped |
 | `PILL_LINK_HEADER_TIMEOUT_SECS` | `10` | time a client has to send a request's headers |
 | `PILL_LINK_IDLE_TIMEOUT_SECS` | `300` | close streams whose device neither sends nor answers pings |
 | `PILL_LINK_PING_INTERVAL_SECS` | `20` | hubs are dropped after 3 silent intervals |

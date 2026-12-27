@@ -51,7 +51,7 @@ const DOWNLOAD_CAP = ["PILL_LINK_MAX_DOWNLOAD_BYTES", "PILL_LINK_DOWNLOAD_LIFETI
 const DEFAULTS: Config = {
   pingIntervalMs: 20_000,
   idleTimeoutMs: 300_000,
-  writeTimeoutMs: 20_000,
+  writeTimeoutMs: 45_000,
   maxStreams: 256,
   closeConfirmMs: 10_000,
   hubBytesBurst: 2 * 1024 * 1024 * 1024,
@@ -164,6 +164,16 @@ test("a setting that is not a whole number in range falls back to its default", 
   }
   assert.equal(config({ PILL_LINK_PING_INTERVAL_MS: "1000" }).pingIntervalMs, 1_000);
   assert.equal(config({ PILL_LINK_MAX_STREAMS: "4096" }).maxStreams, 4096);
+});
+
+test("write timeout: 45 s by default, so a slow link's short blackout keeps its tunnel; 1 s to 600 s is taken, anything else falls back", () => {
+  assert.equal(config({}).writeTimeoutMs, 45_000);
+  for (const bad of ["", "0", "-1", "abc", "1.5", "999", "600001", "1e9"]) {
+    assert.equal(config({ PILL_LINK_WRITE_TIMEOUT_MS: bad }).writeTimeoutMs, 45_000, bad);
+  }
+  for (const good of [1_000, 20_000, 600_000]) {
+    assert.deepEqual(config({ PILL_LINK_WRITE_TIMEOUT_MS: String(good) }), { ...DEFAULTS, writeTimeoutMs: good });
+  }
 });
 
 test("close confirmation: 10 s by default; a whole number from 100 ms to 60 s is taken, anything else falls back", () => {

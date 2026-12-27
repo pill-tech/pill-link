@@ -243,7 +243,7 @@ impl Default for Config {
             max_connections_per_ip: 256,
             buffer_budget: 160 * 1024 * 1024,
             max_buffer_per_hub: 4 * 1024 * 1024,
-            write_timeout: Duration::from_secs(20),
+            write_timeout: Duration::from_secs(45),
             header_read_timeout: Duration::from_secs(10),
             idle_timeout: Duration::from_secs(300),
             ping_interval: Duration::from_secs(20),
@@ -1034,6 +1034,18 @@ mod tests {
         assert_eq!(c.max_buffer_per_hub, 2_097_152);
         assert_eq!(c.max_connections_per_ip, 0);
         assert!(c.hsts_include_subdomains);
+    }
+
+    #[test]
+    fn write_timeout_defaults_to_45_seconds_and_is_overridden() {
+        let with = |extra: &[(&str, &str)]| from(&[&[("PILL_LINK_LISTEN", "127.0.0.1:0")], extra].concat());
+        let name = "PILL_LINK_WRITE_TIMEOUT_SECS";
+        assert_eq!(Config::default().write_timeout, Duration::from_secs(45));
+        assert_eq!(with(&[]).unwrap().write_timeout, Duration::from_secs(45));
+        assert_eq!(with(&[(name, "20")]).unwrap().write_timeout, Duration::from_secs(20));
+        assert!(with(&[(name, "0")]).is_err());
+        // A hub that takes nothing is dropped by its write, before its silence.
+        assert!(Config::default().write_timeout < 3 * Config::default().ping_interval);
     }
 
     #[test]

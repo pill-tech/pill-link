@@ -33,7 +33,7 @@ const MAX_FRAME = 512 * 1024 + 64;
 const MAX_QUEUED_PER_STREAM = 8 * 1024 * 1024;
 const PING_MS = Number(process.env.PILL_LINK_LIVE_PING_MS ?? 20_000);
 const IDLE_MS = Number(process.env.PILL_LINK_LIVE_IDLE_MS ?? 300_000);
-const WRITE_MS = Number(process.env.PILL_LINK_LIVE_WRITE_MS ?? 20_000);
+const WRITE_MS = Number(process.env.PILL_LINK_LIVE_WRITE_MS ?? 45_000);
 const MAX_STREAMS = Number(process.env.PILL_LINK_LIVE_MAX_STREAMS ?? 256);
 /** How long a socket the relay closed has to answer its close before the object resets for it. */
 const CLOSE_CONFIRM_MS = Number(process.env.PILL_LINK_LIVE_CLOSE_CONFIRM_MS ?? 10_000);
@@ -474,7 +474,7 @@ async function hubWithTunnel(): Promise<{ hub: Peer; keys: Awaited<ReturnType<ty
  * Close, or the hub's own socket closing) or `ms` pass. What was sent and granted, when the last grant came, and how
  * it ended.
  */
-async function sendUntilClosed(hub: Peer, stream: number, ms = 60_000) {
+async function sendUntilClosed(hub: Peer, stream: number, ms = WRITE_MS + 40_000) {
   const payload = new Uint8Array(17_000).fill(5);
   const cost = dataCost(payload.length);
   let credit = OPEN_WINDOW;

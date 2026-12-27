@@ -207,7 +207,7 @@ first, so a hub over it never touches the budget the others share:
   a frame would spend more than the hub's share or the relay's budget, the
   stream is closed (4029) instead.
 - Every write to a hub or a device must finish within the write timeout
-  (20 s): a hub that stops reading is dropped (4014); a device that stops
+  (45 s): a hub that stops reading is dropped (4014); a device that stops
   reading loses its stream (4008).
 
 So the relay holds at most one window per stream and direction (and one
@@ -1093,7 +1093,7 @@ All configurable (see the README). The defaults:
 | TCP connections | 5,500 in all; 256 per address, counted before any request (off behind a proxy that names the client) |
 | stream idle timeout | 300 s (answered pings count as activity) |
 | ping interval | 20 s (hubs dropped after 60 s of silence) |
-| write timeout | 20 s |
+| write timeout | 45 s |
 | request headers | 10 s |
 | tunnel opens | 120 a minute per address, bursts of 60 |
 | hub connections | 30 a minute per address, bursts of 10 |
@@ -1148,7 +1148,7 @@ API**. What it changes for peers:
   device socket's send buffer (`bufferedAmount`), coalesced into one
   `Window` per half window, so a device that stops reading holds at most
   one window, and loses its stream (4008, "the device is not reading")
-  when nothing drains for the write timeout (20 s). Device frames that
+  when nothing drains for the write timeout (45 s). Device frames that
   arrive without credit, or while the hub socket has 1 MiB unsent, wait
   in the object's memory instead of being held back over TCP, which a
   Worker cannot do: at most 1 MiB per stream, and 4 MiB for everything

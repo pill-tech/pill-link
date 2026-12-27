@@ -293,7 +293,7 @@ export function config(env: Env): Config {
   return {
     pingIntervalMs: setting(env.PILL_LINK_PING_INTERVAL_MS, 20_000, 1_000, 600_000),
     idleTimeoutMs: setting(env.PILL_LINK_IDLE_TIMEOUT_MS, 300_000, 1_000, 3_600_000),
-    writeTimeoutMs: setting(env.PILL_LINK_WRITE_TIMEOUT_MS, 20_000, 1_000, 600_000),
+    writeTimeoutMs: setting(env.PILL_LINK_WRITE_TIMEOUT_MS, 45_000, 1_000, 600_000),
     maxStreams: setting(env.PILL_LINK_MAX_STREAMS, 256, 1, 4096),
     closeConfirmMs: setting(env.PILL_LINK_CLOSE_CONFIRM_MS, CLOSE_CONFIRM_MS, 100, 60_000),
     hubBytesBurst: setting(env.PILL_LINK_HUB_BYTES_BURST, HUB_BYTES_BURST, 1024 * 1024, 2 ** 40),

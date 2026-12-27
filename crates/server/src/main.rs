@@ -46,7 +46,7 @@ SETTINGS (environment):
                                      not applied with PILL_LINK_CLIENT_IP_HEADER (default 256)
     PILL_LINK_IDLE_TIMEOUT_SECS      (default 300)
     PILL_LINK_PING_INTERVAL_SECS     (default 20)
-    PILL_LINK_WRITE_TIMEOUT_SECS     (default 20)
+    PILL_LINK_WRITE_TIMEOUT_SECS     (default 45)
     PILL_LINK_HEADER_TIMEOUT_SECS    time to send request headers (default 10)
     PILL_LINK_AUTH_TIMEOUT_SECS      (default 10)
     PILL_LINK_AUTH_MAX_SKEW_SECS     (default 120)
