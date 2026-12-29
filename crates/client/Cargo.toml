@@ -36,6 +36,8 @@ webpki-roots = { version = "1", optional = true }
 [dev-dependencies]
 # "all": reading the keepalive settings back.
 socket2 = { workspace = true, features = ["all"] }
+# "test-util": a paused clock, for the deadlines.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

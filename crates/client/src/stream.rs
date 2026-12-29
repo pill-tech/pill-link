@@ -93,9 +93,12 @@ impl SecureSender {
         Ok(())
     }
 
-    /// Closes the stream with an end-to-end close, then the transport.
+    /// Closes the stream with an end-to-end close, then the transport. On a
+    /// device's own WebSocket this ends within seconds even if the peer reads
+    /// nothing: what it has not taken by then is dropped with the socket.
     pub async fn close(mut self, reason: &str) -> Result<(), ClientError> {
         let frame = self.sealer.seal_close(reason)?;
+        self.tx.leave();
         let sent = self.tx.send(frame).await;
         self.tx.close(close::NORMAL, "").await;
         sent
