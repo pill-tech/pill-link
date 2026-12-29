@@ -5,7 +5,7 @@ relay's own hop. It runs both relays, the Cloudflare one (`cf/`, in workerd) and
 (`crates/server`), with the production hub client (`crates/client`) behind them. Everything stays on this machine.
 
 ```bash
-bench/run.sh                                  # build everything, then the full run (about 35 minutes)
+bench/run.sh                                  # build everything, then the full run (about an hour and a half)
 bench/run.sh --quick                          # the same paths with few samples: does it work, not how fast
 node bench/relay-bench.mjs --relays=cf --rtts=80 --only=interactive
 node bench/relay-bench.mjs --compare bench/results/<before>.json bench/results/<after>.json
