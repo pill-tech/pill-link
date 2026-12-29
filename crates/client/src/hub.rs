@@ -44,12 +44,13 @@ use crate::{ClientError, hub_connect_url, tls_init};
 
 /// The largest WebSocket message a hub takes from the relay.
 const MAX_WS_MESSAGE: usize = 1024 * 1024 + 64;
-/// Bulk data frames ([`is_bulk`]) queued for the relay at once; senders wait
-/// beyond this.
+/// Data frames queued for the relay at once; senders wait beyond this. The
+/// only slots bulk data ([`is_bulk`]) may take.
 const DATA_SLOTS: usize = 256;
-/// Smaller data frames (handshakes among them) and card heads queued at once,
-/// apart from bulk, so downloads that take every slot of theirs never keep
-/// these from the queue.
+/// More, for smaller data frames (handshakes among them) and card heads
+/// alone, so downloads that take every slot above never keep these from the
+/// queue. With these taken too, by small frames that wait behind their own
+/// stream's bulk data, others still get a slot above as one frees.
 const INTERACTIVE_SLOTS: usize = 64;
 /// The most frames, and the most bytes, written to the relay's connection
 /// before it is flushed. A larger frame goes alone.
@@ -252,9 +253,9 @@ pub(crate) struct Shared {
     /// one pong), so they never wait. A full queue all the same means the
     /// relay stopped reading: the connection ends.
     out: mpsc::Sender<Out>,
-    /// [`DATA_SLOTS`], for bulk data.
+    /// [`DATA_SLOTS`], for any data.
     data_slots: Arc<Semaphore>,
-    /// [`INTERACTIVE_SLOTS`], for the rest.
+    /// [`INTERACTIVE_SLOTS`], never for bulk data.
     interactive_slots: Arc<Semaphore>,
     streams: Mutex<HashMap<u32, Entry>>,
     max_streams: usize,
@@ -279,16 +280,23 @@ impl Shared {
         self.control(Out::Frame(frame));
     }
 
-    /// Queues a data frame or a card's head, waiting while the slots for its
-    /// kind are taken. A stream sends one at a time, so which slots each
-    /// takes never changes their order.
+    /// Queues a data frame or a card's head, waiting while the slots it may
+    /// take are taken: `data_slots` for bulk data, whichever frees first for
+    /// the rest. A stream sends one at a time, so which slot each takes never
+    /// changes their order.
     pub(crate) async fn send_data(&self, frame: Frame) -> Result<(), ()> {
-        let slots = if is_bulk(&frame) {
-            &self.data_slots
+        let data = self.data_slots.clone().acquire_owned();
+        let slot = if is_bulk(&frame) {
+            data.await
         } else {
-            &self.interactive_slots
-        };
-        let slot = slots.clone().acquire_owned().await.map_err(|_| ())?;
+            tokio::select! {
+                // Its own first, to leave the others to bulk data.
+                biased;
+                slot = self.interactive_slots.clone().acquire_owned() => slot,
+                slot = data => slot,
+            }
+        }
+        .map_err(|_| ())?;
         self.out.send(Out::Data { frame, _slot: slot }).await.map_err(|_| ())
     }
 
@@ -1843,6 +1851,48 @@ mod tests {
             [1, 1, 1],
             "a larger frame goes alone"
         );
+    }
+
+    #[tokio::test]
+    async fn small_frames_behind_their_own_bulk_keep_no_other_stream_waiting() {
+        let mut writer = Writer::new();
+        let queue = async {
+            for _ in 0..4 {
+                writer.data(1, 512 * 1024).await;
+            }
+            // More than the slots small frames have to themselves, and none
+            // can go before the bulk data ahead of them.
+            for _ in 0..INTERACTIVE_SLOTS + 10 {
+                writer.data(1, 100).await;
+            }
+            writer.data(2, 200).await;
+        };
+        tokio::time::timeout(Duration::from_secs(10), queue)
+            .await
+            .expect("the other stream's frame is queued with nothing written yet");
+        assert_eq!(writer.shared.interactive_slots.available_permits(), 0);
+        assert_eq!(
+            writer.shared.data_slots.available_permits(),
+            DATA_SLOTS - 4 - 10 - 1,
+            "the rest took the others"
+        );
+        let _running = writer.start();
+        let total = 4 + INTERACTIVE_SLOTS + 10 + 1;
+        let frames = Recorder::frames(&writer.written(total).await);
+        assert_eq!(frames.len(), total);
+        assert_eq!(frames[0].stream(), 2, "it goes before all of the first stream's");
+        let first: Vec<usize> = frames[1..]
+            .iter()
+            .map(|frame| match frame {
+                Frame::Data { stream: 1, payload } => payload.len(),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert!(first[..4].iter().all(|&len| len == 512 * 1024), "whose own order holds");
+        assert!(first[4..].iter().all(|&len| len == 100));
+        // Every slot went back where it came from.
+        assert_eq!(writer.shared.interactive_slots.available_permits(), INTERACTIVE_SLOTS);
+        assert_eq!(writer.shared.data_slots.available_permits(), DATA_SLOTS);
     }
 
     #[tokio::test]
