@@ -1804,6 +1804,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn credit_no_longer_owed_sends_nothing() {
+        let mut writer = Writer::new();
+        let grant = Arc::new(Grant::default());
+        writer.shared.grant(3, &grant, 10);
+        grant.owed.store(0, Ordering::SeqCst);
+        let _running = writer.start();
+        let taken = async {
+            while grant.queued.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), taken).await.unwrap();
+        // A Window granting 0 would be a protocol error; nor is there anything to flush.
+        assert_eq!(writer.wire.take(), []);
+    }
+
+    #[tokio::test]
     async fn a_data_slot_is_held_until_its_frame_is_written() {
         let mut writer = Writer::new();
         for _ in 0..DATA_SLOTS {

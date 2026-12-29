@@ -378,6 +378,40 @@ mod tests {
     }
 
     #[test]
+    fn a_bulk_stream_sends_its_whole_turn_then_waits() {
+        // Two 30 KiB frames to a 64 KiB turn.
+        let mut waiting = Scheduler::default();
+        for stream in [1, 2] {
+            for seq in 0..4 {
+                waiting.push(data(stream, seq, 30 * 1024));
+            }
+        }
+        assert_eq!(
+            drain(&mut waiting),
+            ["d1.0", "d1.1", "d2.0", "d2.1", "d1.2", "d1.3", "d2.2", "d2.3"]
+        );
+    }
+
+    #[test]
+    fn an_items_size_is_what_it_takes_on_the_wire() {
+        for item in [data(1, 0, 4), data(1, 0, BULK), head(1)] {
+            let (size, Out::Frame(frame) | Out::Data { frame, .. }) = (item.size(), item) else {
+                unreachable!("all are frames");
+            };
+            assert_eq!(size, frame.encode().len());
+        }
+        let longest = Frame::Close {
+            stream: 1,
+            code: 1000,
+            reason: "x".repeat(MAX_REASON),
+        };
+        assert_eq!(Out::Frame(longest.clone()).size(), longest.encode().len());
+        let window = Frame::Window { stream: 1, credit: 1 };
+        assert_eq!(Out::Window(1, Arc::default()).size(), window.encode().len());
+        assert_eq!(Out::Pong.size(), Frame::Pong { nonce: 1 }.encode().len());
+    }
+
+    #[test]
     fn an_item_that_does_not_fit_stays_first() {
         let mut waiting = scheduler([data(1, 0, BULK), data(1, 1, 10)]);
         assert!(waiting.pop(BULK).is_none(), "its header does not fit");
