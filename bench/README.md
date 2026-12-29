@@ -8,7 +8,7 @@ relay's own hop. It runs both relays, the Cloudflare one (`cf/`, in workerd) and
 bench/run.sh                                  # build everything, then the full run (about an hour and a half)
 bench/run.sh --quick                          # the same paths with few samples: does it work, not how fast
 node bench/relay-bench.mjs --relays=cf --rtts=80 --only=interactive
-node bench/relay-bench.mjs --compare bench/results/<before>.json bench/results/<after>.json
+node bench/relay-bench.mjs --compare <before>.json,<before-again>.json <after>.json,<after-again>.json
 ```
 
 It needs Linux or macOS with Rust, Node 24 and npm. A run writes `results/<date>-<commit>.json` (`bench@1`) and the
@@ -18,6 +18,10 @@ not.
 A full run goes over everything in five rounds. Each percentile is the middle one of the rounds' own, so a moment when
 the machine was busy with something else moves one round and not the result. The ranges are the lowest and highest
 round, and `--compare` calls a change real only when the two runs' ranges do not overlap.
+
+Two boxes of the same kind can differ by more than the rounds on one do. So run each side twice, on two boxes, and give
+`--compare` both with a comma between them: a change is then real only when it is outside every round of both. The
+baseline was taken that way.
 
 ## What is measured
 

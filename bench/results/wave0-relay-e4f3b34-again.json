@@ -1,0 +1,2273 @@
+{
+ "schema": "bench@1",
+ "suite": "pill-link-relay",
+ "title": "pill.link relay benchmark",
+ "commit": "e83115cc78779da947e797e0ca1897550471072d",
+ "started": "2026-12-29T15:46:43.511Z",
+ "scale": "full",
+ "host": {
+  "cpu": "AMD EPYC",
+  "cpus": 4,
+  "memory_gib": 7.8,
+  "kernel": "6.18.67",
+  "node": "v24.23.0"
+ },
+ "network": {
+  "rtt_ms": "device to hub and back, half on each leg",
+  "handshake_rtts": 2,
+  "rate_mbps": null
+ },
+ "rounds": 5,
+ "settings": {
+  "rounds": 5,
+  "cold": 5,
+  "coldQuietMs": 25000,
+  "warm": 20,
+  "pings": 600,
+  "pingEveryMs": 10,
+  "bulkRuns": 7,
+  "hopPings": 1500,
+  "hopEveryMs": 4,
+  "floodMs": 3000,
+  "tunnels": [
+   1,
+   10,
+   50
+  ]
+ },
+ "cells": [
+  {
+   "relay": "cf",
+   "rtt_ms": 0,
+   "scenario": "connect",
+   "metrics": [
+    {
+     "id": "connect.cold.ws_open",
+     "unit": "ms",
+     "better": "lower",
+     "n": 25,
+     "p50": 16.8,
+     "p95": 18.8,
+     "p99": 18.89,
+     "min": 7.46,
+     "max": 75.76,
+     "over_rounds": {
+      "p50": [
+       7.98,
+       23.54
+      ],
+      "p95": [
+       13.36,
+       68.18
+      ],
+      "p99": [
+       14.1,
+       74.24
+      ]
+     }
+    },
+    {
+     "id": "connect.cold.plk2_handshake",
+     "unit": "ms",
+     "better": "lower",
+     "n": 25,
+     "p50": 2.91,
+     "p95": 3.17,
+     "p99": 3.25,
+     "min": 1.49,
+     "max": 11.05,
+     "over_rounds": {
+      "p50": [
+       2.11,
+       5.07
+      ],
+      "p95": [
+       2.61,
+       9.95
+      ],
+      "p99": [
+       2.68,
+       10.83
+      ]
+     }
+    },
+    {
+     "id": "connect.cold.first_app_byte",
+     "unit": "ms",
+     "better": "lower",
+     "n": 25,
+     "p50": 23.97,
+     "p95": 24.64,
+     "p99": 24.66,
+     "min": 9.71,
+     "max": 91.01,
+     "over_rounds": {
+      "p50": [
+       12.61,
+       33.92
+      ],
+      "p95": [
+       16.64,
+       82.72
+      ],
+      "p99": [
+       17.2,
+       89.35
+      ]
+     }
+    },
+    {
+     "id": "connect.warm.ws_open",
+     "unit": "ms",
+     "better": "lower",
+     "n": 100,
+     "p50": 6.23,
+     "p95": 11.74,
+     "p99": 13.16,
+     "min": 3.03,
+     "max": 28.59,
+     "over_rounds": {
+      "p50": [
+       4.18,
+       8.24
+      ],
+      "p95": [
+       6.55,
+       22.01
+      ],
+      "p99": [
+       6.89,
+       27.27
+      ]
+     }
+    },
+    {
+     "id": "connect.warm.plk2_handshake",
+     "unit": "ms",
+     "better": "lower",
+     "n": 100,
+     "p50": 2.5,
+     "p95": 3.89,
+     "p99": 3.9,
+     "min": 1.17,
+     "max": 9.68,
+     "over_rounds": {
+      "p50": [
+       1.73,
+       3.22
+      ],
+      "p95": [
+       2.38,
+       8.92
+      ],
+      "p99": [
+       2.93,
+       9.52
+      ]
+     }
+    },
+    {
+     "id": "connect.warm.first_app_byte",
+     "unit": "ms",
+     "better": "lower",
+     "n": 100,
+     "p50": 10.46,
+     "p95": 19.69,
+     "p99": 22.31,
+     "min": 4.96,
+     "max": 38.46,
+     "over_rounds": {
+      "p50": [
+       7.27,
+       14.9
+      ],
+      "p95": [
+       10.05,
+       36.31
+      ],
+      "p99": [
+       10.63,
+       38.03
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "relay": "cf",
+   "rtt_ms": 0,
+   "scenario": "interactive",
+   "metrics": [
+    {
+     "id": "interactive.idle",
+     "unit": "ms",
+     "better": "lower",
+     "n": 3000,
+     "p50": 3.01,
+     "p95": 7.16,
+     "p99": 23.23,
+     "min": 0.99,
+     "max": 166.76,
+     "over_rounds": {
+      "p50": [
+       1.98,
+       3.69
+      ],
+      "p95": [
+       4.86,
+       50.94
+      ],
+      "p99": [
+       19,
+       135.33
+      ]
+     }
+    },
+    {
+     "id": "interactive.under_download",
+     "unit": "ms",
+     "better": "lower",
+     "n": 3000,
+     "p50": 151.58,
+     "p95": 285.57,
+     "p99": 338.42,
+     "min": 1.25,
+     "max": 480.81,
+     "extra": {
+      "load_MBps": 32.44,
+      "p99_over_idle": 13.17
+     },
+     "over_rounds": {
+      "p50": [
+       143.9,
+       182.8
+      ],
+      "p95": [
+       277.89,
+       335.49
+      ],
+      "p99": [
+       306.03,
+       431.65
+      ]
+     }
+    },
+    {
+     "id": "interactive.under_upload",
+     "unit": "ms",
+     "better": "lower",
+     "n": 3000,
+     "p50": 5.49,
+     "p95": 25.62,
+     "p99": 43.01,
+     "min": 0.6,
+     "max": 131.58,
+     "extra": {
+      "load_MBps": 148.25,
+      "p99_over_idle": 0.91
+     },
+     "over_rounds": {
+      "p50": [
+       2.93,
+       6.44
+      ],
+      "p95": [
+       16.19,
+       25.9
+      ],
+      "p99": [
+       21.18,
+       62.5
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "relay": "cf",
+   "rtt_ms": 0,
+   "scenario": "bulk",
+   "metrics": [
+    {
+     "id": "bulk.download",
+     "unit": "MB/s",
+     "better": "higher",
+     "n": 35,
+     "p50": 30.9,
+     "p95": 34.56,
+     "p99": 34.96,
+     "min": 16.57,
+     "max": 41.55,
+     "extra": {
+      "fragment": 524288,
+      "first_transfer_MBps": 30.65,
+      "sustained_MBps": 33.7
+     },
+     "over_rounds": {
+      "p50": [
+       26.41,
+       38.44
+      ],
+      "p95": [
+       28.33,
+       41.16
+      ],
+      "p99": [
+       28.37,
+       41.48
+      ]
+     }
+    },
+    {
+     "id": "bulk.upload",
+     "unit": "MB/s",
+     "better": "higher",
+     "n": 35,
+     "p50": 150.4,
+     "p95": 181.75,
+     "p99": 189.22,
+     "min": 33.54,
+     "max": 269.02,
+     "extra": {
+      "fragment": 524288,
+      "first_transfer_MBps": 124.62,
+      "sustained_MBps": 187.83
+     },
+     "over_rounds": {
+      "p50": [
+       86.83,
+       221.85
+      ],
+      "p95": [
+       100.02,
+       263.38
+      ],
+      "p99": [
+       100.15,
+       267.89
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "relay": "cf",
+   "rtt_ms": 0,
+   "scenario": "hop",
+   "metrics": [
+    {
+     "id": "hop.direct.rtt",
+     "unit": "ms",
+     "better": "lower",
+     "n": 7500,
+     "p50": 0.64,
+     "p95": 2.856,
+     "p99": 6.37,
+     "min": 0.165,
+     "max": 77.19,
+     "extra": {
+      "note": "no relay: what the two ends cost"
+     },
+     "over_rounds": {
+      "p50": [
+       0.343,
+       0.823
+      ],
+      "p95": [
+       1.076,
+       3.124
+      ],
+      "p99": [
+       6.159,
+       14.656
+      ]
+     }
+    },
+    {
+     "id": "hop.direct.frames_per_s",
+     "unit": "frames/s",
+     "better": "higher",
+     "n": 5,
+     "p50": 32994,
+     "extra": {
+      "note": "no relay: the most this harness can ask for"
+     },
+     "over_rounds": {
+      "p50": [
+       27614,
+       42966
+      ]
+     }
+    },
+    {
+     "id": "hop.1_tunnels.overhead",
+     "unit": "ms",
+     "better": "lower",
+     "n": 7500,
+     "p50": 1.743,
+     "p99": 14.725,
+     "extra": {
+      "rtt": {
+       "n": 1500,
+       "p50": 2.524,
+       "p95": 9.598,
+       "p99": 26.372,
+       "min": 0.762,
+       "max": 53.835
+      }
+     },
+     "over_rounds": {
+      "p50": [
+       0.873,
+       2.315
+      ],
+      "p99": [
+       4.02,
+       117.845
+      ]
+     }
+    },
+    {
+     "id": "hop.1_tunnels.frames_per_s",
+     "unit": "frames/s",
+     "better": "higher",
+     "n": 5,
+     "p50": 5214,
+     "over_rounds": {
+      "p50": [
+       4058,
+       9738
+      ]
+     }
+    },
+    {
+     "id": "hop.10_tunnels.overhead",
+     "unit": "ms",
+     "better": "lower",
+     "n": 7500,
+     "p50": 1.719,
+     "p99": 92.164,
+     "extra": {
+      "rtt": {
+       "n": 1500,
+       "p50": 2.542,
+       "p95": 17.852,
+       "p99": 106.747,
+       "min": 0.936,
+       "max": 146.292
+      }
+     },
+     "over_rounds": {
+      "p50": [
+       0.821,
+       2.612
+      ],
+      "p99": [
+       8.115,
+       103.587
+      ]
+     }
+    },
+    {
+     "id": "hop.10_tunnels.frames_per_s",
+     "unit": "frames/s",
+     "better": "higher",
+     "n": 5,
+     "p50": 5817,
+     "over_rounds": {
+      "p50": [
+       5722,
+       10809
+      ]
+     }
+    },
+    {
+     "id": "hop.50_tunnels.overhead",
+     "unit": "ms",
+     "better": "lower",
+     "n": 7500,
+     "p50": 1.556,
+     "p99": 33.08,
+     "extra": {
+      "rtt": {
+       "n": 1500,
+       "p50": 2.379,
+       "p95": 7.736,
+       "p99": 40.122,
+       "min": 0.91,
+       "max": 63.353
+      }
+     },
+     "over_rounds": {
+      "p50": [
+       0.999,
+       2.583
+      ],
+      "p99": [
+       13.648,
+       40.259
+      ]
+     }
+    },
+    {
+     "id": "hop.50_tunnels.frames_per_s",
+     "unit": "frames/s",
+     "better": "higher",
+     "n": 5,
+     "p50": 7195,
+     "over_rounds": {
+      "p50": [
+       5744,
+       9654
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "relay": "cf",
+   "rtt_ms": 80,
+   "scenario": "connect",
+   "metrics": [
+    {
+     "id": "connect.cold.ws_open",
+     "unit": "ms",
+     "better": "lower",
+     "n": 25,
+     "p50": 134.73,
+     "p95": 142.78,
+     "p99": 143.47,
+     "min": 132.07,
+     "max": 236.6,
+     "over_rounds": {
+      "p50": [
+       133.07,
+       156.32
+      ],
+      "p95": [
+       135.43,
+       216.4
+      ],
+      "p99": [
+       135.68,
+       232.56
+      ]
+     }
+    },
+    {
+     "id": "connect.cold.plk2_handshake",
+     "unit": "ms",
+     "better": "lower",
+     "n": 25,
+     "p50": 87.56,
+     "p95": 90.44,
+     "p99": 90.59,
+     "min": 86.2,
+     "max": 102,
+     "over_rounds": {
+      "p50": [
+       86.66,
+       97.67
+      ],
+      "p95": [
+       87.97,
+       101.43
+      ],
+      "p99": [
+       88.12,
+       101.89
+      ]
+     }
+    },
+    {
+     "id": "connect.cold.first_app_byte",
+     "unit": "ms",
+     "better": "lower",
+     "n": 25,
+     "p50": 311.64,
+     "p95": 352.2,
+     "p99": 356.33,
+     "min": 305.05,
+     "max": 408.25,
+     "over_rounds": {
+      "p50": [
+       306.89,
+       355.45
+      ],
+      "p95": [
+       308.82,
+       388.22
+      ],
+      "p99": [
+       308.89,
+       404.25
+      ]
+     }
+    },
+    {
+     "id": "connect.warm.ws_open",
+     "unit": "ms",
+     "better": "lower",
+     "n": 100,
+     "p50": 130.03,
+     "p95": 154.29,
+     "p99": 166.56,
+     "min": 127.12,
+     "max": 177.66,
+     "over_rounds": {
+      "p50": [
+       128.34,
+       133.5
+      ],
+      "p95": [
+       134.15,
+       161.66
+      ],
+      "p99": [
+       139.92,
+       173.04
+      ]
+     }
+    },
+    {
+     "id": "connect.warm.plk2_handshake",
+     "unit": "ms",
+     "better": "lower",
+     "n": 100,
+     "p50": 88.39,
+     "p95": 98.46,
+     "p99": 107.53,
+     "min": 85.9,
+     "max": 150.96,
+     "over_rounds": {
+      "p50": [
+       86.93,
+       92.22
+      ],
+      "p95": [
+       93.9,
+       105.65
+      ],
+      "p99": [
+       102.63,
+       141.9
+      ]
+     }
+    },
+    {
+     "id": "connect.warm.first_app_byte",
+     "unit": "ms",
+     "better": "lower",
+     "n": 100,
+     "p50": 306.92,
+     "p95": 352.66,
+     "p99": 368.15,
+     "min": 298.35,
+     "max": 425.16,
+     "over_rounds": {
+      "p50": [
+       301.54,
+       318.83
+      ],
+      "p95": [
+       340.9,
+       370.96
+      ],
+      "p99": [
+       361.02,
+       414.32
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "relay": "cf",
+   "rtt_ms": 80,
+   "scenario": "interactive",
+   "metrics": [
+    {
+     "id": "interactive.idle",
+     "unit": "ms",
+     "better": "lower",
+     "n": 3000,
+     "p50": 86.18,
+     "p95": 95.38,
+     "p99": 132.99,
+     "min": 82.2,
+     "max": 202.17,
+     "over_rounds": {
+      "p50": [
+       84.83,
+       89.82
+      ],
+      "p95": [
+       89.78,
+       142.81
+      ],
+      "p99": [
+       100.68,
+       172.76
+      ]
+     }
+    },
+    {
+     "id": "interactive.under_download",
+     "unit": "ms",
+     "better": "lower",
+     "n": 3000,
+     "p50": 233.16,
+     "p95": 375.02,
+     "p99": 445.2,
+     "min": 82.82,
+     "max": 563.49,
+     "extra": {
+      "load_MBps": 24.91,
+      "p99_over_idle": 3.58
+     },
+     "over_rounds": {
+      "p50": [
+       209.81,
+       287.12
+      ],
+      "p95": [
+       334.2,
+       496.67
+      ],
+      "p99": [
+       385.16,
+       541.18
+      ]
+     }
+    },
+    {
+     "id": "interactive.under_upload",
+     "unit": "ms",
+     "better": "lower",
+     "n": 3000,
+     "p50": 89.37,
+     "p95": 114.92,
+     "p99": 202.43,
+     "min": 81.88,
+     "max": 269.2,
+     "extra": {
+      "load_MBps": 46.22,
+      "p99_over_idle": 1.42
+     },
+     "over_rounds": {
+      "p50": [
+       85.54,
+       95.17
+      ],
+      "p95": [
+       97.78,
+       184.12
+      ],
+      "p99": [
+       148.74,
+       224.87
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "relay": "cf",
+   "rtt_ms": 80,
+   "scenario": "bulk",
+   "metrics": [
+    {
+     "id": "bulk.download",
+     "unit": "MB/s",
+     "better": "higher",
+     "n": 35,
+     "p50": 26.36,
+     "p95": 27.61,
+     "p99": 27.69,
+     "min": 14.39,
+     "max": 29.13,
+     "extra": {
+      "fragment": 524288,
+      "first_transfer_MBps": 24.27,
+      "sustained_MBps": 35.33
+     },
+     "over_rounds": {
+      "p50": [
+       22.57,
+       27.75
+      ],
+      "p95": [
+       23.86,
+       29.05
+      ],
+      "p99": [
+       24.19,
+       29.12
+      ]
+     }
+    },
+    {
+     "id": "bulk.upload",
+     "unit": "MB/s",
+     "better": "higher",
+     "n": 35,
+     "p50": 49.08,
+     "p95": 52,
+     "p99": 52.25,
+     "min": 22.83,
+     "max": 53.81,
+     "extra": {
+      "fragment": 524288,
+      "first_transfer_MBps": 47.73,
+      "sustained_MBps": 81.24
+     },
+     "over_rounds": {
+      "p50": [
+       34.18,
+       51.19
+      ],
+      "p95": [
+       45.23,
+       53.35
+      ],
+      "p99": [
+       46.17,
+       53.71
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "relay": "cf",
+   "rtt_ms": 250,
+   "scenario": "connect",
+   "metrics": [
+    {
+     "id": "connect.cold.ws_open",
+     "unit": "ms",
+     "better": "lower",
+     "n": 25,
+     "p50": 391.43,
+     "p95": 395.91,
+     "p99": 396.58,
+     "min": 384.64,
+     "max": 523.71,
+     "over_rounds": {
+      "p50": [
+       386.79,
+       398.21
+      ],
+      "p95": [
+       387.9,
+       499.09
+      ],
+      "p99": [
+       387.93,
+       518.78
+      ]
+     }
+    },
+    {
+     "id": "connect.cold.plk2_handshake",
+     "unit": "ms",
+     "better": "lower",
+     "n": 25,
+     "p50": 257.09,
+     "p95": 260.79,
+     "p99": 261.05,
+     "min": 254.77,
+     "max": 268.66,
+     "over_rounds": {
+      "p50": [
+       256.71,
+       259.2
+      ],
+      "p95": [
+       258.1,
+       266.42
+      ],
+      "p99": [
+       258.32,
+       268.21
+      ]
+     }
+    },
+    {
+     "id": "connect.cold.first_app_byte",
+     "unit": "ms",
+     "better": "lower",
+     "n": 25,
+     "p50": 908.42,
+     "p95": 913.25,
+     "p99": 913.34,
+     "min": 897.76,
+     "max": 1038.88,
+     "over_rounds": {
+      "p50": [
+       900.45,
+       915.4
+      ],
+      "p95": [
+       908.85,
+       1014.29
+      ],
+      "p99": [
+       909.92,
+       1033.97
+      ]
+     }
+    },
+    {
+     "id": "connect.warm.ws_open",
+     "unit": "ms",
+     "better": "lower",
+     "n": 100,
+     "p50": 383.81,
+     "p95": 394.08,
+     "p99": 452.91,
+     "min": 381.32,
+     "max": 966.32,
+     "over_rounds": {
+      "p50": [
+       382.99,
+       387.12
+      ],
+      "p95": [
+       392.34,
+       418
+      ],
+      "p99": [
+       393.67,
+       856.66
+      ]
+     }
+    },
+    {
+     "id": "connect.warm.plk2_handshake",
+     "unit": "ms",
+     "better": "lower",
+     "n": 100,
+     "p50": 257.92,
+     "p95": 261.73,
+     "p99": 268.22,
+     "min": 255.54,
+     "max": 277.54,
+     "over_rounds": {
+      "p50": [
+       257.56,
+       258.95
+      ],
+      "p95": [
+       259.81,
+       268.26
+      ],
+      "p99": [
+       260.22,
+       275.68
+      ]
+     }
+    },
+    {
+     "id": "connect.warm.first_app_byte",
+     "unit": "ms",
+     "better": "lower",
+     "n": 100,
+     "p50": 900.12,
+     "p95": 935.94,
+     "p99": 979.21,
+     "min": 894.15,
+     "max": 1482.39,
+     "over_rounds": {
+      "p50": [
+       898.76,
+       905.45
+      ],
+      "p95": [
+       919.63,
+       957.15
+      ],
+      "p99": [
+       920.06,
+       1377.34
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "relay": "cf",
+   "rtt_ms": 250,
+   "scenario": "interactive",
+   "metrics": [
+    {
+     "id": "interactive.idle",
+     "unit": "ms",
+     "better": "lower",
+     "n": 3000,
+     "p50": 255.6,
+     "p95": 276.25,
+     "p99": 320.36,
+     "min": 252.33,
+     "max": 442.31,
+     "over_rounds": {
+      "p50": [
+       255.11,
+       257.88
+      ],
+      "p95": [
+       259.43,
+       318.41
+      ],
+      "p99": [
+       278.19,
+       399.82
+      ]
+     }
+    },
+    {
+     "id": "interactive.under_download",
+     "unit": "ms",
+     "better": "lower",
+     "n": 3000,
+     "p50": 354.22,
+     "p95": 532.73,
+     "p99": 597.44,
+     "min": 252.67,
+     "max": 708.87,
+     "extra": {
+      "load_MBps": 17.83,
+      "p99_over_idle": 1.65
+     },
+     "over_rounds": {
+      "p50": [
+       325.48,
+       358.62
+      ],
+      "p95": [
+       465.63,
+       546.22
+      ],
+      "p99": [
+       527.1,
+       658.38
+      ]
+     }
+    },
+    {
+     "id": "interactive.under_upload",
+     "unit": "ms",
+     "better": "lower",
+     "n": 3000,
+     "p50": 257.06,
+     "p95": 300.51,
+     "p99": 347.99,
+     "min": 252.27,
+     "max": 435.22,
+     "extra": {
+      "load_MBps": 18.05,
+      "p99_over_idle": 1.03
+     },
+     "over_rounds": {
+      "p50": [
+       255.37,
+       257.88
+      ],
+      "p95": [
+       268.03,
+       347.62
+      ],
+      "p99": [
+       287.61,
+       405.79
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "relay": "cf",
+   "rtt_ms": 250,
+   "scenario": "bulk",
+   "metrics": [
+    {
+     "id": "bulk.download",
+     "unit": "MB/s",
+     "better": "higher",
+     "n": 35,
+     "p50": 18.69,
+     "p95": 19.05,
+     "p99": 19.14,
+     "min": 15.98,
+     "max": 20.16,
+     "extra": {
+      "fragment": 524288,
+      "first_transfer_MBps": 12.6,
+      "sustained_MBps": 36.75
+     },
+     "over_rounds": {
+      "p50": [
+       17.58,
+       19.5
+      ],
+      "p95": [
+       18.58,
+       20.06
+      ],
+      "p99": [
+       18.66,
+       20.14
+      ]
+     }
+    },
+    {
+     "id": "bulk.upload",
+     "unit": "MB/s",
+     "better": "higher",
+     "n": 35,
+     "p50": 18.82,
+     "p95": 19.56,
+     "p99": 19.62,
+     "min": 15.26,
+     "max": 19.74,
+     "extra": {
+      "fragment": 524288,
+      "first_transfer_MBps": 18.82,
+      "sustained_MBps": 34.21
+     },
+     "over_rounds": {
+      "p50": [
+       18.63,
+       19.13
+      ],
+      "p95": [
+       19.05,
+       19.72
+      ],
+      "p99": [
+       19.12,
+       19.74
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "relay": "rust",
+   "rtt_ms": 0,
+   "scenario": "connect",
+   "metrics": [
+    {
+     "id": "connect.cold.ws_open",
+     "unit": "ms",
+     "better": "lower",
+     "n": 25,
+     "p50": 2.78,
+     "p95": 3.27,
+     "p99": 3.36,
+     "min": 0.93,
+     "max": 9.31,
+     "over_rounds": {
+      "p50": [
+       1.67,
+       6.3
+      ],
+      "p95": [
+       1.91,
+       8.84
+      ],
+      "p99": [
+       1.95,
+       9.21
+      ]
+     }
+    },
+    {
+     "id": "connect.cold.plk2_handshake",
+     "unit": "ms",
+     "better": "lower",
+     "n": 25,
+     "p50": 2.1,
+     "p95": 2.57,
+     "p99": 2.72,
+     "min": 0.86,
+     "max": 5.55,
+     "over_rounds": {
+      "p50": [
+       1.55,
+       4.95
+      ],
+      "p95": [
+       2.32,
+       5.47
+      ],
+      "p99": [
+       2.32,
+       5.53
+      ]
+     }
+    },
+    {
+     "id": "connect.cold.first_app_byte",
+     "unit": "ms",
+     "better": "lower",
+     "n": 25,
+     "p50": 4.99,
+     "p95": 6.46,
+     "p99": 6.61,
+     "min": 3.25,
+     "max": 20.09,
+     "over_rounds": {
+      "p50": [
+       4.17,
+       12.95
+      ],
+      "p95": [
+       4.74,
+       19.87
+      ],
+      "p99": [
+       4.79,
+       20.05
+      ]
+     }
+    },
+    {
+     "id": "connect.warm.ws_open",
+     "unit": "ms",
+     "better": "lower",
+     "n": 100,
+     "p50": 1.83,
+     "p95": 2.9,
+     "p99": 3.3,
+     "min": 0.89,
+     "max": 18.66,
+     "over_rounds": {
+      "p50": [
+       1.11,
+       2.19
+      ],
+      "p95": [
+       2.64,
+       5.15
+      ],
+      "p99": [
+       2.9,
+       15.95
+      ]
+     }
+    },
+    {
+     "id": "connect.warm.plk2_handshake",
+     "unit": "ms",
+     "better": "lower",
+     "n": 100,
+     "p50": 2.01,
+     "p95": 3.02,
+     "p99": 3.16,
+     "min": 0.93,
+     "max": 4.06,
+     "over_rounds": {
+      "p50": [
+       1.87,
+       2.18
+      ],
+      "p95": [
+       2.63,
+       3.64
+      ],
+      "p99": [
+       2.87,
+       3.97
+      ]
+     }
+    },
+    {
+     "id": "connect.warm.first_app_byte",
+     "unit": "ms",
+     "better": "lower",
+     "n": 100,
+     "p50": 4.81,
+     "p95": 6.75,
+     "p99": 7.48,
+     "min": 2.63,
+     "max": 22.34,
+     "over_rounds": {
+      "p50": [
+       4.11,
+       6.48
+      ],
+      "p95": [
+       5.8,
+       10
+      ],
+      "p99": [
+       5.94,
+       19.87
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "relay": "rust",
+   "rtt_ms": 0,
+   "scenario": "interactive",
+   "metrics": [
+    {
+     "id": "interactive.idle",
+     "unit": "ms",
+     "better": "lower",
+     "n": 3000,
+     "p50": 1.31,
+     "p95": 3.53,
+     "p99": 20.09,
+     "min": 0.44,
+     "max": 57.76,
+     "over_rounds": {
+      "p50": [
+       1.03,
+       1.58
+      ],
+      "p95": [
+       1.64,
+       6.87
+      ],
+      "p99": [
+       3.94,
+       26.7
+      ]
+     }
+    },
+    {
+     "id": "interactive.under_download",
+     "unit": "ms",
+     "better": "lower",
+     "n": 3000,
+     "p50": 1.01,
+     "p95": 4.49,
+     "p99": 12.46,
+     "min": 0.25,
+     "max": 96.05,
+     "extra": {
+      "load_MBps": 84.44,
+      "p99_over_idle": 0.79
+     },
+     "over_rounds": {
+      "p50": [
+       0.8,
+       1.35
+      ],
+      "p95": [
+       3.32,
+       13.05
+      ],
+      "p99": [
+       8.07,
+       60.19
+      ]
+     }
+    },
+    {
+     "id": "interactive.under_upload",
+     "unit": "ms",
+     "better": "lower",
+     "n": 3000,
+     "p50": 1,
+     "p95": 4.57,
+     "p99": 13.65,
+     "min": 0.25,
+     "max": 74.26,
+     "extra": {
+      "load_MBps": 83.3,
+      "p99_over_idle": 2.18
+     },
+     "over_rounds": {
+      "p50": [
+       0.9,
+       1.37
+      ],
+      "p95": [
+       4.06,
+       17.2
+      ],
+      "p99": [
+       9.53,
+       45.35
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "relay": "rust",
+   "rtt_ms": 0,
+   "scenario": "bulk",
+   "metrics": [
+    {
+     "id": "bulk.download",
+     "unit": "MB/s",
+     "better": "higher",
+     "n": 35,
+     "p50": 78.43,
+     "p95": 96.34,
+     "p99": 100.02,
+     "min": 34.72,
+     "max": 136.51,
+     "extra": {
+      "fragment": 16384,
+      "first_transfer_MBps": 88.85,
+      "sustained_MBps": 79.67
+     },
+     "over_rounds": {
+      "p50": [
+       64.44,
+       112.54
+      ],
+      "p95": [
+       81.79,
+       135.22
+      ],
+      "p99": [
+       84.51,
+       136.25
+      ]
+     }
+    },
+    {
+     "id": "bulk.upload",
+     "unit": "MB/s",
+     "better": "higher",
+     "n": 35,
+     "p50": 81.83,
+     "p95": 89.17,
+     "p99": 89.74,
+     "min": 19.09,
+     "max": 141.44,
+     "extra": {
+      "fragment": 16384,
+      "first_transfer_MBps": 78.89,
+      "sustained_MBps": 85.88
+     },
+     "over_rounds": {
+      "p50": [
+       70.14,
+       107.51
+      ],
+      "p95": [
+       78.39,
+       135.87
+      ],
+      "p99": [
+       79.63,
+       140.33
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "relay": "rust",
+   "rtt_ms": 0,
+   "scenario": "hop",
+   "metrics": [
+    {
+     "id": "hop.direct.rtt",
+     "unit": "ms",
+     "better": "lower",
+     "n": 7500,
+     "p50": 0.548,
+     "p95": 1.834,
+     "p99": 5.201,
+     "min": 0.141,
+     "max": 44.013,
+     "extra": {
+      "note": "no relay: what the two ends cost"
+     },
+     "over_rounds": {
+      "p50": [
+       0.508,
+       0.607
+      ],
+      "p95": [
+       1.151,
+       3.894
+      ],
+      "p99": [
+       2.651,
+       23.328
+      ]
+     }
+    },
+    {
+     "id": "hop.direct.frames_per_s",
+     "unit": "frames/s",
+     "better": "higher",
+     "n": 5,
+     "p50": 31594,
+     "extra": {
+      "note": "no relay: the most this harness can ask for"
+     },
+     "over_rounds": {
+      "p50": [
+       27547,
+       38586
+      ]
+     }
+    },
+    {
+     "id": "hop.1_tunnels.overhead",
+     "unit": "ms",
+     "better": "lower",
+     "n": 7500,
+     "p50": 0.512,
+     "p99": 13.594,
+     "extra": {
+      "rtt": {
+       "n": 1500,
+       "p50": 1.081,
+       "p95": 5.041,
+       "p99": 18.414,
+       "min": 0.437,
+       "max": 35.675
+      }
+     },
+     "over_rounds": {
+      "p50": [
+       0.325,
+       0.667
+      ],
+      "p99": [
+       2.177,
+       24.458
+      ]
+     }
+    },
+    {
+     "id": "hop.1_tunnels.frames_per_s",
+     "unit": "frames/s",
+     "better": "higher",
+     "n": 5,
+     "p50": 33870,
+     "over_rounds": {
+      "p50": [
+       26053,
+       39354
+      ]
+     }
+    },
+    {
+     "id": "hop.10_tunnels.overhead",
+     "unit": "ms",
+     "better": "lower",
+     "n": 7500,
+     "p50": 0.382,
+     "p99": 2.451,
+     "extra": {
+      "rtt": {
+       "n": 1500,
+       "p50": 0.904,
+       "p95": 4.507,
+       "p99": 13.104,
+       "min": 0.404,
+       "max": 25.887
+      }
+     },
+     "over_rounds": {
+      "p50": [
+       0.209,
+       0.697
+      ],
+      "p99": [
+       0,
+       67.546
+      ]
+     }
+    },
+    {
+     "id": "hop.10_tunnels.frames_per_s",
+     "unit": "frames/s",
+     "better": "higher",
+     "n": 5,
+     "p50": 32367,
+     "over_rounds": {
+      "p50": [
+       27937,
+       34043
+      ]
+     }
+    },
+    {
+     "id": "hop.50_tunnels.overhead",
+     "unit": "ms",
+     "better": "lower",
+     "n": 7500,
+     "p50": 0.479,
+     "p99": 7.468,
+     "extra": {
+      "rtt": {
+       "n": 1500,
+       "p50": 1.001,
+       "p95": 4.065,
+       "p99": 14.321,
+       "min": 0.436,
+       "max": 48.513
+      }
+     },
+     "over_rounds": {
+      "p50": [
+       0.308,
+       0.762
+      ],
+      "p99": [
+       -9.007,
+       18.486
+      ]
+     }
+    },
+    {
+     "id": "hop.50_tunnels.frames_per_s",
+     "unit": "frames/s",
+     "better": "higher",
+     "n": 5,
+     "p50": 24494,
+     "over_rounds": {
+      "p50": [
+       22631,
+       25998
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "relay": "rust",
+   "rtt_ms": 80,
+   "scenario": "connect",
+   "metrics": [
+    {
+     "id": "connect.cold.ws_open",
+     "unit": "ms",
+     "better": "lower",
+     "n": 25,
+     "p50": 124.8,
+     "p95": 126.43,
+     "p99": 126.84,
+     "min": 123.7,
+     "max": 155.6,
+     "over_rounds": {
+      "p50": [
+       124.22,
+       125.48
+      ],
+      "p95": [
+       125.63,
+       149.67
+      ],
+      "p99": [
+       125.64,
+       154.41
+      ]
+     }
+    },
+    {
+     "id": "connect.cold.plk2_handshake",
+     "unit": "ms",
+     "better": "lower",
+     "n": 25,
+     "p50": 86.45,
+     "p95": 90.96,
+     "p99": 91.5,
+     "min": 85.73,
+     "max": 160.01,
+     "over_rounds": {
+      "p50": [
+       86.14,
+       87.06
+      ],
+      "p95": [
+       87.7,
+       145.37
+      ],
+      "p99": [
+       87.95,
+       157.08
+      ]
+     }
+    },
+    {
+     "id": "connect.cold.first_app_byte",
+     "unit": "ms",
+     "better": "lower",
+     "n": 25,
+     "p50": 298.24,
+     "p95": 323.08,
+     "p99": 327.67,
+     "min": 294.75,
+     "max": 423.95,
+     "over_rounds": {
+      "p50": [
+       295.42,
+       299.18
+      ],
+      "p95": [
+       299.22,
+       398.54
+      ],
+      "p99": [
+       299.52,
+       418.87
+      ]
+     }
+    },
+    {
+     "id": "connect.warm.ws_open",
+     "unit": "ms",
+     "better": "lower",
+     "n": 100,
+     "p50": 124.46,
+     "p95": 130.81,
+     "p99": 136.29,
+     "min": 123.02,
+     "max": 181.04,
+     "over_rounds": {
+      "p50": [
+       123.98,
+       126.01
+      ],
+      "p95": [
+       125.1,
+       155.47
+      ],
+      "p99": [
+       126.2,
+       175.92
+      ]
+     }
+    },
+    {
+     "id": "connect.warm.plk2_handshake",
+     "unit": "ms",
+     "better": "lower",
+     "n": 100,
+     "p50": 86.52,
+     "p95": 95.85,
+     "p99": 125.72,
+     "min": 84.45,
+     "max": 177.11,
+     "over_rounds": {
+      "p50": [
+       85.58,
+       88.57
+      ],
+      "p95": [
+       89.26,
+       123.66
+      ],
+      "p99": [
+       98.1,
+       166.42
+      ]
+     }
+    },
+    {
+     "id": "connect.warm.first_app_byte",
+     "unit": "ms",
+     "better": "lower",
+     "n": 100,
+     "p50": 297.27,
+     "p95": 329.67,
+     "p99": 352.97,
+     "min": 292.4,
+     "max": 465.25,
+     "over_rounds": {
+      "p50": [
+       294.16,
+       302.63
+      ],
+      "p95": [
+       299.75,
+       398.31
+      ],
+      "p99": [
+       347.41,
+       451.86
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "relay": "rust",
+   "rtt_ms": 80,
+   "scenario": "interactive",
+   "metrics": [
+    {
+     "id": "interactive.idle",
+     "unit": "ms",
+     "better": "lower",
+     "n": 3000,
+     "p50": 84.5,
+     "p95": 88.63,
+     "p99": 107.23,
+     "min": 81.73,
+     "max": 171,
+     "over_rounds": {
+      "p50": [
+       84.06,
+       85.12
+      ],
+      "p95": [
+       85.53,
+       90.95
+      ],
+      "p99": [
+       86.17,
+       141.42
+      ]
+     }
+    },
+    {
+     "id": "interactive.under_download",
+     "unit": "ms",
+     "better": "lower",
+     "n": 3000,
+     "p50": 84.69,
+     "p95": 103.47,
+     "p99": 126.81,
+     "min": 81.72,
+     "max": 253.04,
+     "extra": {
+      "load_MBps": 1.12,
+      "p99_over_idle": 1.18
+     },
+     "over_rounds": {
+      "p50": [
+       84.22,
+       85.23
+      ],
+      "p95": [
+       94.08,
+       115.04
+      ],
+      "p99": [
+       114.61,
+       204.32
+      ]
+     }
+    },
+    {
+     "id": "interactive.under_upload",
+     "unit": "ms",
+     "better": "lower",
+     "n": 3000,
+     "p50": 84.48,
+     "p95": 100.15,
+     "p99": 116.75,
+     "min": 81.52,
+     "max": 153.8,
+     "extra": {
+      "load_MBps": 1.13,
+      "p99_over_idle": 1.2
+     },
+     "over_rounds": {
+      "p50": [
+       84,
+       85.33
+      ],
+      "p95": [
+       87.65,
+       103.63
+      ],
+      "p99": [
+       105.47,
+       136.85
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "relay": "rust",
+   "rtt_ms": 80,
+   "scenario": "bulk",
+   "metrics": [
+    {
+     "id": "bulk.download",
+     "unit": "MB/s",
+     "better": "higher",
+     "n": 35,
+     "p50": 1.13,
+     "p95": 1.13,
+     "p99": 1.14,
+     "min": 1.08,
+     "max": 1.16,
+     "extra": {
+      "fragment": 16384,
+      "first_transfer_MBps": 1.12,
+      "sustained_MBps": 1.14
+     },
+     "over_rounds": {
+      "p50": [
+       1.11,
+       1.15
+      ],
+      "p95": [
+       1.12,
+       1.16
+      ],
+      "p99": [
+       1.12,
+       1.16
+      ]
+     }
+    },
+    {
+     "id": "bulk.upload",
+     "unit": "MB/s",
+     "better": "higher",
+     "n": 35,
+     "p50": 1.13,
+     "p95": 1.14,
+     "p99": 1.14,
+     "min": 1.07,
+     "max": 1.15,
+     "extra": {
+      "fragment": 16384,
+      "first_transfer_MBps": 1.13,
+      "sustained_MBps": 1.14
+     },
+     "over_rounds": {
+      "p50": [
+       1.12,
+       1.15
+      ],
+      "p95": [
+       1.13,
+       1.15
+      ],
+      "p99": [
+       1.13,
+       1.15
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "relay": "rust",
+   "rtt_ms": 250,
+   "scenario": "connect",
+   "metrics": [
+    {
+     "id": "connect.cold.ws_open",
+     "unit": "ms",
+     "better": "lower",
+     "n": 25,
+     "p50": 378.98,
+     "p95": 379.62,
+     "p99": 379.74,
+     "min": 377.88,
+     "max": 385.85,
+     "over_rounds": {
+      "p50": [
+       378.72,
+       380.97
+      ],
+      "p95": [
+       379.04,
+       385.05
+      ],
+      "p99": [
+       379.1,
+       385.69
+      ]
+     }
+    },
+    {
+     "id": "connect.cold.plk2_handshake",
+     "unit": "ms",
+     "better": "lower",
+     "n": 25,
+     "p50": 254.89,
+     "p95": 256.83,
+     "p99": 256.97,
+     "min": 252.74,
+     "max": 265.4,
+     "over_rounds": {
+      "p50": [
+       254.02,
+       258.83
+      ],
+      "p95": [
+       255.61,
+       264.2
+      ],
+      "p99": [
+       255.74,
+       265.16
+      ]
+     }
+    },
+    {
+     "id": "connect.cold.first_app_byte",
+     "unit": "ms",
+     "better": "lower",
+     "n": 25,
+     "p50": 889.15,
+     "p95": 908.88,
+     "p99": 912.53,
+     "min": 884.21,
+     "max": 1032.5,
+     "over_rounds": {
+      "p50": [
+       886.88,
+       901.26
+      ],
+      "p95": [
+       891.53,
+       1003.99
+      ],
+      "p99": [
+       891.67,
+       1026.79
+      ]
+     }
+    },
+    {
+     "id": "connect.warm.ws_open",
+     "unit": "ms",
+     "better": "lower",
+     "n": 100,
+     "p50": 379.02,
+     "p95": 384.55,
+     "p99": 394.12,
+     "min": 377.63,
+     "max": 418.14,
+     "over_rounds": {
+      "p50": [
+       378.94,
+       380.05
+      ],
+      "p95": [
+       380.13,
+       391.59
+      ],
+      "p99": [
+       380.88,
+       411.42
+      ]
+     }
+    },
+    {
+     "id": "connect.warm.plk2_handshake",
+     "unit": "ms",
+     "better": "lower",
+     "n": 100,
+     "p50": 256.29,
+     "p95": 261.87,
+     "p99": 263.23,
+     "min": 252.84,
+     "max": 305.01,
+     "over_rounds": {
+      "p50": [
+       255.9,
+       258.33
+      ],
+      "p95": [
+       257.84,
+       288.12
+      ],
+      "p99": [
+       257.94,
+       301.63
+      ]
+     }
+    },
+    {
+     "id": "connect.warm.first_app_byte",
+     "unit": "ms",
+     "better": "lower",
+     "n": 100,
+     "p50": 891.23,
+     "p95": 911.83,
+     "p99": 914.95,
+     "min": 884.24,
+     "max": 949.65,
+     "over_rounds": {
+      "p50": [
+       890.46,
+       895.47
+      ],
+      "p95": [
+       893.23,
+       944.43
+      ],
+      "p99": [
+       893.58,
+       948.6
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "relay": "rust",
+   "rtt_ms": 250,
+   "scenario": "interactive",
+   "metrics": [
+    {
+     "id": "interactive.idle",
+     "unit": "ms",
+     "better": "lower",
+     "n": 3000,
+     "p50": 254.38,
+     "p95": 268.38,
+     "p99": 295.03,
+     "min": 251.04,
+     "max": 411.21,
+     "over_rounds": {
+      "p50": [
+       253.53,
+       256.67
+      ],
+      "p95": [
+       255.35,
+       283.9
+      ],
+      "p99": [
+       261.79,
+       351.32
+      ]
+     }
+    },
+    {
+     "id": "interactive.under_download",
+     "unit": "ms",
+     "better": "lower",
+     "n": 3000,
+     "p50": 254.08,
+     "p95": 262.5,
+     "p99": 279.62,
+     "min": 251.42,
+     "max": 318.15,
+     "extra": {
+      "load_MBps": 0.38,
+      "p99_over_idle": 0.95
+     },
+     "over_rounds": {
+      "p50": [
+       253.49,
+       256.72
+      ],
+      "p95": [
+       256.86,
+       268.04
+      ],
+      "p99": [
+       268.17,
+       303.46
+      ]
+     }
+    },
+    {
+     "id": "interactive.under_upload",
+     "unit": "ms",
+     "better": "lower",
+     "n": 3000,
+     "p50": 254.14,
+     "p95": 277.04,
+     "p99": 285.75,
+     "min": 250.96,
+     "max": 377.35,
+     "extra": {
+      "load_MBps": 0.38,
+      "p99_over_idle": 0.99
+     },
+     "over_rounds": {
+      "p50": [
+       253.57,
+       256.86
+      ],
+      "p95": [
+       255.66,
+       311.31
+      ],
+      "p99": [
+       260.22,
+       343.14
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "relay": "rust",
+   "rtt_ms": 250,
+   "scenario": "bulk",
+   "metrics": [
+    {
+     "id": "bulk.download",
+     "unit": "MB/s",
+     "better": "higher",
+     "n": 35,
+     "p50": 0.38,
+     "p95": 0.38,
+     "p99": 0.38,
+     "min": 0.37,
+     "max": 0.38,
+     "extra": {
+      "fragment": 16384,
+      "first_transfer_MBps": 0.38,
+      "sustained_MBps": 0.38
+     },
+     "over_rounds": {
+      "p50": [
+       0.38,
+       0.38
+      ],
+      "p95": [
+       0.38,
+       0.38
+      ],
+      "p99": [
+       0.38,
+       0.38
+      ]
+     }
+    },
+    {
+     "id": "bulk.upload",
+     "unit": "MB/s",
+     "better": "higher",
+     "n": 35,
+     "p50": 0.38,
+     "p95": 0.38,
+     "p99": 0.38,
+     "min": 0.37,
+     "max": 0.38,
+     "extra": {
+      "fragment": 16384,
+      "first_transfer_MBps": 0.38,
+      "sustained_MBps": 0.38
+     },
+     "over_rounds": {
+      "p50": [
+       0.38,
+       0.38
+      ],
+      "p95": [
+       0.38,
+       0.38
+      ],
+      "p99": [
+       0.38,
+       0.38
+      ]
+     }
+    }
+   ]
+  }
+ ],
+ "took_s": 5625
+}
