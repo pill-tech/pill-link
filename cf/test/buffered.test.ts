@@ -38,8 +38,9 @@ const relayModule = (await import(new URL("../src/hub_relay.ts", import.meta.url
   CODE: Record<string, number>;
   WINDOW: number;
   OPEN_WINDOW: number;
+  MAX_STREAM_WINDOW: number;
 };
-const { HubRelay, buffered, UNKNOWN_BUFFERED, CODE, WINDOW, OPEN_WINDOW } = relayModule;
+const { HubRelay, buffered, UNKNOWN_BUFFERED, CODE, WINDOW, OPEN_WINDOW, MAX_STREAM_WINDOW } = relayModule;
 
 const WRITE_TIMEOUT_MS = 1_000;
 const IDLE_TIMEOUT_MS = 5_000;
@@ -291,9 +292,9 @@ test("recovery: a device count NaN for 500 ms, then 0, hands the credit back wit
   assert.deepEqual(hub.frames().filter((f) => f.kind === "window"), [], "no credit while the count is unknown");
 
   run(WRITE_TIMEOUT_MS * 3);
-  // What drained, and the window grown fourfold (2 MiB to 8 MiB) on the first grant.
+  // What drained, and the window grown (4 MiB to 8 MiB) on the first grant.
   assert.deepEqual(hub.frames().filter((f) => f.kind === "window"), [
-    { kind: "window", stream: 1, credit: TO_GRANT * dataCost(16 * 1024) + 3 * OPEN_WINDOW },
+    { kind: "window", stream: 1, credit: TO_GRANT * dataCost(16 * 1024) + MAX_STREAM_WINDOW - OPEN_WINDOW },
   ]);
   assert.equal(device.closed, null);
   assert.equal(hub.closed, null);

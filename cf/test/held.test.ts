@@ -37,8 +37,10 @@ const relayModule = (await import(new URL("../src/hub_relay.ts", import.meta.url
   MAX_HUB_BUFFERED: number;
   MAX_HELD_TOTAL: number;
   OPEN_WINDOW: number;
+  BASE_WINDOW: number;
+  WINDOW_GROWTH: number;
 };
-const { HubRelay, MAX_HELD_FROM_DEVICES, MAX_HELD_TO_DEVICES, MAX_QUEUED_PER_STREAM, MAX_HUB_BUFFERED, MAX_HELD_TOTAL, OPEN_WINDOW } =
+const { HubRelay, MAX_HELD_FROM_DEVICES, MAX_HELD_TO_DEVICES, MAX_QUEUED_PER_STREAM, MAX_HUB_BUFFERED, MAX_HELD_TOTAL, OPEN_WINDOW, BASE_WINDOW, WINDOW_GROWTH } =
   relayModule;
 /** The hub's window toward a device on a stream that has not grown (nothing drains here, so none grows). */
 const WINDOW = OPEN_WINDOW;
@@ -209,19 +211,19 @@ test("devices flooding the hub cannot end the hub's streams to other devices", a
   assert.ok(held().from <= MAX_HELD_FROM_DEVICES);
   assert.ok(held().from > MAX_HELD_FROM_DEVICES - 2 * COST, "the device budget is full");
   const innocent = devices[4]!;
-  const size = WINDOW / 4 - dataCost(0);
-  for (let i = 0; i < 4; i++) await fromHub(5, size);
+  const size = WINDOW / 8 - dataCost(0);
+  for (let i = 0; i < 8; i++) await fromHub(5, size);
   assert.equal(innocent.closed, null);
-  assert.equal(innocent.payloads().length, 4);
+  assert.equal(innocent.payloads().length, 8);
   assert.equal(held().to, WINDOW);
 });
 
 test("the hub → device budget is its own: the stream that would pass it closes, device data still queues", async (t) => {
   const streams = MAX_HELD_TO_DEVICES / WINDOW;
   const { devices, held, fromDevice, fromHub } = setup(t, streams + 2);
-  const size = WINDOW / 4 - dataCost(0);
-  // An Open window on each of 14 streams that never drain: exactly the budget.
-  for (let s = 1; s <= streams; s++) for (let i = 0; i < 4; i++) await fromHub(s, size);
+  const size = WINDOW / 8 - dataCost(0);
+  // An Open window on each of 7 streams that never drain: exactly the budget.
+  for (let s = 1; s <= streams; s++) for (let i = 0; i < 8; i++) await fromHub(s, size);
   assert.equal(held().to, MAX_HELD_TO_DEVICES);
   for (const d of devices.slice(0, streams)) assert.equal(d.closed, null);
   // One more byte toward another device is over.
@@ -237,10 +239,10 @@ test("the hub → device budget is its own: the stream that would pass it closes
 
 test("neither budget drifts: every stream closing gives back exactly what it held", async (t) => {
   const { relay, hub, devices, held, fromDevice, fromHub } = setup(t, 4);
-  const size = WINDOW / 4 - dataCost(0);
+  const size = WINDOW / 8 - dataCost(0);
   for (const [i, d] of devices.entries()) {
     for (let k = 0; k < 10; k++) await fromDevice(d);
-    for (let k = 0; k < 2; k++) await fromHub(i + 1, size);
+    for (let k = 0; k < 4; k++) await fromHub(i + 1, size);
   }
   assert.equal(held().from, 40 * COST);
   assert.equal(held().to, 4 * 2 * WINDOW / 4);
@@ -264,10 +266,11 @@ test("8 slow downloaders in full flight (two grown to 8 MiB) and 3 uploaders wit
   const uploaders = 3;
   const { hub, devices, held, fromDevice, fromHub } = setup(t, downloaders + uploaders + 1);
   // Two streams already grew their window to 8 MiB (growth is the hub's to hand out, 12 MiB in all); six are at 2 MiB.
-  for (const d of devices.slice(0, 2)) {
+  for (const [i, d] of devices.entries()) {
     const att = d.deserializeAttachment() as Record<string, unknown>;
-    d.serializeAttachment({ ...att, w: GROWN });
+    d.serializeAttachment({ ...att, w: i < 2 ? GROWN : BASE_WINDOW });
   }
+  assert.equal(2 * (GROWN - BASE_WINDOW), WINDOW_GROWTH, "all the growth there is");
   // Uploaders hold the hub's credit (welcome's window), as a line does.
   for (const d of devices.slice(downloaders, downloaders + uploaders)) {
     const att = d.deserializeAttachment() as Record<string, unknown>;
@@ -276,10 +279,10 @@ test("8 slow downloaders in full flight (two grown to 8 MiB) and 3 uploaders wit
   const frame = 512 * 1024 - dataCost(0); // one 512 KiB frame's cost
   // Every downloader's window, to devices that read nothing.
   for (let s = 1; s <= downloaders; s++) {
-    const window = s <= 2 ? GROWN : OPEN_WINDOW;
+    const window = s <= 2 ? GROWN : BASE_WINDOW;
     for (let i = 0; i < window / (512 * 1024); i++) await fromHub(s, frame);
   }
-  assert.equal(held().to, 2 * GROWN + 6 * OPEN_WINDOW);
+  assert.equal(held().to, 2 * GROWN + 6 * BASE_WINDOW);
   assert.equal(held().to, MAX_HELD_TO_DEVICES, "eight streams in full flight: exactly the budget");
   // Three uploaders, 6 MiB of 512 KiB pieces each (18 MiB), toward a hub whose socket fills at 8 MiB and is never
   // read: the rest waits here, within the 12 MiB device budget (20 MiB in all).

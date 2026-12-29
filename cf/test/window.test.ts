@@ -4,8 +4,9 @@
 //   always before the object could hibernate (its timer keeps it awake until then).
 // - Credit for what drained to a device goes back as the hub's frame is forwarded, not a pump beat later, and no
 //   pump runs while nothing is left in flight.
-// - A stream's hub → device window starts at OPEN_WINDOW and grows fourfold at a grant, up to MAX_STREAM_WINDOW,
-//   within the hub's WINDOW_GROWTH; data past the grown window still ends the stream.
+// - A stream's hub → device window starts at OPEN_WINDOW (as far as the hub's budgets have room over BASE_WINDOW) and
+//   grows up to fourfold at a grant, up to MAX_STREAM_WINDOW, within the hub's WINDOW_GROWTH; data past the grown
+//   window still ends the stream.
 
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
@@ -34,13 +35,15 @@ const relayModule = (await import(new URL("../src/hub_relay.ts", import.meta.url
   CODE: Record<string, number>;
   WINDOW: number;
   OPEN_WINDOW: number;
+  BASE_WINDOW: number;
+  MAX_HELD_TO_DEVICES: number;
   MAX_STREAM_WINDOW: number;
   WINDOW_GROWTH: number;
   MAX_FRAME: number;
   STREAM_IDLE_MS: number;
   PUMP_MAX_MS: number;
 };
-const { HubRelay, CODE, WINDOW, OPEN_WINDOW, MAX_STREAM_WINDOW, WINDOW_GROWTH, MAX_FRAME, STREAM_IDLE_MS, PUMP_MAX_MS } = relayModule;
+const { HubRelay, CODE, WINDOW, OPEN_WINDOW, BASE_WINDOW, MAX_HELD_TO_DEVICES, MAX_STREAM_WINDOW, WINDOW_GROWTH, MAX_FRAME, STREAM_IDLE_MS, PUMP_MAX_MS } = relayModule;
 
 const FLUSH_MS = 2_000;
 const MiB = 1024 * 1024;
@@ -119,14 +122,17 @@ function setup(t: TestContext, streams = 1) {
 }
 
 const FRAG = 512 * 1024;
+/** What a lone stream's window grows by at its first grant: 4 → 8 MiB. */
+const GROWS = MAX_STREAM_WINDOW - OPEN_WINDOW;
 
 test("limits: 512 KiB fragments fit a frame; the Open window holds two; WINDOW keeps a 160 ms leg full", () => {
   assert.ok(MAX_FRAME >= 1 + FRAG + 16);
   assert.ok(MAX_FRAME < MiB, "under Cloudflare's 1 MiB message");
-  assert.ok(OPEN_WINDOW >= 2 * dataCost(MAX_FRAME));
-  // A hub agrees 512 KiB only when two of its sealed frames fit the Open window: 1 MiB would not (2 × 524,433).
+  assert.ok(BASE_WINDOW >= 2 * dataCost(MAX_FRAME));
+  // A hub agrees 512 KiB only when two of its sealed frames fit the window a stream opens with: 1 MiB would not (2 × 524,433).
   assert.ok(2 * dataCost(1 + FRAG + 16) > MiB);
-  assert.equal(OPEN_WINDOW, 2 * MiB);
+  assert.equal(BASE_WINDOW, 2 * MiB);
+  assert.equal(OPEN_WINDOW, 4 * MiB);
   assert.equal(WINDOW, 8 * MiB);
   assert.equal(MAX_STREAM_WINDOW, 8 * MiB);
   assert.equal(WINDOW_GROWTH, 12 * MiB);
@@ -173,8 +179,8 @@ test("credit for what drained goes back with the hub's frame: no pump beat, no p
   const s = setup(t);
   const frames = OPEN_WINDOW / 4 / FRAG;
   for (let i = 0; i < frames; i++) await s.fromHub(1, FRAG);
-  // A quarter of the window drained: granted at once, with the window grown fourfold.
-  assert.deepEqual(s.hub.windows(), [frames * dataCost(FRAG) + 3 * OPEN_WINDOW]);
+  // A quarter of the window drained: granted at once, with the window grown.
+  assert.deepEqual(s.hub.windows(), [frames * dataCost(FRAG) + GROWS]);
   assert.equal(s.internals.pumpTimer, undefined, "nothing in flight: no pump");
 });
 
@@ -188,7 +194,7 @@ test("bytes that have not drained are still handed back by the pump, once they d
   assert.notEqual(s.internals.pumpTimer, undefined, "the pump watches the device socket");
   device.unsent = 0;
   s.tick(10);
-  assert.deepEqual(s.hub.windows(), [2 * dataCost(FRAG) + 3 * OPEN_WINDOW]);
+  assert.deepEqual(s.hub.windows(), [2 * dataCost(FRAG) + GROWS]);
 });
 
 test("a stream's window grows to MAX_STREAM_WINDOW, and data past the grown window still ends it", async (t) => {
@@ -214,8 +220,9 @@ test("windows grow only within the hub's WINDOW_GROWTH, together", async (t) => 
     for (let i = 0; i < OPEN_WINDOW / 4 / FRAG; i++) await s.fromHub(id, FRAG);
   }
   s.tick(FLUSH_MS);
-  const grown = s.devices.map((d) => s.att(d).w! - OPEN_WINDOW);
-  // 12 MiB of growth: the first two streams grow 6 MiB each (2 → 8 MiB), the others none.
+  const grown = s.devices.map((d) => s.att(d).w! - BASE_WINDOW);
+  // 12 MiB past the 2 MiB each has: the first two streams take 6 MiB each (→ 8 MiB). The others, sent nothing yet, gave
+  // up the 2 MiB they opened with for it.
   assert.deepEqual(grown, [6 * MiB, 6 * MiB, 0, 0]);
   assert.equal(grown.reduce((a, b) => a + b, 0), WINDOW_GROWTH);
 });
@@ -227,7 +234,7 @@ test("streams that went idle give their growth back: a later stream grows to 8 M
     for (let i = 0; i < OPEN_WINDOW / 4 / FRAG; i++) await s.fromHub(id, FRAG);
   };
   for (let id = 1; id <= 3; id++) await growOnce(id);
-  const w = () => s.devices.map((d) => (s.att(d).w ?? OPEN_WINDOW) - OPEN_WINDOW);
+  const w = () => s.devices.map((d) => s.att(d).w! - BASE_WINDOW);
   s.flush();
   assert.deepEqual(w(), [6 * MiB, 6 * MiB, 0, 0], "the budget spent first come");
   // Streams 1-3 send nothing for longer than STREAM_IDLE_MS; stream 4 starts moving bytes.
@@ -251,7 +258,7 @@ test("streams that went idle give their growth back: a later stream grows to 8 M
   // The hub held its old 8 MiB; it spent `fits` frames and got `back`: what it holds now is exactly the window the
   // relay counts (moving again, it grew back within the budget). Without the withholding it would hold 6 MiB more.
   assert.equal(MAX_STREAM_WINDOW - fits * dataCost(FRAG) + back, now.w);
-  const grown = s.devices.map((d) => (s.att(d).w ?? OPEN_WINDOW) - OPEN_WINDOW).reduce((x, y) => x + y, 0);
+  const grown = s.devices.map((d) => s.att(d).w! - BASE_WINDOW).reduce((x, y) => x + y, 0);
   assert.ok(grown <= WINDOW_GROWTH, `${grown} grown in all`);
 });
 
@@ -269,5 +276,58 @@ test("a pump waiting on a slow device sees its last bytes drain within PUMP_MAX_
   s.tick(PUMP_MAX_MS);
   assert.equal(s.internals.pumpTimer, undefined, "seen within one slowest beat, and stopped");
   assert.equal(s.internals.flushTimer, undefined, "written at once: no timer left keeping the object up");
-  assert.deepEqual(s.hub.windows(), [2 * dataCost(FRAG) + 3 * OPEN_WINDOW]);
+  assert.deepEqual(s.hub.windows(), [2 * dataCost(FRAG) + GROWS]);
+});
+
+test("a tunnel left idle for a while moves a full burst at once: the window it opened with is its own again", async (t) => {
+  const s = setup(t, 2);
+  s.tick(STREAM_IDLE_MS + 1);
+  // Stream 2's first grants look for idle growth: stream 1's opening credit goes back to the budget.
+  for (let i = 0; i < OPEN_WINDOW / 4 / FRAG; i++) await s.fromHub(2, FRAG);
+  s.flush();
+  assert.equal(s.att(s.devices[0]!).w, BASE_WINDOW);
+  assert.equal(s.att(s.devices[0]!).sh, OPEN_WINDOW - BASE_WINDOW);
+  const before = s.hub.windows().length;
+  await s.fromHub(1, FRAG);
+  s.flush();
+  const one = s.att(s.devices[0]!);
+  assert.equal(one.w, MAX_STREAM_WINDOW, "there is room: it takes it back, and grows");
+  assert.equal(one.sh, 0);
+  assert.deepEqual(s.hub.windows().slice(before), [dataCost(FRAG) + GROWS], "nothing is withheld");
+});
+
+type Opened = { fetch(request: Request): Promise<unknown> };
+
+/** Opens `n` tunnels, each from its own address, on a relay with one hub: the windows their Open frames gave. */
+async function openTunnels(t: TestContext, n: number) {
+  const s = setup(t, 0);
+  Object.assign(globalThis, {
+    WebSocketPair: class {
+      0 = new FakeSocket([], null);
+      1 = new FakeSocket([], null);
+    },
+    Response: class {},
+  });
+  const relay = s.relay as unknown as Opened;
+  const windows: number[] = [];
+  for (let i = 0; i < n; i++) {
+    await relay.fetch(new Request("https://do/v1/tunnel/hub", { headers: { "CF-Connecting-IP": `192.0.2.${i + 1}` } }));
+    const open = s.hub.frames().filter((f) => f.kind === "open").at(-1)!;
+    windows.push(open.window);
+  }
+  return { ...s, windows, sum: () => windows.reduce((a, b) => a + b, 0) };
+}
+
+test("tunnels open with 4 MiB while the hub's budgets have room, never under 2 MiB, and never past what may be held in all", async (t) => {
+  const node = globalThis.Response;
+  try {
+    const s = await openTunnels(t, 14);
+    assert.deepEqual(s.windows.slice(0, 6), Array(6).fill(OPEN_WINDOW), "six take all the growth there is");
+    assert.equal(6 * (OPEN_WINDOW - BASE_WINDOW), WINDOW_GROWTH);
+    assert.deepEqual(s.windows.slice(6), Array(8).fill(BASE_WINDOW));
+    // Eight in full flight at once fit, as the budget promises.
+    assert.equal(s.windows.slice(0, 8).reduce((a, b) => a + b, 0), MAX_HELD_TO_DEVICES);
+  } finally {
+    globalThis.Response = node;
+  }
 });

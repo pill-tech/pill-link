@@ -10,12 +10,14 @@
 // PILL_LINK_LIVE_SLOW=1 adds the slower tests (idle hub, hibernation round trip).
 
 import assert from "node:assert/strict";
+import { request } from "node:http";
 import { test } from "node:test";
 
 import { PillLinkTunnel } from "../../web/src/tunnel.ts";
 import { decodeHubKey, hubIdFromKeyBytes } from "../src/auth.ts";
 import { dataCost } from "../src/frame.ts";
-import { type Peer, RawWebSocket, newHubKeys, rawDevice, rawHub, wsBase } from "./peers.ts";
+import { REGION_HEADER, isValidRegion } from "../src/region.ts";
+import { Peer, RawWebSocket, newHubKeys, rawDevice, rawHub, wsBase } from "./peers.ts";
 
 const relay = process.env.PILL_LINK_LIVE_RELAY ?? "";
 const hubKey = process.env.PILL_LINK_LIVE_HUB_KEY ?? "";
@@ -25,7 +27,7 @@ const text = new TextDecoder();
 /** Device → hub credit per stream (`welcome`'s window). */
 const WINDOW = 8 * 1024 * 1024;
 /** The hub's credit toward a device when a stream opens (its Open frame), and the most it grows to. */
-const OPEN_WINDOW = 2 * 1024 * 1024;
+const OPEN_WINDOW = 4 * 1024 * 1024;
 const MAX_STREAM_WINDOW = 8 * 1024 * 1024;
 /** The largest Data payload (`welcome`'s max_frame): a sealed 512 KiB fragment with room to spare. */
 const MAX_FRAME = 512 * 1024 + 64;
@@ -226,17 +228,80 @@ test("a hub proves its key and is welcomed with the relay's limits", live, async
   assert.equal(challenge.t, "challenge");
   assert.equal(challenge.v, 1);
   assert.equal(typeof challenge.ts, "number");
+  // Where the relay placed it: whatever the local runtime says of this machine.
+  assert.ok(isValidRegion(answer?.region), JSON.stringify(answer));
   assert.deepEqual(answer, {
     t: "welcome",
     v: 1,
     hub_id: keys.hubId,
     replaced: false,
+    region: answer.region,
     limits: { max_frame: MAX_FRAME, window: WINDOW, max_streams: MAX_STREAMS, ping_interval_ms: PING_MS, idle_timeout_ms: IDLE_MS },
   });
   const status = await fetch(`${relay}/v1/hub/${keys.hubId}/status`);
   assert.deepEqual(await status.json(), { online: true });
   hub.ws.close(1000);
   await hub.closed;
+});
+
+/** The region a tunnel's upgrade names (a WebSocket API shows none of its headers), and what its status says. */
+async function regionsOf(hubId: string, query = ""): Promise<{ tunnel: string | undefined; status: string | null; online: unknown }> {
+  const target = new URL(`${relay}/v1/tunnel/${hubId}${query}`);
+  const tunnel = await new Promise<string | undefined>((resolve, reject) => {
+    const upgrade = request(target, {
+      headers: { Connection: "Upgrade", Upgrade: "websocket", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": "AAAAAAAAAAAAAAAAAAAAAA==" },
+    });
+    upgrade.on("upgrade", (response, socket) => {
+      socket.destroy();
+      resolve(response.headers[REGION_HEADER.toLowerCase()] as string | undefined);
+    });
+    upgrade.on("response", (response) => reject(new Error(`no upgrade: ${response.statusCode}`)));
+    upgrade.on("error", reject);
+    upgrade.end();
+  });
+  const status = await fetch(`${relay}/v1/hub/${hubId}/status${query}`);
+  return { tunnel, status: status.headers.get(REGION_HEADER), online: ((await status.json()) as { online?: unknown }).online };
+}
+
+test("a hub is placed in its region, reached with a right, wrong or no ?r=, and served from one region when it moves", live, async () => {
+  const keys = await newHubKeys();
+  const first = await rawHub(relay, keys, { query: "?r=me" });
+  assert.equal(first.answer?.region, "me");
+  /** Its directory is told just after its welcome. */
+  const until = async (region: string) => {
+    for (let i = 0; i < 50; i++) {
+      if ((await fetch(`${relay}/v1/hub/${keys.hubId}/status`)).headers.get(REGION_HEADER) === region) return;
+      await sleep(100);
+    }
+    assert.fail(`the directory never said ${region}`);
+  };
+  await until("me");
+  for (const query of ["", "?r=me", "?r=weur", "?r=nowhere"]) {
+    assert.deepEqual(await regionsOf(keys.hubId, query), { tunnel: "me", status: "me", online: true }, query);
+  }
+  const device = await rawDevice(relay, keys.hubId);
+  const next = await rawHub(relay, keys, { query: "?r=weur" });
+  assert.equal(next.answer?.region, "weur");
+  // The connection it left behind goes, told why, and takes its tunnel with it.
+  assert.equal((await first.hub.closed).code, 4013);
+  assert.equal((await device.closed).code, 4012);
+  await until("weur");
+  for (const query of ["", "?r=me", "?r=weur"]) {
+    assert.deepEqual(await regionsOf(keys.hubId, query), { tunnel: "weur", status: "weur", online: true }, query);
+  }
+  // Bytes pass, both ways, through a stale ?r=.
+  const stale = new Peer(`${wsBase(relay)}/v1/tunnel/${keys.hubId}?r=me`);
+  await stale.opened;
+  stale.send(Uint8Array.of(1, 2, 3));
+  let frame = await next.hub.nextFrame();
+  while (frame && frame.kind !== "data") frame = await next.hub.nextFrame();
+  assert.ok(frame?.kind === "data");
+  assert.deepEqual([...frame.payload], [1, 2, 3]);
+  next.hub.sendFrame({ kind: "data", stream: frame.stream, payload: Uint8Array.of(4, 5) });
+  assert.deepEqual(await stale.next(), Uint8Array.of(4, 5));
+  next.hub.ws.close(1000);
+  assert.equal((await stale.closed).code, 4012);
+  assert.deepEqual(await regionsOf(keys.hubId, "?r=weur"), { tunnel: undefined, status: null, online: false });
 });
 
 test("wrong keys, origins and clocks are refused with 4001", live, async () => {
@@ -781,9 +846,16 @@ test("an open tunnel survives a long quiet spell: data both ways and credit afte
   const open = await hub.nextFrame();
   assert.ok(open?.kind === "open");
   const stream = open.stream;
-  device.send(Uint8Array.of(1));
-  const first = await hub.nextFrame();
-  assert.ok(first?.kind === "data" && first.payload[0] === 1);
+  // All but one large frame of the device's credit is spent, and half of what makes the relay hand the hub's back.
+  const large = 512 * 1024;
+  const spent = Math.floor(WINDOW / dataCost(large));
+  for (let i = 0; i < spent; i++) device.send(new Uint8Array(large).fill(1));
+  for (let i = 0; i < spent; i++) {
+    const frame = await hub.nextFrame();
+    assert.ok(frame?.kind === "data" && frame.payload.length === large, `frame ${i}`);
+  }
+  hub.sendFrame({ kind: "data", stream, payload: new Uint8Array(large).fill(7) });
+  assert.equal(((await device.next()) as Uint8Array).length, large);
   // Quiet for longer than a Durable Object stays awake without events
   // (~10 s): on Cloudflare the object hibernates here, and everything the
   // stream needs comes back from its attachments.
@@ -793,18 +865,20 @@ test("an open tunnel survives a long quiet spell: data both ways and credit afte
     const frame = await hub.nextFrame();
     assert.ok(frame?.kind === "data" && frame.stream === stream && frame.payload[0] === i + 2, `frame ${i}`);
   }
-  // Credit carried across: one frame of cost 129 and four of 16,128 were
-  // spent (895 left of 65,536), so a fifth waits until the hub grants.
-  device.send(new Uint8Array(16_000).fill(9));
+  // Credit carried across: what is left covers no other large frame, so one waits until the hub grants.
+  assert.ok(WINDOW - spent * dataCost(large) - 4 * dataCost(16_000) < dataCost(large));
+  device.send(new Uint8Array(large).fill(9));
   assert.equal(await hub.nextFrame(800), null);
-  hub.sendFrame({ kind: "window", stream, credit: dataCost(16_000) });
-  const fourth = await hub.nextFrame();
-  assert.ok(fourth?.kind === "data" && fourth.payload[0] === 9);
-  // And the other way, with the hub's credit handed back as it drains.
-  for (let i = 0; i < 2; i++) hub.sendFrame({ kind: "data", stream, payload: new Uint8Array(17_000).fill(7) });
-  for (let i = 0; i < 2; i++) assert.equal(((await device.next()) as Uint8Array).length, 17_000);
+  hub.sendFrame({ kind: "window", stream, credit: dataCost(large) });
+  const waited = await hub.nextFrame();
+  assert.ok(waited?.kind === "data" && waited.payload[0] === 9);
+  // And the other way: a quarter of the Open window has drained only with what did before the quiet.
+  assert.ok(dataCost(large) < OPEN_WINDOW / 4 && 2 * dataCost(large) >= OPEN_WINDOW / 4);
+  hub.sendFrame({ kind: "data", stream, payload: new Uint8Array(large).fill(7) });
+  assert.equal(((await device.next()) as Uint8Array).length, large);
   const grant = await hub.nextFrame();
-  assert.ok(grant?.kind === "window" && grant.stream === stream && grant.credit === 2 * dataCost(17_000), JSON.stringify(grant));
+  assert.ok(grant?.kind === "window" && grant.stream === stream, `expected a grant, got ${grant?.kind}`);
+  assert.equal(grant.credit, 2 * dataCost(large) + MAX_STREAM_WINDOW - OPEN_WINDOW);
   device.ws.close(1000);
   hub.ws.close(1000);
 });

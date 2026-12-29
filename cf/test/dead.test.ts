@@ -158,6 +158,10 @@ function setup(
     mark(ws: FakeSocket, att: unknown): void;
     save(ws: FakeSocket, att: unknown): void;
   };
+  /** Sockets put here past acceptWebSocket: the object looks them up afresh, as after a hibernation. */
+  const added = () => {
+    (relay as unknown as { sockets: unknown }).sockets = null;
+  };
   const hubAtt = (s: "pending" | "authed", extra: Record<string, unknown> = {}) => ({
     r: "hub", s, id: "hub", o: "http://relay.test", ip: "ip", ch: "", at: now, sp: s === "authed", ns: 9, hd: now, pr: 0,
     ...extra,
@@ -165,6 +169,7 @@ function setup(
   const addHub = (s: "pending" | "authed", extra: Record<string, unknown> = {}) => {
     const ws = new FakeSocket(["hub"], hubAtt(s, extra));
     sockets.push(ws);
+    added();
     return ws;
   };
   /** A device tunnel; `extra` adds to its attachment (`{ sd: 1 }`: an established stream). */
@@ -173,6 +178,7 @@ function setup(
       r: "dev", s: "open", id, cr: 8 * 1024 * 1024, ow: 0, dr: 0, ip: "ip", at: now, ...extra,
     });
     sockets.push(ws);
+    added();
     return ws;
   };
   /** Lets the pump's teardown (out of its timer, awaiting storage) finish. */
@@ -651,8 +657,8 @@ test("a stream becomes established at its first grant, kept on its attachment; i
   const s = setup(t);
   const hub = s.addHub("authed");
   const device = s.addDevice(1);
-  // A quarter window drains at once: the hub gets its grant, and the stream is established for good.
-  await s.relay.webSocketMessage(hub, hubData(1, SHED_MIN_HUB_BYTES));
+  // A quarter of its 4 MiB window drains at once: the hub gets its grant, and the stream is established for good.
+  for (let i = 0; i < 2; i++) await s.relay.webSocketMessage(hub, hubData(1, SHED_MIN_HUB_BYTES));
   assert.equal(hub.frames().filter((f) => f.kind === "window").length, 1);
   assert.equal((device.deserializeAttachment() as { sd?: number }).sd, 1);
   await s.relay.webSocketMessage(hub, closeFrame(1));

@@ -1,11 +1,14 @@
 // The Worker's own routes: GET /pair/{hub_id} behind PAIR_LIMITER (per
 // address, before the id check, the metrics point and the redirect), the
-// limiters failing open, and HSTS with includeSubDomains over HTTPS.
+// limiters failing open, and HSTS with includeSubDomains over HTTPS. Then
+// where a hub's object lives, and how callers find it (test/region.test.ts).
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { test } from "node:test";
+
+import "./region.test.ts";
 
 registerHooks({
   resolve(specifier, context, next) {

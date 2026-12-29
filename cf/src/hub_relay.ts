@@ -1,5 +1,9 @@
-// HubRelay: one Durable Object per hub_id, holding the hub's connection and
-// every device tunnel to it, on the WebSocket Hibernation API.
+// HubRelay: the Durable Object holding a hub's connection and every device
+// tunnel to it, on the WebSocket Hibernation API. A hub's is named for the
+// region it dials from (`<region>:<hub_id>`, src/region.ts); the one named by
+// the hub id alone is its directory, which keeps only that region ("the
+// directory", below). It held the connection itself before regions, and still
+// does for a hub that comes through a Worker from then.
 //
 // Protocol v1 (docs/protocol.md), with the Rust relay's semantics. What
 // differs, and why, is in cf/README.md ("Differences from the Rust relay").
@@ -10,11 +14,12 @@
 // answered by Cloudflare's edge without waking this object, and browsers'
 // text "ping" is answered by setWebSocketAutoResponse. Alarms are one-shot:
 // a hub's auth timeout, a liveness probe of a hub that has been quiet when a
-// tunnel opens or its status is asked, and the expiry of its takeover
-// bucket. The one timer (the pump) runs only while bytes are in flight:
-// written to a socket and not yet drained (`bufferedAmount`), or waiting for
-// the hub's credit. Another runs only while a socket this relay closed has
-// not answered its close. An authenticated hub with idle tunnels costs nothing.
+// tunnel opens or its status is asked, the expiry of its takeover bucket, and
+// another try at a directory that could not be told where the hub is. The one
+// timer (the pump) runs only while bytes are in flight: written to a socket
+// and not yet drained (`bufferedAmount`), or waiting for the hub's credit.
+// Another runs only while a socket this relay closed has not answered its
+// close. An authenticated hub with idle tunnels costs nothing.
 //
 // Backpressure, as the Rust relay. Hub → device: the hub's credit comes back
 // only as its bytes leave the device socket's buffer, so the hub never has
@@ -120,6 +125,8 @@ import {
   sanitizeReason,
   sendable,
 } from "./frame.ts";
+import { canonicalStub, regionalStub } from "./locate.ts";
+import { isValidRegion, OFFLINE_HEADER, type Region, REGION_HEADER } from "./region.ts";
 import {
   COUNTRY_HEADER,
   HEARTBEAT_INTERVAL_MS,
@@ -239,22 +246,29 @@ export const MAX_FRAME = 512 * 1024 + 64;
  */
 export const WINDOW = 8 * 1024 * 1024;
 /**
- * The hub's credit toward a device when a stream opens (the Open frame's window). Room for two of the largest frames:
- * a hub agrees a fragment only when two of its sealed frames fit this window (`relay_fragment` in
+ * The least hub → device window a stream has, however many share the hub's budget. Room for two of the largest frames:
+ * a hub agrees a fragment only when two of its sealed frames fit the window its stream opens with (`relay_fragment` in
  * crates/client/src/hub.rs: 2 × 524,433 > 1 MiB), so 512 KiB fragments need 2 MiB here.
  */
-export const OPEN_WINDOW = 2 * 1024 * 1024;
+export const BASE_WINDOW = 2 * 1024 * 1024;
+/**
+ * The hub's credit toward a device when a stream opens (the Open frame's window), so a first burst moves 4 MiB before
+ * any grant. What it has over BASE_WINDOW is growth it starts with, from the same budgets (`openWindow`): a stream
+ * opened while they are spent opens with less, never under BASE_WINDOW.
+ */
+export const OPEN_WINDOW = 4 * 1024 * 1024;
 /**
  * The most a stream's hub → device window grows to while bytes drain to its device: each grant handed back quadruples
- * it at most (2 → 8 MiB), within WINDOW_GROWTH per hub. A hub takes Window credit past its Open window (it only caps
- * its sum).
+ * it at most (2 or 4 → 8 MiB), within WINDOW_GROWTH per hub. A hub takes Window credit past its Open window (it only
+ * caps its sum).
  */
 export const MAX_STREAM_WINDOW = 8 * 1024 * 1024;
 /**
- * What the streams that move bytes may have grown past OPEN_WINDOW, together, per hub (two streams in full). A stream
- * that has sent its device nothing for STREAM_IDLE_MS gives its growth back to it, and its window shrinks back to
- * OPEN_WINDOW as its next grants withhold the excess (the hub may still hold that credit: what it sends with it is
- * still taken).
+ * What the streams that move bytes may have past BASE_WINDOW, together, per hub (two streams in full). A stream that
+ * has sent its device nothing for STREAM_IDLE_MS gives its growth back to it, and so does one that never has, when
+ * another needs it (a tunnel anyone opened and left holds none back). Its window shrinks back to BASE_WINDOW as its
+ * next grants withhold the excess (the hub may still hold that credit: what it sends with it is still taken), unless
+ * there is room for it again by then.
  */
 export const WINDOW_GROWTH = 12 * 1024 * 1024;
 /** How long a stream may send its device nothing before its window's growth goes back to the hub's budget. */
@@ -326,10 +340,10 @@ export const SHED_COOLDOWN_MS = 120_000;
 const SHED_KEY = "shed";
 /**
  * What the hub must have sent a device (drained, or still in flight to it) before that device's socket may reset the
- * object: a quarter of the Open window, the first grant. Anyone who knows a hub id can open a tunnel, so a tunnel that
+ * object: a quarter of the least window, its first grant. Anyone who knows a hub id can open a tunnel, so a tunnel that
  * never carried a real transfer must never be able to drop the hub by leaving a close unanswered.
  */
-export const SHED_MIN_HUB_BYTES = OPEN_WINDOW / 4;
+export const SHED_MIN_HUB_BYTES = BASE_WINDOW / 4;
 
 /** How long a hub has to answer its challenge. */
 export const AUTH_TIMEOUT_MS = 10_000;
@@ -356,12 +370,12 @@ export const MAX_QUEUED_PER_STREAM = 8 * 1024 * 1024;
  */
 export const MAX_HELD_FROM_DEVICES = 12 * 1024 * 1024;
 /**
- * Hub → device: every stream's Open window and all the growth any may have had (WINDOW_GROWTH) fit 8 streams sending
- * at once, all in full (two of them grown to MAX_STREAM_WINDOW: 2 × 8 + 6 × 2 = 28 MiB), or 14 that have not grown;
- * past that, only a hub with more streams in full flight is refused. Growth an idle stream gave
- * back (`sh`) may still be spent by the hub while another stream grows into it, so for a moment a hub may hold more
- * than WINDOW_GROWTH grown in flight: this is then a cap on memory, not a promise (the frame past it ends its stream
- * with 4029, "relay buffer full").
+ * Hub → device: every stream's BASE_WINDOW and all the growth any may have (WINDOW_GROWTH, what they open with over
+ * BASE_WINDOW included) fit 8 streams sending at once, all in full (two of them grown to MAX_STREAM_WINDOW: 2 × 8 +
+ * 6 × 2 = 28 MiB); past that, only a hub with more streams in full flight, none of it drained, is refused. Growth an
+ * idle stream gave back (`sh`) may still be spent by the hub while another stream grows into it, so for a moment a hub
+ * may hold more than WINDOW_GROWTH grown in flight: this is then a cap on memory, not a promise (the frame past it ends
+ * its stream with 4029, "relay buffer full").
  *
  * The three budgets (this, MAX_HELD_FROM_DEVICES, MAX_HUB_BUFFERED) are a memory ceiling: bytes written to a socket
  * and not yet sent count toward the object's 128 MiB isolate (workerd#8477), so together they stay within 48 MiB
@@ -398,8 +412,14 @@ const FLUSH_MS = 2_000;
  * The pump's fastest and slowest beat while bytes are in flight. The slowest is also how late it may see the last of
  * them drain, and so how long its timer (which keeps the object from hibernating, and billed) may outlive them.
  */
-export const PUMP_MIN_MS = 5;
+export const PUMP_MIN_MS = 2;
 export const PUMP_MAX_MS = 64;
+
+/** Where a hub's directory keeps its region ({@link RegionRecord}), in its storage. */
+export const REGION_KEY = "region";
+/** After a directory (or the region a hub left) could not be told of a hub's move, how long until the next try. */
+export const PUBLISH_RETRY_MS = 10_000;
+const REPLACED_REASON = "replaced by a newer connection of this hub";
 
 /** A token bucket: `burst` at once, then one every `everyMs`. */
 export class Bucket {
@@ -501,6 +521,14 @@ type HubAttachment = {
   /** When the hub was last heard (any message), and when a probe Ping was sent (0: none). */
   hd: number;
   pr: number;
+  /** The region it was placed in, by the Worker. Absent: this is the object named by the hub id alone. */
+  rg?: Region;
+  /** When it authenticated: of two connections of a hub in different regions, the later one stands. */
+  aa?: number;
+  /** When to try again to tell where it is (the directory, or the region it left). Absent: everyone is told. */
+  pu?: number;
+  /** The region it left, whose object has yet to be told; the directory already knows. */
+  pv?: Region;
   // Metrics only (src/metrics.ts), set only while metrics are on; counts and
   // times, never contents.
   /** The country Cloudflare gave the connect request (ISO 3166-1 alpha-2). */
@@ -534,7 +562,7 @@ type DeviceAttachment = {
   la?: number;
   /**
    * Window given back while the hub may still hold its credit (the stream went idle grown): data within it is still
-   * taken, and grants withhold it until it is paid off.
+   * taken, and grants take it back into the window, or withhold it until it is paid off (`handBack`).
    */
   sh?: number;
   /** Set once the hub's bytes first drained to this device for a grant: an established stream (never cleared). */
@@ -578,6 +606,29 @@ function windowOf(att: DeviceAttachment): number {
  */
 export function isEstablishedDevice(att: DeviceAttachment, inflightBytes = 0): boolean {
   return att.sd === 1 || att.dr + inflightBytes >= SHED_MIN_HUB_BYTES;
+}
+
+/**
+ * All a hub's directory stores: the region of the hub's last connection to prove its key, how many times that changed,
+ * and when that connection did. Never an address, a token, a URL or anything a hub or device sent.
+ */
+export interface RegionRecord {
+  region: Region;
+  rev: number;
+  updatedAt: number;
+}
+
+function asRegionRecord(value: unknown): RegionRecord | null {
+  if (typeof value !== "object" || value === null) return null;
+  const { region, rev, updatedAt } = value as Partial<Record<keyof RegionRecord, unknown>>;
+  if (!isValidRegion(region)) return null;
+  const count = (n: unknown) => (typeof n === "number" && Number.isFinite(n) && n >= 0 ? n : 0);
+  return { region, rev: count(rev), updatedAt: count(updatedAt) };
+}
+
+/** When the hub of `att` authenticated (before that was kept: when it connected). */
+function authedAt(att: HubAttachment): number {
+  return att.aa ?? att.at;
 }
 
 /** What one stream has in flight, in memory: only while the pump runs, so never across hibernation. */
@@ -749,6 +800,12 @@ function safeSend(ws: WebSocket, data: string | Uint8Array): boolean {
   }
 }
 
+/** Marks an answer "no hub is connected here", for the Worker to ask another region: nothing of the request reached one. */
+function noHub(answer: Response): Response {
+  answer.headers.set(OFFLINE_HEADER, "1");
+  return answer;
+}
+
 /** What `buffered` answers for a socket whose unsent bytes cannot be known: full. */
 export const UNKNOWN_BUFFERED = Number.POSITIVE_INFINITY;
 
@@ -807,6 +864,17 @@ export class HubRelay extends DurableObject<Env> {
    * within FLUSH_MS; every other change is written at once (`save`). Lost to hibernation, read back from the sockets.
    */
   private readonly atts = new WeakMap<WebSocket, Attachment>();
+  /**
+   * The authenticated hub's socket and every open device's, by stream id: what each frame looks up, instead of a scan
+   * of the object's sockets. Read once from the sockets and their attachments after a hibernation (`index`; null: not
+   * yet), then kept as sockets are accepted, authenticated and ended. An entry is only where to look: `hub` and
+   * `device` still check its attachment.
+   */
+  private sockets: { hub: WebSocket | null; devices: Map<number, WebSocket> } | null = null;
+  /** The directory's: when the newest connection it was told of authenticated, its region changed or not. */
+  private newestClaim = 0;
+  /** Hubs whose region is being told right now (`publishRegion`): one try at a time. */
+  private readonly publishing = new WeakSet<WebSocket>();
   private readonly dirty = new Set<WebSocket>();
   private flushTimer: ReturnType<typeof setTimeout> | undefined;
   /**
@@ -924,13 +992,21 @@ export class HubRelay extends DurableObject<Env> {
       return answer;
     }
     // Whether the hub is connected, for a push it signed (src/push.ts): nothing is probed, stored or kept.
-    if (path.endsWith("/connected")) return Response.json({ connected: this.hub() !== null });
+    if (path.endsWith("/connected")) {
+      const connected = this.hub() !== null;
+      const answer = Response.json({ connected });
+      return connected ? answer : noHub(answer);
+    }
     if (path.endsWith("/status")) {
       const hub = this.hub();
       if (hub) await this.probeIfQuiet(hub.ws, hub.att);
       this.maybeHeartbeat();
-      return Response.json({ online: hub !== null });
+      const answer = Response.json({ online: hub !== null });
+      return hub ? answer : noHub(answer);
     }
+    // Between the hub's own objects and from the Worker's lookup only: the Worker routes no caller to either.
+    if (path.endsWith("/region")) return request.method === "PUT" ? await this.recordRegion(request) : await this.recordedRegion();
+    if (path.endsWith("/evict")) return await this.evictHub(request);
     return new Response("not found\n", { status: 404 });
   }
 
@@ -965,6 +1041,9 @@ export class HubRelay extends DurableObject<Env> {
       hd: now,
       pr: 0,
     };
+    // The Worker's, which sets it on every connect: never the caller's.
+    const region = request.headers.get(REGION_HEADER);
+    if (isValidRegion(region)) att.rg = region;
     if (new URL(request.url).searchParams.get("cards") === "1") att.cd = true;
     if (takesDownloads(new URL(request.url).search)) att.dn = 1;
     if (takesMcp(new URL(request.url).search)) att.mc = 1;
@@ -997,7 +1076,7 @@ export class HubRelay extends DurableObject<Env> {
       return new Response(null, { status: 101, webSocket: client });
     };
     const hub = this.hub();
-    if (!hub) return refuse(CODE.HUB_OFFLINE, "hub offline");
+    if (!hub) return noHub(refuse(CODE.HUB_OFFLINE, "hub offline"));
     const now = Date.now();
     const tiers = requestAddressTiers(request);
     const ip = tiers[0]?.key ?? "unknown";
@@ -1031,18 +1110,21 @@ export class HubRelay extends DurableObject<Env> {
     const hubAtt = evict ? ((this.att(hub.ws) as HubAttachment | null) ?? hub.att) : hub.att;
     const id = this.nextStreamId(hub.ws, hubAtt);
 
+    const window = this.openWindow(now);
     this.ctx.acceptWebSocket(server, [TAG_DEVICE, streamTag(id)]);
-    const devAtt: DeviceAttachment = { r: "dev", s: "open", id, cr: WINDOW, ow: 0, dr: 0, w: OPEN_WINDOW, ip, at: now };
+    const devAtt: DeviceAttachment = { r: "dev", s: "open", id, cr: WINDOW, ow: 0, dr: 0, w: window, ip, at: now };
     if (this.metrics) Object.assign(devAtt, { mo: now, mf: 0, mb: 0, hf: 0, hb: 0 });
     this.save(server, devAtt);
-    safeSend(hub.ws, encode({ kind: "open", stream: id, window: OPEN_WINDOW }));
+    this.index().devices.set(id, server);
+    safeSend(hub.ws, encode({ kind: "open", stream: id, window }));
     if (this.metrics) {
       this.hubId = hubAtt.id;
       const country = cleanCountry(request.headers.get(COUNTRY_HEADER));
       this.quietly(() => this.emit("tunnel_open", { activeClients: open.length + (evict ? 0 : 1), country }, hubAtt));
     }
-    // A hub that went quiet may be gone without a close: ask it.
-    await this.probeIfQuiet(hub.ws, hubAtt);
+    // A hub that went quiet may be gone without a close: ask it. The Ping goes now; the device's upgrade never waits
+    // for the alarm behind it to reach storage.
+    this.untilDone(this.probeIfQuiet(hub.ws, hubAtt));
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -1073,22 +1155,43 @@ export class HubRelay extends DurableObject<Env> {
 
   // ------------------------------------------------------------ lookups
 
-  /** The authenticated hub, if one is connected. */
-  private hub(): { ws: WebSocket; att: HubAttachment } | null {
+  /** Where the hub's and the devices' sockets are (`sockets`), read from the object's own once after a hibernation. */
+  private index(): { hub: WebSocket | null; devices: Map<number, WebSocket> } {
+    if (this.sockets) return this.sockets;
+    const found = { hub: null as WebSocket | null, devices: new Map<number, WebSocket>() };
     for (const ws of this.ctx.getWebSockets(TAG_HUB)) {
       const att = this.att(ws);
-      if (att?.r === "hub" && att.s === "authed") return { ws, att };
+      if (att?.r === "hub" && att.s === "authed") found.hub ??= ws;
     }
-    return null;
+    for (const ws of this.ctx.getWebSockets(TAG_DEVICE)) {
+      const att = this.att(ws);
+      if (att?.r === "dev" && att.s === "open") found.devices.set(att.id, ws);
+    }
+    return (this.sockets = found);
+  }
+
+  /** `ws` is done: no longer looked up. */
+  private unindex(ws: WebSocket, att: Attachment): void {
+    if (!this.sockets) return;
+    if (att.r === "hub") {
+      if (this.sockets.hub === ws) this.sockets.hub = null;
+    } else if (this.sockets.devices.get(att.id) === ws) this.sockets.devices.delete(att.id);
+  }
+
+  /** The authenticated hub, if one is connected. */
+  private hub(): { ws: WebSocket; att: HubAttachment } | null {
+    const ws = this.index().hub;
+    if (!ws) return null;
+    const att = this.att(ws);
+    return att?.r === "hub" && att.s === "authed" ? { ws, att } : null;
   }
 
   /** The open device socket of stream `id`. */
   private device(id: number): { ws: WebSocket; att: DeviceAttachment } | null {
-    for (const ws of this.ctx.getWebSockets(streamTag(id))) {
-      const att = this.att(ws);
-      if (att?.r === "dev" && att.s === "open" && att.id === id) return { ws, att };
-    }
-    return null;
+    const ws = this.index().devices.get(id);
+    if (!ws) return null;
+    const att = this.att(ws);
+    return att?.r === "dev" && att.s === "open" && att.id === id ? { ws, att } : null;
   }
 
   private flow(stream: number, now: number): Flow {
@@ -1116,7 +1219,8 @@ export class HubRelay extends DurableObject<Env> {
    * that vanished without closing would look online until the edge gives up
    * its TCP connection. When a tunnel opens or the hub's status is asked and
    * the hub has said nothing for a ping interval, it is sent a Ping frame
-   * (every hub answers Pong) and has PROBE_TIMEOUT_MS to say anything.
+   * (every hub answers Pong) and has PROBE_TIMEOUT_MS to say anything. The Ping is sent before anything is awaited, so
+   * a caller need not wait for the alarm.
    */
   private async probeIfQuiet(ws: WebSocket, att: HubAttachment): Promise<void> {
     const now = Date.now();
@@ -1125,7 +1229,8 @@ export class HubRelay extends DurableObject<Env> {
     this.save(ws, att);
     safeSend(ws, encode({ kind: "ping", nonce: randomBytes(8) }));
     try {
-      await this.armAlarm(now + PROBE_TIMEOUT_MS);
+      // Unconfirmed: nothing sent meanwhile (a device's upgrade, frames) is held back until the alarm is on disk.
+      await this.armAlarm(now + PROBE_TIMEOUT_MS, { allowUnconfirmed: true });
     } catch {
       // Storage failed, so no alarm times this probe out. Unmark it, so the
       // next tunnel or status check probes again, and let the caller answer
@@ -1143,15 +1248,16 @@ export class HubRelay extends DurableObject<Env> {
 
   // ------------------------------------------------------------ alarms
 
-  private async armAlarm(at: number): Promise<void> {
+  private async armAlarm(at: number, options?: DurableObjectSetAlarmOptions): Promise<void> {
     const current = await this.ctx.storage.getAlarm();
-    if (current === null || current > at) await this.ctx.storage.setAlarm(at);
+    if (current === null || current > at) await this.ctx.storage.setAlarm(at, options);
   }
 
   /**
    * One-shot deadlines: hubs that have not answered their challenge, a hub
-   * that has not answered its liveness probe, and the takeover bucket's
-   * expiry. Re-armed only for what is still due; never recurs on its own.
+   * that has not answered its liveness probe, one whose region is still to be
+   * told to its directory, and the takeover bucket's expiry. Re-armed only for
+   * what is still due; never recurs on its own.
    */
   override async alarm(): Promise<void> {
     const now = Date.now();
@@ -1170,6 +1276,8 @@ export class HubRelay extends DurableObject<Env> {
         this.bye(ws, att, CODE.HEARTBEAT_TIMEOUT, "no heartbeat", { dead: true });
         dead = "dead hub";
         deadHub = ws;
+      } else if (att.s === "authed" && att.pu !== undefined && due(att.pu)) {
+        this.untilDone(this.publishRegion(ws));
       }
     }
     await this.forgetTakeoverIfFull(now);
@@ -1274,6 +1382,7 @@ export class HubRelay extends DurableObject<Env> {
     this.heldFromDevices = 0;
     this.heldToDevices = 0;
     this.heldToCards = 0;
+    this.sockets = null;
   }
 
   private abortIfSupported(reason: string): boolean {
@@ -1426,7 +1535,9 @@ export class HubRelay extends DurableObject<Env> {
       const att = this.att(ws);
       if (att?.r !== "hub") continue;
       if (att.s === "pending") consider(att.at + AUTH_TIMEOUT_MS);
-      else if (att.s === "authed" && att.pr !== 0) consider(att.pr + PROBE_TIMEOUT_MS);
+      if (att.s !== "authed") continue;
+      if (att.pr !== 0) consider(att.pr + PROBE_TIMEOUT_MS);
+      if (att.pu !== undefined) consider(att.pu);
     }
     const takeover = await this.ctx.storage.get<{ tokens: number; at: number }>(TAKEOVER_KEY);
     if (takeover) consider(new Bucket(TAKEOVER.burst, TAKEOVER.everyMs, takeover.at, takeover.tokens).fullAt());
@@ -1434,6 +1545,148 @@ export class HubRelay extends DurableObject<Env> {
     if (typeof sweep === "number") consider(sweep);
     if (next === null) await this.ctx.storage.deleteAlarm();
     else await this.ctx.storage.setAlarm(Math.max(next, Date.now() + 1));
+  }
+
+  // ------------------------------------------------------------ the directory
+  //
+  // Which region a hub is in, for callers that do not know (src/locate.ts). The object that has the hub tells the
+  // directory once the hub has proved its key, never before: anyone can dial a hub's id. The connection that
+  // authenticated last stands, whichever order its news arrives in, and the object in the region the hub left drops
+  // the older one: a hub is never served from two regions.
+
+  /** The directory's record of where the hub is; `{"region":null}`: none, or the hub is connected to this very object. */
+  private async recordedRegion(): Promise<Response> {
+    const record = asRegionRecord(await this.ctx.storage.get<unknown>(REGION_KEY));
+    return Response.json(this.hub() ? { region: null } : (record ?? { region: null }));
+  }
+
+  /**
+   * A hub authenticated in `region` at `at`, says its object there. Answers whether that is its newest connection
+   * (`current`) and, when it is, the region it left (`previous`), whose object is still to be told. Written only when
+   * the region changed.
+   */
+  private async recordRegion(request: Request): Promise<Response> {
+    const claim = (await request.json().catch(() => null)) as { region?: unknown; at?: unknown } | null;
+    const region = claim?.region;
+    const claimed = claim?.at;
+    if (!isValidRegion(region) || typeof claimed !== "number" || !Number.isFinite(claimed)) {
+      return Response.json({ error: "bad region" }, { status: 400 });
+    }
+    // Never past this object's own clock: one that runs ahead must not outrank the hub's next connection.
+    const at = Math.min(claimed, Date.now());
+    const record = asRegionRecord(await this.ctx.storage.get<unknown>(REGION_KEY));
+    const moved = record?.region !== region;
+    if (moved && at < Math.max(record?.updatedAt ?? 0, this.newestClaim)) return Response.json({ current: false });
+    // A hub connected to this object itself (from before regions, or through a Worker from then).
+    const here = this.hub();
+    if (here && authedAt(here.att) > at) return Response.json({ current: false });
+    this.newestClaim = Math.max(this.newestClaim, at);
+    if (here) this.replaceHub(here);
+    if (moved) await this.ctx.storage.put(REGION_KEY, { region, rev: (record?.rev ?? 0) + 1, updatedAt: at } satisfies RegionRecord);
+    this.flushIfIdle();
+    return Response.json({ current: true, previous: moved ? (record?.region ?? null) : null });
+  }
+
+  /** The hub authenticated in another region at `at`: an older connection of it here is replaced, a newer one stays. */
+  private async evictHub(request: Request): Promise<Response> {
+    const at = ((await request.json().catch(() => null)) as { at?: unknown } | null)?.at;
+    if (typeof at !== "number" || !Number.isFinite(at)) return Response.json({ error: "bad time" }, { status: 400 });
+    const hub = this.hub();
+    if (hub && authedAt(hub.att) <= at) this.replaceHub(hub);
+    this.flushIfIdle();
+    return Response.json({ evicted: hub !== null && hub.att.s !== "authed" });
+  }
+
+  /** As a takeover on one object (`onAuth`): told why, its tunnels closed, and its close watched. */
+  private replaceHub(hub: { ws: WebSocket; att: HubAttachment }): void {
+    this.bye(hub.ws, hub.att, CODE.REPLACED, REPLACED_REASON);
+    this.watchClose(hub.ws);
+  }
+
+  /**
+   * Tells the hub's directory that the hub of `ws` is here, then the object in the region it left to let its old
+   * connection go. Told there is a newer connection elsewhere, this one goes instead. What fails is tried again
+   * (`pu`, on the alarm) for as long as the hub is connected: until then devices that do not know its region miss it.
+   */
+  private async publishRegion(ws: WebSocket): Promise<void> {
+    const authed = (): HubAttachment | null => {
+      const att = this.att(ws);
+      return att?.r === "hub" && att.s === "authed" ? att : null;
+    };
+    const att = authed();
+    if (!att) return;
+    // The next try is put off before this one is made: the alarm never finds it due while it is under way.
+    if (att.pu !== undefined) {
+      att.pu = Date.now() + PUBLISH_RETRY_MS;
+      this.save(ws, att);
+    }
+    if (this.publishing.has(ws)) return;
+    this.publishing.add(ws);
+    const at = authedAt(att);
+    try {
+      let left = att.pv ?? null;
+      if (left === null) {
+        const told = att.rg ? await this.claimRegion(att.id, att.rg, at) : await this.claimHere();
+        const hub = authed();
+        if (told === "newer") {
+          if (hub) this.replaceHub({ ws, att: hub });
+          this.flushIfIdle();
+          return;
+        }
+        if (told === null) return this.published(ws);
+        left = told;
+        // Kept until that object is told: the directory names it this once only. Told even if this connection has been
+        // taken over meanwhile: its successor here hears of no move.
+        if (hub) {
+          hub.pv = left;
+          this.save(ws, hub);
+        }
+      }
+      const evict = new Request(`https://do/v1/hub/${att.id}/evict`, { method: "POST", body: JSON.stringify({ at }) });
+      const answer = await regionalStub(this.env, left, att.id).fetch(evict);
+      await answer.body?.cancel();
+      if (!answer.ok) throw new Error(`status ${answer.status}`);
+      this.published(ws);
+    } catch {
+      const hub = authed();
+      if (!hub) return;
+      hub.pu = Date.now() + PUBLISH_RETRY_MS;
+      this.save(ws, hub);
+      await this.armAlarm(hub.pu);
+    } finally {
+      this.publishing.delete(ws);
+    }
+  }
+
+  /** Everyone who had to be is told where the hub of `ws` is. */
+  private published(ws: WebSocket): void {
+    const att = this.att(ws);
+    if (att?.r !== "hub" || (att.pu === undefined && att.pv === undefined)) return;
+    delete att.pu;
+    delete att.pv;
+    this.save(ws, att);
+  }
+
+  /** Tells the directory the hub is in `region`: the region it left, null for none, or `newer`: it is elsewhere since. */
+  private async claimRegion(hubId: string, region: Region, at: number): Promise<Region | "newer" | null> {
+    // A directory made now, for a hub never seen before, is made near it.
+    const answer = await canonicalStub(this.env, hubId, region).fetch(
+      new Request(`https://do/v1/hub/${hubId}/region`, { method: "PUT", body: JSON.stringify({ region, at }) }),
+    );
+    if (!answer.ok) {
+      await answer.body?.cancel();
+      throw new Error(`status ${answer.status}`);
+    }
+    const said = (await answer.json()) as { current?: unknown; previous?: unknown };
+    if (said.current !== true) return "newer";
+    return isValidRegion(said.previous) ? said.previous : null;
+  }
+
+  /** The hub came to the directory's own object, through a Worker from before regions: its record no longer holds. */
+  private async claimHere(): Promise<Region | null> {
+    const record = asRegionRecord(await this.ctx.storage.get<unknown>(REGION_KEY));
+    if (record) await this.ctx.storage.delete(REGION_KEY);
+    return record?.region ?? null;
   }
 
   // ------------------------------------------------------------ messages
@@ -1482,18 +1735,25 @@ export class HubRelay extends DurableObject<Env> {
     const old = this.hub();
     const replaced = old !== null && old.ws !== ws;
     if (old && replaced) {
-      this.bye(old.ws, old.att, CODE.REPLACED, "replaced by a newer connection of this hub");
+      this.bye(old.ws, old.att, CODE.REPLACED, REPLACED_REASON);
       // Often the very socket that died: if its close goes unanswered, the object resets once no tunnel is open.
       this.watchClose(old.ws);
     }
     current.s = "authed";
     current.hd = Date.now();
     current.pr = 0;
+    current.aa = current.hd;
+    // Until its directory is told (below), kept with it: a move is never forgotten half told.
+    if (current.rg) current.pu = current.hd + PUBLISH_RETRY_MS;
     if (this.metrics) Object.assign(current, { ma: current.hd, mh: current.hd, mf: 0, mb: 0 });
     this.save(ws, current);
+    this.index().hub = ws;
     this.hubBuffered = 0;
     this.hubProgressAt = Date.now();
-    safeSend(ws, JSON.stringify({ t: "welcome", v: 1, hub_id: current.id, replaced, limits: limits(this.cfg) }));
+    const placed = current.rg ? { region: current.rg } : {};
+    safeSend(ws, JSON.stringify({ t: "welcome", v: 1, hub_id: current.id, replaced, ...placed, limits: limits(this.cfg) }));
+    // It has proved its key: devices are sent here from now on. Never awaited, and tried again until it is told.
+    this.untilDone(this.publishRegion(ws));
     if (this.metrics) {
       this.hubId = current.id;
       this.hubClass = classOf(current);
@@ -1588,12 +1848,14 @@ export class HubRelay extends DurableObject<Env> {
     if (device.att.ow + cost > windowOf(device.att) + (device.att.sh ?? 0)) {
       return this.closeStream(stream, CODE.PROTOCOL, "data beyond the window", true);
     }
+    const now = Date.now();
     // Only what the hub itself has in flight to devices counts here: devices
-    // flooding the other direction cannot end the hub's streams.
+    // flooding the other direction cannot end the hub's streams. Nor does what
+    // has drained since the last look: a full budget is read again first.
+    if (this.heldToDevices + cost > MAX_HELD_TO_DEVICES) this.settleAll(now);
     if (this.heldToDevices + cost > MAX_HELD_TO_DEVICES) {
       return this.closeStream(stream, CODE.LIMIT, "relay buffer full", true);
     }
-    const now = Date.now();
     if (!this.fairUse(payload.length, now)) return this.closeStream(stream, CODE.LIMIT, HUB_RATE_LIMIT, true);
     // The payload is a view into the hub's message, past its header: sent as is, no copy (only its own bytes go).
     if (!safeSend(device.ws, payload)) return this.closeStream(stream, CODE.GOING_AWAY, "device gone");
@@ -1642,6 +1904,15 @@ export class HubRelay extends DurableObject<Env> {
     return true;
   }
 
+  /** `settle` for every stream with bytes in flight. */
+  private settleAll(now: number): void {
+    for (const [stream, flow] of this.flows) {
+      if (flow.inflight.length === 0) continue;
+      const device = this.device(stream);
+      if (device) this.settle(stream, device.ws, device.att, flow, now);
+    }
+  }
+
   /** Takes `bytes` from the hub's fair-use bucket: whether they may go. */
   private fairUse(bytes: number, now: number): boolean {
     this.hubBytes ??= new ByteBucket(this.cfg.hubBytesBurst, this.cfg.hubBytesPerSec, now);
@@ -1656,9 +1927,23 @@ export class HubRelay extends DurableObject<Env> {
       return this.closeStream(stream, CODE.PROTOCOL, "credit beyond the window", true);
     }
     device.att.cr += credit;
+    const now = Date.now();
     const flow = this.flows.get(stream);
-    if (flow && flow.queue.length > 0) this.drainQueue(stream, device.att, flow, Date.now());
+    if (flow && flow.queue.length > 0) this.drainQueue(stream, device.att, flow, now);
     this.mark(device.ws, device.att);
+    // A hub that grants is reading: other streams that waited for room in its socket go now, not a pump beat later.
+    if (this.heldFromDevices > 0) this.drainWaiting(stream, now);
+  }
+
+  /** Forwards what every stream but `except` has queued, once the hub's socket holds nothing unsent. */
+  private drainWaiting(except: number, now: number): void {
+    const hub = this.hub();
+    if (!hub || buffered(hub.ws) !== 0) return;
+    for (const [stream, flow] of this.flows) {
+      if (stream === except || flow.queue.length === 0) continue;
+      const device = this.device(stream);
+      if (device && this.drainQueue(stream, device.att, flow, now)) this.mark(device.ws, device.att);
+    }
   }
 
   /** Whether the hub socket has room for `cost` more bytes now. */
@@ -1666,10 +1951,10 @@ export class HubRelay extends DurableObject<Env> {
     return buffered(hubWs) + cost <= MAX_HUB_BUFFERED;
   }
 
-  /** Sends queued device frames on `stream` while there is credit and room. */
-  private drainQueue(stream: number, att: DeviceAttachment, flow: Flow, now: number): void {
+  /** Sends queued device frames on `stream` while there is credit and room. Whether any went. */
+  private drainQueue(stream: number, att: DeviceAttachment, flow: Flow, now: number): boolean {
     const hub = this.hub();
-    if (!hub) return;
+    if (!hub) return false;
     let sent = false;
     while (flow.queue.length > 0) {
       const next = flow.queue[0]!;
@@ -1688,6 +1973,7 @@ export class HubRelay extends DurableObject<Env> {
       // The pump watches the hub socket only while it holds something unsent.
       if (buffered(hub.ws) > 0) this.kick();
     }
+    return sent;
   }
 
   private onDeviceMessage(ws: WebSocket, att: DeviceAttachment, message: string | ArrayBuffer): void {
@@ -1703,6 +1989,8 @@ export class HubRelay extends DurableObject<Env> {
     const now = Date.now();
     if (!this.fairUse(bytes.length, now)) return this.closeStream(stream, CODE.LIMIT, HUB_RATE_LIMIT);
     const existing = this.flows.get(stream);
+    // What waits before it goes first, now if it can: no frame waits for a pump beat while the hub has credit and room.
+    if (existing && existing.queue.length > 0 && this.drainQueue(stream, att, existing, now)) this.mark(ws, att);
     if ((existing === undefined || existing.queue.length === 0) && att.cr >= cost && this.hubHasRoom(hub.ws, cost)) {
       att.cr -= cost;
       if (this.metrics) countData(att, bytes.length);
@@ -1891,9 +2179,11 @@ export class HubRelay extends DurableObject<Env> {
    */
   private handBack(stream: number, ws: WebSocket, att: DeviceAttachment, cost: number): void {
     att.dr += cost;
-    const window = windowOf(att);
-    if (att.dr >= grantAt(window)) {
-      // Window given back while idle is paid off first: that much of what drained is not granted again.
+    if (att.dr >= grantAt(windowOf(att))) {
+      // Window given back while idle is taken again if the budget still has room: the hub never stopped holding it.
+      // What has no room is paid off first: that much of what drained is not granted again.
+      this.regrow(att);
+      const window = windowOf(att);
       const withheld = Math.min(att.sh ?? 0, att.dr);
       if (withheld > 0) att.sh = (att.sh ?? 0) - withheld;
       const bonus = (att.sh ?? 0) > 0 ? 0 : this.growth(window, att);
@@ -1910,26 +2200,70 @@ export class HubRelay extends DurableObject<Env> {
 
   /**
    * How much a stream's window of `window` grows by at a grant: to four times its size, at most MAX_STREAM_WINDOW, and
-   * only as far as the hub's WINDOW_GROWTH has room (what every open stream has grown past OPEN_WINDOW, together).
+   * only as far as the hub's WINDOW_GROWTH has room (what every open stream has past BASE_WINDOW, together).
    */
   private growth(window: number, self: DeviceAttachment): number {
-    if (window >= MAX_STREAM_WINDOW) return 0;
-    const now = Date.now();
+    const want = Math.min(3 * window, MAX_STREAM_WINDOW - window);
+    if (want <= 0) return 0;
+    const own = Math.max(0, window - BASE_WINDOW);
+    return Math.max(0, Math.min(want, WINDOW_GROWTH - own - this.grown(self, own + want, Date.now())));
+  }
+
+  /** Takes back into a stream's window what it gave to the hub's budget (`shrink`), as far as that has room now. */
+  private regrow(att: DeviceAttachment): void {
+    const given = att.sh ?? 0;
+    if (given === 0) return;
+    const window = windowOf(att);
+    const own = Math.max(0, window - BASE_WINDOW);
+    const room = WINDOW_GROWTH - own - this.grown(att, own + given, Date.now());
+    const back = Math.max(0, Math.min(given, room, MAX_STREAM_WINDOW - window));
+    att.w = window + back;
+    att.sh = given - back;
+  }
+
+  /**
+   * The window a new stream opens with: OPEN_WINDOW, or as much of it over BASE_WINDOW as WINDOW_GROWTH has left, and
+   * as keeps all the credit the hub holds toward its devices within MAX_HELD_TO_DEVICES. It takes none back from
+   * streams that have yet to use theirs: the hub still holds that credit, and may be about to.
+   */
+  private openWindow(now: number): number {
+    const grown = this.grown(null, 0, now);
+    let promised = BASE_WINDOW;
+    for (const d of this.openDevices()) promised += windowOf(d.att) + (d.att.sh ?? 0);
+    return BASE_WINDOW + Math.max(0, Math.min(OPEN_WINDOW - BASE_WINDOW, WINDOW_GROWTH - grown, MAX_HELD_TO_DEVICES - promised));
+  }
+
+  /**
+   * What every open stream but `self` has past BASE_WINDOW, together. Growth no stream uses is given back first: an
+   * idle one's always, and, when `want` would not fit otherwise, that of streams whose devices were never sent
+   * anything.
+   */
+  private grown(self: DeviceAttachment | null, want: number, now: number): number {
     let grown = 0;
+    const unused: { ws: WebSocket; att: DeviceAttachment }[] = [];
     for (const d of this.openDevices()) {
-      const over = windowOf(d.att) - OPEN_WINDOW;
+      const over = windowOf(d.att) - BASE_WINDOW;
       if (over <= 0 || d.att === self) continue;
       if (now - (d.att.la ?? d.att.at ?? 0) > STREAM_IDLE_MS) {
-        // Idle: its growth goes back to the budget, its window back to OPEN_WINDOW as its next grants pay it off.
-        d.att.sh = (d.att.sh ?? 0) + over;
-        d.att.w = OPEN_WINDOW;
-        this.mark(d.ws, d.att);
+        this.shrink(d.ws, d.att);
         continue;
       }
+      if (d.att.la === undefined) unused.push(d);
       grown += over;
     }
-    grown += Math.max(0, window - OPEN_WINDOW);
-    return Math.max(0, Math.min(3 * window, MAX_STREAM_WINDOW - window, WINDOW_GROWTH - grown));
+    for (const d of unused) {
+      if (grown + want <= WINDOW_GROWTH) break;
+      grown -= windowOf(d.att) - BASE_WINDOW;
+      this.shrink(d.ws, d.att);
+    }
+    return grown;
+  }
+
+  /** Gives a stream's growth back to the hub's budget: its window is BASE_WINDOW again as its next grants pay it off. */
+  private shrink(ws: WebSocket, att: DeviceAttachment): void {
+    att.sh = (att.sh ?? 0) + windowOf(att) - BASE_WINDOW;
+    att.w = BASE_WINDOW;
+    this.mark(ws, att);
   }
 
   private dropFlow(stream: number): void {
@@ -1951,6 +2285,7 @@ export class HubRelay extends DurableObject<Env> {
   private endDevice(ws: WebSocket, att: DeviceAttachment, hubGone?: { activeAfter: number; hub: HubAttachment }): void {
     att.s = "done";
     this.save(ws, att);
+    this.unindex(ws, att);
     this.dropFlow(att.id);
     if (this.metrics) this.quietly(() => this.tunnelClosed(att, hubGone));
     // The last tunnel closed while a dead socket waits for the reset.
@@ -1996,7 +2331,7 @@ export class HubRelay extends DurableObject<Env> {
   /** Every open device stream. */
   private openDevices(): { ws: WebSocket; att: DeviceAttachment }[] {
     const out: { ws: WebSocket; att: DeviceAttachment }[] = [];
-    for (const ws of this.ctx.getWebSockets(TAG_DEVICE)) {
+    for (const ws of this.index().devices.values()) {
       const att = this.att(ws);
       if (att?.r === "dev" && att.s === "open") out.push({ ws, att });
     }
@@ -2015,6 +2350,7 @@ export class HubRelay extends DurableObject<Env> {
     if (wasAuthed && this.metrics) this.quietly(() => this.hubOffline(ws));
     att.s = "done";
     this.save(ws, att);
+    this.unindex(ws, att);
     if (!opts?.dead) safeSend(ws, JSON.stringify({ t: "bye", code, reason }));
     safeClose(ws, code, reason);
     if (wasAuthed) this.closeAllDevices(CODE.HUB_GONE, "hub disconnected", att);
@@ -2048,6 +2384,7 @@ export class HubRelay extends DurableObject<Env> {
       if (wasAuthed && this.metrics) this.quietly(() => this.hubOffline(ws));
       att.s = "done";
       this.save(ws, att);
+      this.unindex(ws, att);
       if (wasAuthed) this.closeAllDevices(CODE.HUB_GONE, "hub disconnected", att);
     } else if (att.r === "dev" && att.s === "open") {
       this.endDevice(ws, att);
@@ -2083,7 +2420,9 @@ export class HubRelay extends DurableObject<Env> {
     };
     // Cards and downloads are opted in to apart: a hub that takes one is never sent the other.
     const takes = (att: HubAttachment) => (isDownload ? att.dn === 1 : att.cd === true);
-    const offline = () => (isDownload ? downloadOffline() : offlinePage(env));
+    const refuse = () => (isDownload ? downloadOffline() : offlinePage(env));
+    // A hub that is here but takes none is no reason to ask another region.
+    const offline = () => (this.hub() ? refuse() : noHub(refuse()));
     const busy = () => (isDownload ? downloadBusy() : busyPage(env));
     const first = this.hub();
     if (!first || !takes(first.att)) return offline();
@@ -2217,7 +2556,7 @@ export class HubRelay extends DurableObject<Env> {
     const hub = this.hub();
     if (!hub || hub.att.mc !== 1) {
       pieces.cancel();
-      return mcpOffline(route);
+      return hub ? mcpOffline(route) : noHub(mcpOffline(route));
     }
     if (this.cardsFull() || (rest > 0 && this.mcpUploads.size >= MAX_MCP_UPLOADS)) {
       pieces.cancel();
@@ -2581,8 +2920,8 @@ export class HubRelay extends DurableObject<Env> {
     if (this.heldToCards + cost > MAX_HELD_TO_CARDS) return this.cardAbort(card, 502, CODE.LIMIT, `${cardName(card)} buffer full`);
     if (!this.fairUse(payload.length, now)) return this.cardAbort(card, 502, CODE.LIMIT, HUB_RATE_LIMIT);
     if (card.total > card.maxBody) return this.cardAbort(card, 502, CODE.LIMIT, `${cardName(card)} body too large`);
-    // A view into the hub's message: copied, since it waits for the caller.
-    card.queue.push(payload.slice());
+    // A view into the hub's message, kept as it is: the message is this object's own, and nothing else reads it again.
+    card.queue.push(payload);
     card.queuedCost += cost;
     this.heldToCards += cost;
     // From here the wait is the caller's, not the hub's: the idle clock stops until the caller has read it all.

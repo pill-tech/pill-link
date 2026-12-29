@@ -107,8 +107,15 @@ export function encode(frame: Frame): Uint8Array {
       return out;
     }
     case "data": {
-      const { out } = header(DATA, frame.stream, frame.payload.length);
-      out.set(frame.payload, HEADER_LEN);
+      // Every relayed frame passes here: one buffer and one copy, no view built for its five header bytes.
+      const { stream, payload } = frame;
+      const out = new Uint8Array(HEADER_LEN + payload.length);
+      out[0] = DATA;
+      out[1] = stream >>> 24;
+      out[2] = stream >>> 16;
+      out[3] = stream >>> 8;
+      out[4] = stream;
+      out.set(payload, HEADER_LEN);
       return out;
     }
     case "close": {

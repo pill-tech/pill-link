@@ -39,6 +39,8 @@ function relay(answer: () => Response = () => new Response("card", { headers: ca
     idFromName: (name: string) => name,
     get: (name: string) => ({
       fetch: async (request: Request) => {
+        // No region on record: the object named by the hub id serves the hub itself.
+        if (request.url.endsWith("/region")) return new Response("not found", { status: 404 });
         seen.push({ name, request });
         return answer();
       },

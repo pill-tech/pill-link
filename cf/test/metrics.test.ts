@@ -381,6 +381,7 @@ function workerEnv(metrics: boolean) {
       idFromName: (name: string) => name,
       get: () => ({
         fetch: async (request: Request) => {
+          if (request.url.endsWith("/region")) return new Response("not found", { status: 404 });
           forwarded.push(request);
           return new Response("forwarded");
         },

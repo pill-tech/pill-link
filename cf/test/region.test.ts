@@ -1,0 +1,700 @@
+// Where a hub's Durable Object lives (src/region.ts, src/locate.ts and the
+// directory in src/hub_relay.ts): the Worker over real HubRelay objects, one
+// per name, with hubs that prove real keys. Run from test/index.test.ts.
+//
+// - A hub's connection lives in the object of the region it dials from; its
+//   directory learns of it only once the hub has proved its key.
+// - Callers reach it with no lookup when they (or the isolate) know where it
+//   is, and still reach it when what they know is stale.
+// - A hub is never served from two regions, whatever order the news arrives
+//   in, and hubs connected before regions keep working.
+
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import { type TestContext, test } from "node:test";
+
+import { authMessage, base64urlDecode, base64urlEncode } from "../src/auth.ts";
+import { type Frame, decode, encode } from "../src/frame.ts";
+import {
+  DEFAULT_REGION, OFFLINE_HEADER, REGIONS, REGION_CACHE_MAX, REGION_CACHE_TTL_MS, REGION_HEADER, type Region, RegionCache,
+  isValidRegion, regionOf, requestedRegion,
+} from "../src/region.ts";
+import { type HubKeys, newHubKeys } from "./peers.ts";
+
+registerHooks({
+  resolve(specifier, context, next) {
+    if (specifier === "cloudflare:workers") {
+      const source = "export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }";
+      return { url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true };
+    }
+    return next(specifier, context);
+  },
+});
+
+// ------------------------------------------------------------ the mapper
+
+test("regionOf: each of the nine regions, from what Cloudflare says of a request", () => {
+  const cases: [Region, { continent?: string; country?: string; longitude?: string | number }][] = [
+    ["wnam", { continent: "NA", country: "US", longitude: "-122.41" }],
+    ["wnam", { continent: "NA", country: "CA", longitude: -123.1 }],
+    ["enam", { continent: "NA", country: "US", longitude: "-74.00" }],
+    ["enam", { continent: "NA", country: "US", longitude: "-100" }],
+    ["enam", { continent: "NA", country: "US" }],
+    ["enam", { continent: "NA", country: "US", longitude: "" }],
+    ["enam", { continent: "NA", country: "US", longitude: "west" }],
+    ["sam", { continent: "SA", country: "BR", longitude: "-46.6" }],
+    ["weur", { continent: "EU", country: "DE" }],
+    ["weur", { continent: "EU", country: "GB" }],
+    ["weur", { continent: "AF", country: "MA" }],
+    ["eeur", { continent: "EU", country: "PL" }],
+    ["eeur", { continent: "EU", country: "EE" }],
+    ["eeur", { continent: "AS", country: "TR" }],
+    ["apac", { continent: "AS", country: "JP" }],
+    ["apac", { continent: "AS", country: "IN" }],
+    ["oc", { continent: "OC", country: "AU" }],
+    ["oc", { continent: "AN", country: "AQ" }],
+    ["afr", { continent: "AF", country: "ZA" }],
+    ["me", { continent: "AS", country: "AE" }],
+    ["me", { continent: "AS", country: "SA" }],
+  ];
+  for (const [region, cf] of cases) assert.equal(regionOf(cf), region, JSON.stringify(cf));
+  assert.deepEqual([...new Set(cases.map(([region]) => region))].sort(), [...REGIONS].sort(), "all nine are reached");
+  assert.equal(REGIONS.length, 9);
+});
+
+test("regionOf: nothing usable is the default region, and the same place is always the same region", () => {
+  for (const cf of [undefined, null, {}, { country: "T1" }, { country: "XX", continent: "T1" }, { continent: 7, country: {}, longitude: [] }]) {
+    assert.equal(regionOf(cf), DEFAULT_REGION, JSON.stringify(cf));
+  }
+  assert.equal(regionOf({ continent: "as", country: "ae" }), "me");
+});
+
+test("isValidRegion takes the nine codes exactly, and ?r= anything else as absent", () => {
+  for (const region of REGIONS) {
+    assert.ok(isValidRegion(region));
+    assert.equal(requestedRegion(new URL(`https://pill.link/x?r=${region}`)), region);
+  }
+  for (const bad of ["", "ME", " me", "me ", "me:x", "useast", "constructor", "__proto__", "me,weur"]) {
+    assert.ok(!isValidRegion(bad), bad);
+    assert.equal(requestedRegion(new URL(`https://pill.link/x?r=${encodeURIComponent(bad)}`)), null, bad);
+  }
+  for (const bad of [null, undefined, 1, {}, ["me"]]) assert.ok(!isValidRegion(bad));
+  assert.equal(requestedRegion(new URL("https://pill.link/x")), null);
+});
+
+test("the isolate's cache: bounded, least recently used out first, a minute at most", () => {
+  assert.equal(REGION_CACHE_MAX, 4096);
+  assert.equal(REGION_CACHE_TTL_MS, 60_000);
+  const cache = new RegionCache(2, 1_000);
+  cache.set("a", "me", 0);
+  cache.set("b", "weur", 0);
+  assert.equal(cache.get("a", 1), "me");
+  cache.set("c", "oc", 1);
+  assert.equal(cache.size, 2);
+  assert.equal(cache.get("b", 1), null, "the least recently used went");
+  assert.equal(cache.get("a", 999), "me");
+  assert.equal(cache.get("a", 1_000), null, "past its time");
+  cache.set("c", "apac", 5_000);
+  assert.equal(cache.get("c", 10), null, "a clock that went back keeps nothing");
+  cache.set("c", "apac", 10);
+  cache.drop("c", "me");
+  assert.equal(cache.get("c", 10), "apac", "only the region that was wrong is forgotten");
+  cache.drop("c", "apac");
+  assert.equal(cache.get("c", 10), null);
+});
+
+// ------------------------------------------------------------ the relay
+
+class FakeSocket {
+  tags: string[] = [];
+  readonly sent: (string | Uint8Array)[] = [];
+  closed: { code: number; reason: string } | null = null;
+  readyState = 1;
+  readonly bufferedAmount = 0;
+  private att: unknown = null;
+  accept(): void {}
+  send(data: string | Uint8Array): void {
+    if (this.closed) throw new Error("closed");
+    this.sent.push(typeof data === "string" ? data : data.slice());
+  }
+  close(code: number, reason: string): void {
+    this.closed ??= { code, reason };
+  }
+  serializeAttachment(att: unknown): void {
+    this.att = structuredClone(att);
+  }
+  deserializeAttachment(): unknown {
+    return structuredClone(this.att);
+  }
+  state(): string | undefined {
+    return (this.att as { s?: string } | null)?.s;
+  }
+  texts(): Record<string, unknown>[] {
+    return this.sent.filter((m): m is string => typeof m === "string").map((m) => JSON.parse(m));
+  }
+  frames(): Frame[] {
+    return this.sent.filter((m): m is Uint8Array => typeof m !== "string").map((m) => decode(m));
+  }
+}
+
+// Node's Response refuses status 101; the Workers one carries the client
+// socket of an accepted upgrade.
+class UpgradeResponse extends globalThis.Response {
+  readonly webSocket: unknown;
+  constructor(body?: BodyInit | null, init?: ResponseInit & { webSocket?: unknown }) {
+    super(body, init?.status === 101 ? { headers: init.headers } : init);
+    if (init?.status === 101) Object.defineProperty(this, "status", { value: 101 });
+    this.webSocket = init?.webSocket ?? null;
+  }
+}
+/** The relay's end of the last socket pair made. */
+let lastServer: FakeSocket | null = null;
+Object.assign(globalThis, {
+  Response: UpgradeResponse,
+  WebSocketRequestResponsePair: class {
+    constructor(_request: string, _response: string) {}
+  },
+  WebSocketPair: class {
+    0 = new FakeSocket();
+    1 = (lastServer = new FakeSocket());
+  },
+});
+
+type Relay = {
+  fetch(request: Request): Promise<Response>;
+  alarm(): Promise<void>;
+  webSocketMessage(ws: FakeSocket, message: string | ArrayBuffer): Promise<void>;
+  webSocketClose(ws: FakeSocket, code: number, reason: string, wasClean: boolean): Promise<void>;
+};
+type Worker = { fetch(request: Request, env: Record<string, unknown>, ctx: unknown): Promise<Response> };
+// Imported by URL so the test's type check does not pull in the Workers types.
+const index = (await import(new URL("../src/index.ts", import.meta.url).href)) as {
+  default: Worker;
+  HubRelay: new (ctx: unknown, env: unknown) => Relay;
+};
+const { knownRegions } = (await import(new URL("../src/locate.ts", import.meta.url).href)) as { knownRegions: RegionCache };
+const { CODE, REGION_KEY, PUBLISH_RETRY_MS } = (await import(new URL("../src/hub_relay.ts", import.meta.url).href)) as {
+  CODE: Record<string, number>;
+  REGION_KEY: string;
+  PUBLISH_RETRY_MS: number;
+};
+
+const ORIGIN = "https://pill.link";
+const PLACES: Record<string, { continent: string; country: string }> = {
+  me: { continent: "AS", country: "AE" },
+  weur: { continent: "EU", country: "DE" },
+  apac: { continent: "AS", country: "JP" },
+};
+
+interface Obj {
+  relay: Relay;
+  sockets: FakeSocket[];
+  stored: Map<string, unknown>;
+  alarm: { at: number | null };
+}
+
+/** A relay: the Worker, and a real HubRelay for every name asked for. */
+function world(t: TestContext) {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_800_000_000_000 });
+  knownRegions.clear();
+  const objects = new Map<string, Obj>();
+  /** Every request an object was handed: `<name> <method> <path>`. */
+  const asked: string[] = [];
+  const hints = new Map<string, unknown>();
+  const hook: { before: ((name: string, request: Request) => Promise<void> | void) | null } = { before: null };
+  const env: Record<string, unknown> = { PILL_LINK_PUBLIC_URL: ORIGIN, PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN: "1" };
+  const object = (name: string): Obj => {
+    const known = objects.get(name);
+    if (known) return known;
+    const sockets: FakeSocket[] = [];
+    const stored = new Map<string, unknown>();
+    const alarm: { at: number | null } = { at: null };
+    const ctx = {
+      getWebSockets: (tag: string) => sockets.filter((ws) => ws.tags.includes(tag)),
+      setWebSocketAutoResponse: () => {},
+      acceptWebSocket: (ws: FakeSocket, tags: string[]) => {
+        ws.tags = tags;
+        sockets.push(ws);
+      },
+      waitUntil: () => {},
+      storage: {
+        getAlarm: async () => alarm.at,
+        setAlarm: async (at: number) => void (alarm.at = at),
+        deleteAlarm: async () => void (alarm.at = null),
+        get: async (key: string) => structuredClone(stored.get(key)),
+        put: async (key: string, value: unknown) => void stored.set(key, structuredClone(value)),
+        delete: async (key: string) => stored.delete(key),
+        list: async () => new Map(),
+      },
+    };
+    const made = { relay: new index.HubRelay(ctx, env), sockets, stored, alarm };
+    objects.set(name, made);
+    return made;
+  };
+  env.HUB_RELAY = {
+    idFromName: (name: string) => name,
+    get: (name: string, options?: { locationHint?: string }) => ({
+      fetch: async (request: Request) => {
+        asked.push(`${name} ${request.method} ${new URL(request.url).pathname}`);
+        if (!hints.has(name)) hints.set(name, options?.locationHint);
+        await hook.before?.(name, request);
+        return object(name).relay.fetch(request);
+      },
+    }),
+  };
+  const ask = (path: string, init: RequestInit & { duplex?: "half" } = {}, cf?: object) => {
+    const request = new Request(`${ORIGIN}${path}`, init);
+    if (cf) Object.defineProperty(request, "cf", { value: cf });
+    return index.default.fetch(request, env, { waitUntil: () => {} });
+  };
+  const upgrade = (path: string, cf?: object, headers: Record<string, string> = {}) =>
+    ask(path, { headers: { Upgrade: "websocket", "CF-Connecting-IP": "192.0.2.1", ...headers } }, cf);
+
+  /** A hub dials and is challenged; `answer` proves its key (with `keys`, another's when they are not its own). */
+  const dial = async (hubId: string, from: string, query = "", headers: Record<string, string> = {}) => {
+    const response = await upgrade(`/v1/hub/connect/${hubId}${query}`, PLACES[from], headers);
+    const ws = lastServer!;
+    const name = [...objects].find(([, o]) => o.sockets.includes(ws))![0];
+    const answer = async (keys: HubKeys) => {
+      const challenge = base64urlDecode(ws.texts()[0]!.challenge as string)!;
+      const nonce = crypto.getRandomValues(new Uint8Array(16));
+      const ts = Date.now();
+      const message = authMessage(ORIGIN, challenge, nonce, ts, keys.publicKey);
+      const sig = new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, keys.privateKey, new Uint8Array(message)));
+      const auth = {
+        t: "auth", v: 1, origin: ORIGIN, hub_key: keys.hubKey, challenge: base64urlEncode(challenge),
+        nonce: base64urlEncode(nonce), ts, sig: base64urlEncode(sig),
+      };
+      await object(name).relay.webSocketMessage(ws, JSON.stringify(auth));
+    };
+    return { response, ws, name, answer };
+  };
+  /** A hub connected from `from`, everyone told. */
+  const connect = async (keys: HubKeys, from: string, query = "", headers: Record<string, string> = {}) => {
+    const hub = await dial(keys.hubId, from, query, headers);
+    await hub.answer(keys);
+    await settle();
+    return hub;
+  };
+  const tunnel = async (hubId: string, query = "") => {
+    const response = await upgrade(`/v1/tunnel/${hubId}${query}`);
+    return { response, ws: lastServer!, region: response.headers.get(REGION_HEADER) };
+  };
+  const record = (hubId: string) => objects.get(hubId)?.stored.get(REGION_KEY);
+  /** The names of the objects with this hub authenticated. */
+  const serving = () =>
+    [...objects].flatMap(([name, o]) => o.sockets.filter((ws) => ws.tags.includes("hub") && ws.state() === "authed").map(() => name));
+  const since = <T>(run: () => Promise<T>) => async (): Promise<{ value: T; asked: string[] }> => {
+    const from = asked.length;
+    const value = await run();
+    return { value, asked: asked.slice(from) };
+  };
+  return { env, objects, object, asked, hints, hook, ask, upgrade, dial, connect, tunnel, record, serving, since, tick: (ms: number) => t.mock.timers.tick(ms) };
+}
+
+async function settle(): Promise<void> {
+  for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+}
+const closeCode = (ws: FakeSocket) => ws.closed?.code;
+const opens = (ws: FakeSocket) => ws.frames().filter((f) => f.kind === "open").length;
+
+test("a hub lives in the object of the region it dials from, is told it, and its directory keeps that and nothing else", async (t) => {
+  const w = world(t);
+  const keys = await newHubKeys();
+  const hub = await w.connect(keys, "me", "?cards=1", { [REGION_HEADER]: "oc" });
+  assert.equal(hub.name, `me:${keys.hubId}`, "a caller's own region header counts for nothing");
+  assert.equal(w.hints.get(hub.name), "me");
+  assert.equal(hub.response.status, 101);
+  assert.equal(hub.response.headers.get(REGION_HEADER), "me");
+  assert.deepEqual(hub.ws.texts()[1], {
+    t: "welcome", v: 1, hub_id: keys.hubId, replaced: false, region: "me",
+    limits: { max_frame: 512 * 1024 + 64, window: 8 * 1024 * 1024, max_streams: 256, ping_interval_ms: 20_000, idle_timeout_ms: 300_000 },
+  });
+  assert.deepEqual([...w.object(keys.hubId).stored], [[REGION_KEY, { region: "me", rev: 1, updatedAt: Date.now() }]]);
+  assert.equal(w.object(keys.hubId).alarm.at, null, "the directory costs nothing while idle");
+  assert.equal(w.hints.get(keys.hubId), "me", "and is made near the hub");
+
+  // It reconnects from the same place: nothing is written again.
+  w.tick(60_000);
+  await w.connect(keys, "me");
+  assert.deepEqual(w.record(keys.hubId), { region: "me", rev: 1, updatedAt: Date.now() - 60_000 });
+  assert.deepEqual(w.serving(), [`me:${keys.hubId}`]);
+});
+
+test("?r= places a connecting hub, when it names a region", async (t) => {
+  const w = world(t);
+  assert.equal((await w.connect(await newHubKeys(), "me", "?r=apac")).response.headers.get(REGION_HEADER), "apac");
+  assert.equal((await w.connect(await newHubKeys(), "me", "?r=mars")).response.headers.get(REGION_HEADER), "me");
+});
+
+test("dialing a hub's id without its key moves nothing: no record, no eviction, its devices still reach it", async (t) => {
+  const w = world(t);
+  const keys = await newHubKeys();
+  const real = await w.connect(keys, "me");
+  const before = w.asked.length;
+  const silent = await w.dial(keys.hubId, "weur");
+  const wrong = await w.dial(keys.hubId, "apac", "?r=apac");
+  await wrong.answer(await newHubKeys());
+  await settle();
+  assert.equal(silent.name, `weur:${keys.hubId}`);
+  assert.equal(closeCode(wrong.ws), CODE.AUTH_FAILED);
+  assert.deepEqual(w.asked.slice(before).filter((a) => /region|evict/.test(a)), [], "no object is told anything");
+  assert.deepEqual(w.record(keys.hubId), { region: "me", rev: 1, updatedAt: Date.now() });
+  assert.equal(real.ws.closed, null);
+  assert.equal((await w.tunnel(keys.hubId)).region, "me");
+});
+
+test("a device's way there: one lookup on a cold isolate, none on a warm one, none with ?r=", async (t) => {
+  const w = world(t);
+  const { hubId, ...rest } = await newHubKeys();
+  const hub = await w.connect({ hubId, ...rest }, "me");
+  const cold = await w.since(() => w.tunnel(hubId))();
+  assert.deepEqual(cold.asked, [`${hubId} GET /v1/hub/${hubId}/region`, `me:${hubId} GET /v1/tunnel/${hubId}`]);
+  assert.equal(cold.value.response.status, 101);
+  assert.equal(cold.value.region, "me");
+  assert.equal(cold.value.ws.closed, null);
+  const direct = [`me:${hubId} GET /v1/tunnel/${hubId}`];
+  assert.deepEqual((await w.since(() => w.tunnel(hubId))()).asked, direct, "warm");
+  knownRegions.clear();
+  assert.deepEqual((await w.since(() => w.tunnel(hubId, "?r=me"))()).asked, direct, "the caller knows");
+  knownRegions.clear();
+  assert.equal((await w.since(() => w.tunnel(hubId, "?r=nowhere"))()).asked.length, 2, "not a region: looked up");
+  assert.equal(opens(hub.ws), 4);
+  // What the isolate remembers is good for a minute.
+  w.tick(REGION_CACHE_TTL_MS);
+  assert.equal((await w.since(() => w.tunnel(hubId))()).asked.length, 2);
+});
+
+test("a stale ?r=, and a stale isolate, still reach the hub", async (t) => {
+  const w = world(t);
+  const keys = await newHubKeys();
+  const id = keys.hubId;
+  await w.connect(keys, "me");
+  await w.tunnel(id);
+  const stale = await w.since(() => w.tunnel(id, "?r=weur"))();
+  assert.deepEqual(stale.asked, [`weur:${id} GET /v1/tunnel/${id}`, `me:${id} GET /v1/tunnel/${id}`], "the isolate knew better");
+  assert.equal(stale.value.region, "me");
+  assert.equal(stale.value.ws.closed, null);
+  assert.equal(stale.value.response.headers.get(OFFLINE_HEADER), null);
+
+  // The hub moves; this isolate still remembers `me`.
+  const moved = await w.connect(keys, "weur");
+  const after = await w.since(() => w.tunnel(id, "?r=me"))();
+  assert.deepEqual(after.asked, [`me:${id} GET /v1/tunnel/${id}`, `${id} GET /v1/hub/${id}/region`, `weur:${id} GET /v1/tunnel/${id}`]);
+  assert.equal(after.value.region, "weur");
+  assert.equal(opens(moved.ws), 1);
+  assert.equal((await w.since(() => w.tunnel(id))()).asked.length, 1, "and remembers where it went");
+});
+
+test("a hub that moves: the region it left drops its old connection (4013) and tunnels (4012); one object serves it", async (t) => {
+  const w = world(t);
+  const keys = await newHubKeys();
+  const old = await w.connect(keys, "me");
+  const device = await w.tunnel(keys.hubId);
+  w.tick(1_000);
+  const next = await w.connect(keys, "weur");
+  assert.deepEqual(old.ws.closed, { code: CODE.REPLACED, reason: "replaced by a newer connection of this hub" });
+  assert.equal(old.ws.texts().at(-1)!.t, "bye");
+  assert.equal(closeCode(device.ws), CODE.HUB_GONE);
+  assert.equal(next.ws.closed, null);
+  assert.deepEqual(w.serving(), [`weur:${keys.hubId}`]);
+  assert.deepEqual(w.record(keys.hubId), { region: "weur", rev: 2, updatedAt: Date.now() });
+  // And back again: the region it returns to takes it, whatever it was told before.
+  w.tick(1_000);
+  const back = await w.connect(keys, "me");
+  assert.equal(back.ws.closed, null);
+  assert.deepEqual(w.serving(), [`me:${keys.hubId}`]);
+  assert.equal((w.record(keys.hubId) as { rev: number }).rev, 3);
+});
+
+test("the newer connection stands when the older one's news arrives last", async (t) => {
+  const w = world(t);
+  const keys = await newHubKeys();
+  let go = () => {};
+  const held = new Promise<void>((resolve) => (go = resolve));
+  // The first connection's word to the directory is slow.
+  w.hook.before = (name, request) => (name === keys.hubId && request.method === "PUT" ? held : undefined);
+  const older = await w.connect(keys, "me");
+  w.hook.before = null;
+  w.tick(50);
+  const newer = await w.connect(keys, "weur");
+  go();
+  await settle();
+  assert.equal(closeCode(older.ws), CODE.REPLACED, "told it is the older one, it goes");
+  assert.equal(newer.ws.closed, null);
+  assert.deepEqual(w.serving(), [`weur:${keys.hubId}`]);
+  assert.equal((w.record(keys.hubId) as { region: string }).region, "weur");
+  // An eviction that arrives late drops nothing newer than itself.
+  const evict = (at: unknown) =>
+    w.object(`weur:${keys.hubId}`).relay.fetch(new Request(`https://do/v1/hub/${keys.hubId}/evict`, { method: "POST", body: JSON.stringify({ at }) }));
+  assert.deepEqual(await (await evict(Date.now() - 1)).json(), { evicted: false });
+  assert.equal((await evict("now")).status, 400);
+  assert.equal(newer.ws.closed, null);
+});
+
+test("news that does not arrive is tried again on the alarm, the directory's and the old region's alike", async (t) => {
+  const w = world(t);
+  const keys = await newHubKeys();
+  const old = await w.connect(keys, "me");
+  w.tick(60_000);
+  const failing = new Set(["PUT", "POST"]);
+  w.hook.before = (_name, request) => {
+    if (/region$|evict$/.test(new URL(request.url).pathname) && failing.has(request.method)) throw new Error("unavailable");
+  };
+  const next = await w.connect(keys, "weur");
+  const object = w.object(next.name);
+  const fire = async () => {
+    w.tick(PUBLISH_RETRY_MS);
+    await object.relay.alarm();
+    await settle();
+  };
+  assert.equal(next.ws.texts()[1]!.t, "welcome", "the hub is not kept waiting for it");
+  assert.equal((w.record(keys.hubId) as { region: string }).region, "me");
+  assert.ok(object.alarm.at !== null && object.alarm.at <= Date.now() + PUBLISH_RETRY_MS);
+  await fire();
+  assert.equal((w.record(keys.hubId) as { region: string }).region, "me", "still failing");
+  assert.ok(object.alarm.at !== null && object.alarm.at > Date.now(), "and tried again later, not at once");
+  failing.delete("PUT");
+  await fire();
+  assert.equal((w.record(keys.hubId) as { region: string }).region, "weur");
+  assert.equal(old.ws.closed, null, "the region it left has not heard yet");
+  failing.delete("POST");
+  await fire();
+  assert.equal(closeCode(old.ws), CODE.REPLACED, "remembered from the first answer");
+  assert.deepEqual(w.serving(), [next.name]);
+  // Everyone told: no alarm is left once the takeover bucket's is over.
+  await fire();
+  assert.equal(object.alarm.at, null);
+  assert.equal(next.ws.closed, null);
+});
+
+test("a slow directory: a second try never overlaps the first, and the region left is told all the same", async (t) => {
+  const w = world(t);
+  const keys = await newHubKeys();
+  const id = keys.hubId;
+  const old = await w.connect(keys, "me");
+  w.tick(60_000);
+  let go = () => {};
+  const held = new Promise<void>((resolve) => (go = resolve));
+  let evictions = 0;
+  w.hook.before = (_name, request) => {
+    if (request.method === "PUT") return held;
+    // The first word to the region it left is lost.
+    if (request.url.endsWith("/evict") && evictions++ === 0) throw new Error("unavailable");
+  };
+  const next = await w.connect(keys, "weur");
+  const object = w.object(next.name);
+  const puts = () => w.asked.filter((a) => a === `${id} PUT /v1/hub/${id}/region`).length;
+  assert.equal(puts(), 2, "one each");
+  w.tick(PUBLISH_RETRY_MS);
+  await object.relay.alarm();
+  await settle();
+  assert.equal(puts(), 2, "still waiting for the first answer");
+  assert.ok(object.alarm.at! > Date.now(), "looked at again later, not at once");
+  go();
+  await settle();
+  assert.equal(old.ws.closed, null);
+  w.tick(PUBLISH_RETRY_MS);
+  await object.relay.alarm();
+  await settle();
+  assert.equal(closeCode(old.ws), CODE.REPLACED);
+  assert.deepEqual(w.serving(), [next.name]);
+});
+
+test("a hub that moves and is taken over in its new region at once still leaves nothing in the old one", async (t) => {
+  const w = world(t);
+  const keys = await newHubKeys();
+  const old = await w.connect(keys, "me");
+  w.tick(1_000);
+  let go = () => {};
+  const held = new Promise<void>((resolve) => (go = resolve));
+  w.hook.before = (_name, request) => (request.method === "PUT" ? held : undefined);
+  const moved = await w.connect(keys, "weur");
+  w.tick(10);
+  const again = await w.connect(keys, "weur");
+  assert.equal(closeCode(moved.ws), CODE.REPLACED);
+  go();
+  await settle();
+  assert.equal(closeCode(old.ws), CODE.REPLACED);
+  assert.equal(again.ws.closed, null);
+  assert.deepEqual(w.serving(), [`weur:${keys.hubId}`]);
+});
+
+/** A hub on the object named by its id alone, as before regions. */
+async function legacyHub(w: ReturnType<typeof world>, keys: HubKeys) {
+  const { relay } = w.object(keys.hubId);
+  await relay.fetch(new Request(`${ORIGIN}/v1/hub/connect/${keys.hubId}?cards=1`, { headers: { Upgrade: "websocket" } }));
+  const ws = lastServer!;
+  const challenge = base64urlDecode(ws.texts()[0]!.challenge as string)!;
+  const nonce = crypto.getRandomValues(new Uint8Array(16));
+  const ts = Date.now();
+  const sig = new Uint8Array(
+    await crypto.subtle.sign({ name: "Ed25519" }, keys.privateKey, new Uint8Array(authMessage(ORIGIN, challenge, nonce, ts, keys.publicKey))),
+  );
+  await relay.webSocketMessage(ws, JSON.stringify({
+    t: "auth", v: 1, origin: ORIGIN, hub_key: keys.hubKey, challenge: base64urlEncode(challenge), nonce: base64urlEncode(nonce), ts, sig: base64urlEncode(sig),
+  }));
+  await settle();
+  return ws;
+}
+
+test("a hub connected before regions is still reached, and replaced when it comes back through its region", async (t) => {
+  const w = world(t);
+  const keys = await newHubKeys();
+  const id = keys.hubId;
+  const old = await legacyHub(w, keys);
+  assert.equal("region" in old.texts()[1]!, false, "its welcome names none");
+  const device = await w.tunnel(id, "?r=me");
+  assert.equal(device.response.status, 101);
+  assert.equal(device.region, null);
+  assert.equal(device.ws.closed, null);
+  assert.equal(opens(old), 1);
+  assert.deepEqual(await (await w.ask(`/v1/hub/${id}/status`)).json(), { online: true });
+  assert.equal(knownRegions.size, 0, "nothing to remember: the next connect gives it a region");
+  w.tick(1_000);
+  await w.connect(keys, "weur");
+  assert.equal(closeCode(old), CODE.REPLACED);
+  assert.equal(closeCode(device.ws), CODE.HUB_GONE);
+  assert.deepEqual(w.serving(), [`weur:${id}`]);
+  // Rolled back: an older Worker sends it to the object named by its id again. The record goes, and so does the region's.
+  w.tick(1_000);
+  const back = await legacyHub(w, keys);
+  assert.equal(back.closed, null);
+  assert.equal(w.record(id), undefined);
+  assert.deepEqual(w.serving(), [id]);
+  assert.equal((await w.tunnel(id)).ws.closed, null);
+  assert.equal(opens(back), 1);
+});
+
+test("an object still on code from before regions (404 for its record) is asked for the hub itself", async (t) => {
+  const w = world(t);
+  const keys = await newHubKeys();
+  const old = await legacyHub(w, keys);
+  const real = w.object(keys.hubId).relay;
+  w.object(keys.hubId).relay = Object.assign(Object.create(real) as Relay, {
+    fetch: (request: Request) => (request.url.endsWith("/region") ? Promise.resolve(new Response("not found\n", { status: 404 })) : real.fetch(request)),
+  });
+  assert.equal((await w.tunnel(keys.hubId)).ws.closed, null);
+  assert.equal(opens(old), 1);
+});
+
+test("a hub that is nowhere: 4004, offline and 503 as ever, with no region and no sign of where it was looked for", async (t) => {
+  const w = world(t);
+  const keys = await newHubKeys();
+  const id = keys.hubId;
+  const card = `/c/${id}/Q2FyZHNBcmVQdWJsaWNMaW5r`;
+  const check = async (what: string) => {
+    for (const query of ["", "?r=me", "?r=weur"]) {
+      const { response, ws } = await w.tunnel(id, query);
+      assert.equal(response.status, 101, what);
+      assert.deepEqual(ws.closed, { code: CODE.HUB_OFFLINE, reason: "hub offline" });
+      const status = await w.ask(`/v1/hub/${id}/status${query}`);
+      assert.deepEqual(await status.json(), { online: false });
+      const page = await w.ask(`${card}${query}`);
+      assert.equal(page.status, 503);
+      assert.match(await page.text(), /offline/);
+      for (const answer of [response, status, page]) {
+        assert.equal(answer.headers.get(OFFLINE_HEADER), null, what);
+        assert.equal(answer.headers.get(REGION_HEADER), null, what);
+      }
+    }
+  };
+  await check("never seen");
+  const hub = await w.connect(keys, "me");
+  await w.object(hub.name).relay.webSocketClose(hub.ws, 1000, "", true);
+  await check("gone");
+});
+
+test("status, cards and the push check go the same way, and name the region a browser may read", async (t) => {
+  const w = world(t);
+  const keys = await newHubKeys();
+  const id = keys.hubId;
+  const hub = await w.connect(keys, "me", "?cards=1");
+  const status = await w.ask(`/v1/hub/${id}/status?r=weur`);
+  assert.deepEqual(await status.json(), { online: true });
+  assert.equal(status.headers.get(REGION_HEADER), "me");
+  assert.equal(status.headers.get("access-control-expose-headers"), REGION_HEADER);
+  // A stale region is asked first: the hub still gets the card once, whole.
+  const pending = w.ask(`/c/${id}/Q2FyZHNBcmVQdWJsaWNMaW5r/action?r=weur`, { method: "POST", body: "{}" });
+  await settle();
+  const cards = hub.ws.frames().filter((f) => f.kind === "card-open");
+  assert.equal(cards.length, 1);
+  assert.equal(new TextDecoder().decode(cards[0]!.body), "{}");
+  const send = (frame: Frame) => w.object(hub.name).relay.webSocketMessage(hub.ws, encode(frame).slice().buffer as ArrayBuffer);
+  await send({ kind: "card-head", stream: cards[0]!.stream, status: 200, head: new TextEncoder().encode('{"headers":[]}') });
+  await send({ kind: "data", stream: cards[0]!.stream, payload: new TextEncoder().encode("done") });
+  await send({ kind: "close", stream: cards[0]!.stream, code: 1000, reason: "" });
+  const answer = await pending;
+  assert.equal(await answer.text(), "done");
+  assert.equal(answer.headers.get(REGION_HEADER), "me");
+  // A hub that is here and takes no downloads is not looked for elsewhere.
+  const none = await w.since(() => w.ask(`/d/${id}/Q2FyZHNBcmVQdWJsaWNMaW5r`))();
+  assert.equal(none.value.status, 503);
+  assert.deepEqual(none.asked, [`me:${id} POST /d/${id}`]);
+});
+
+test("an MCP body too long to send twice is sent once, to where the hub is", async (t) => {
+  const w = world(t);
+  const keys = await newHubKeys();
+  const id = keys.hubId;
+  const hub = await w.connect(keys, "me", "?mcp=1");
+  const body = new Uint8Array(200 * 1024).fill(7);
+  const from = w.asked.length;
+  const pending = w.ask(`/mcp/${id}?r=weur`, { method: "POST", body, headers: { "Content-Type": "application/json", "Content-Length": String(body.length) } });
+  const arrived = () => hub.ws.frames().reduce((n, f) => n + (f.kind === "card-open" ? f.body.length : f.kind === "data" ? f.payload.length : 0), 0);
+  for (let i = 0; i < 100 && arrived() < body.length; i++) await settle();
+  assert.equal(arrived(), body.length);
+  assert.deepEqual(w.asked.slice(from).filter((a) => a.includes("/mcp/")), [`me:${id} POST /mcp/${id}`]);
+  const { stream } = hub.ws.frames().find((f) => f.kind === "card-open")!;
+  const send = (frame: Frame) => w.object(hub.name).relay.webSocketMessage(hub.ws, encode(frame).slice().buffer as ArrayBuffer);
+  await send({ kind: "card-head", stream, status: 204, head: new TextEncoder().encode('{"headers":[]}') });
+  assert.equal((await pending).status, 204);
+  await w.object(hub.name).relay.webSocketClose(hub.ws, 1000, "", true);
+  const offline = await w.ask(`/mcp/${id}`, { method: "POST", body, headers: { "Content-Type": "application/json", "Content-Length": String(body.length) } });
+  assert.equal(offline.status, 503);
+});
+
+test("an object that fails is passed over for a tunnel or a status, never for a card: that may have been acted on", async (t) => {
+  const w = world(t);
+  const keys = await newHubKeys();
+  const id = keys.hubId;
+  await w.connect(keys, "me", "?cards=1");
+  let down = `weur:${id}`;
+  w.hook.before = (name) => {
+    if (name === down) throw new Error("overloaded");
+  };
+  assert.equal((await w.tunnel(id, "?r=weur")).region, "me");
+  assert.deepEqual(await (await w.ask(`/v1/hub/${id}/status?r=weur`)).json(), { online: true });
+  await assert.rejects(w.ask(`/c/${id}/Q2FyZHNBcmVQdWJsaWNMaW5r/action?r=weur`, { method: "POST", body: "{}" }), /overloaded/);
+  // The hub's own object failing is never "offline": nobody can say.
+  down = `me:${id}`;
+  knownRegions.clear();
+  assert.equal((await w.ask(`/v1/hub/${id}/status?r=weur`)).status, 503);
+  down = id;
+  assert.equal((await w.ask(`/v1/hub/${id}/status?r=weur`)).status, 503);
+});
+
+test("the record and the eviction are the relay's own: no caller reaches them, and the directory takes only a region", async (t) => {
+  const w = world(t);
+  const keys = await newHubKeys();
+  const id = keys.hubId;
+  const hub = await w.connect(keys, "me");
+  const from = w.asked.length;
+  for (const path of [`/v1/hub/${id}/region`, `/v1/hub/${id}/evict`, `/v1/hub/${id}/connected`]) {
+    assert.equal((await w.ask(path)).status, 404, path);
+    for (const method of ["PUT", "POST"]) assert.equal((await w.ask(path, { method, body: '{"region":"oc","at":9e15}' })).status, 405, path);
+  }
+  assert.equal(w.asked.length, from, "no object is woken");
+  const put = (body: string) => w.object(id).relay.fetch(new Request(`https://do/v1/hub/${id}/region`, { method: "PUT", body }));
+  for (const bad of ["", "null", "{}", '{"region":"mars","at":1}', '{"region":"oc"}', '{"region":"oc","at":"1"}']) {
+    assert.equal((await put(bad)).status, 400, bad);
+  }
+  // A clock that runs ahead does not outrank every connection to come.
+  assert.equal((await put(`{"region":"oc","at":${Date.now() + 3_600_000}}`)).status, 200);
+  assert.equal((w.record(id) as { updatedAt: number }).updatedAt, Date.now());
+  assert.equal(hub.ws.closed, null);
+  // A damaged record is no record.
+  w.object(id).stored.set(REGION_KEY, { region: "mars", rev: 1, updatedAt: 1 });
+  const read = await w.object(id).relay.fetch(new Request(`https://do/v1/hub/${id}/region`));
+  assert.deepEqual(await read.json(), { region: null });
+});

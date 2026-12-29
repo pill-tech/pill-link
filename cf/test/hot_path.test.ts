@@ -1,6 +1,7 @@
 // The relay's hot path: a hub's fair-use byte bucket (4029, no timer),
-// hub → device data forwarded without a copy (and only its own bytes), and a
-// pump that keeps its fastest beat while a large frame drains mid-way.
+// hub → device data forwarded without a copy (and only its own bytes), a pump
+// that keeps its fastest beat while a large frame drains mid-way, sockets looked
+// up without a scan, and nothing left waiting for the pump that could go now.
 
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
@@ -25,6 +26,7 @@ Object.assign(globalThis, {
 
 type Relay = {
   webSocketMessage(ws: FakeSocket, message: string | ArrayBuffer): Promise<void>;
+  webSocketClose(ws: FakeSocket, code: number, reason: string, wasClean: boolean): Promise<void>;
 };
 type ByteBucketLike = { take(bytes: number, now: number): boolean; tokens: number };
 const relayModule = (await import(new URL("../src/hub_relay.ts", import.meta.url).href)) as {
@@ -36,8 +38,12 @@ const relayModule = (await import(new URL("../src/hub_relay.ts", import.meta.url
   HUB_RATE_LIMIT: string;
   PUMP_MIN_MS: number;
   MAX_FRAME: number;
+  MAX_HELD_TO_DEVICES: number;
+  MAX_HUB_BUFFERED: number;
+  BASE_WINDOW: number;
 };
-const { HubRelay, ByteBucket, CODE, HUB_BYTES_BURST, HUB_BYTES_PER_SEC, HUB_RATE_LIMIT, PUMP_MIN_MS, MAX_FRAME } = relayModule;
+const { HubRelay, ByteBucket, CODE, HUB_BYTES_BURST, HUB_BYTES_PER_SEC, HUB_RATE_LIMIT, PUMP_MIN_MS, MAX_FRAME, MAX_HELD_TO_DEVICES, MAX_HUB_BUFFERED, BASE_WINDOW } =
+  relayModule;
 
 const MiB = 1024 * 1024;
 const WRITE_TIMEOUT_MS = 1_000;
@@ -89,8 +95,13 @@ function setup(t: TestContext, env: Record<string, string> = {}, streams = 2) {
     (_, i) => new FakeSocket(["dev", `s:${i + 1}`], { r: "dev", s: "open", id: i + 1, cr: 8 * MiB, ow: 0, dr: 0, ip: "ip", at: now }),
   );
   const sockets = [hub, ...devices];
+  /** How often the object went through all its sockets. */
+  const scans = { count: 0 };
   const ctx = {
-    getWebSockets: (tag: string) => sockets.filter((ws) => ws.tags.includes(tag)),
+    getWebSockets: (tag: string) => {
+      scans.count++;
+      return sockets.filter((ws) => ws.tags.includes(tag));
+    },
     setWebSocketAutoResponse: () => {},
     acceptWebSocket: () => {},
     storage: {
@@ -102,12 +113,13 @@ function setup(t: TestContext, env: Record<string, string> = {}, streams = 2) {
       delete: async () => {},
     },
   };
-  const relay = new HubRelay(ctx, { PILL_LINK_WRITE_TIMEOUT_MS: String(WRITE_TIMEOUT_MS), ...env });
+  const wake = () => new HubRelay(ctx, { PILL_LINK_WRITE_TIMEOUT_MS: String(WRITE_TIMEOUT_MS), ...env });
+  const relay = wake();
   const internals = relay as unknown as { pumpTimer: unknown; pumpDelay: number; pumpDueAt: number };
   const fromDevice = (device: FakeSocket, size: number) => relay.webSocketMessage(device, new Uint8Array(size).buffer);
   const fromHub = (stream: number, payload: Uint8Array) =>
     relay.webSocketMessage(hub, encode({ kind: "data", stream, payload }).slice().buffer as ArrayBuffer);
-  return { relay, hub, devices, internals, fromDevice, fromHub, tick: (ms: number) => t.mock.timers.tick(ms) };
+  return { relay, wake, scans, hub, devices, internals, fromDevice, fromHub, tick: (ms: number) => t.mock.timers.tick(ms) };
 }
 
 // ------------------------------------------------------------ fair use
@@ -210,9 +222,9 @@ test("a large frame draining mid-way keeps the pump at its fastest beat and the 
   const size = 512 * 1024;
   device.unsent = size;
   await s.fromHub(1, new Uint8Array(size));
-  // The device drains 512 bytes every beat: never a whole frame within the write timeout, but always moving.
+  // The device drains 256 bytes every beat: never a whole frame within the write timeout, but always moving.
   for (let ms = 0; ms < 3 * WRITE_TIMEOUT_MS; ms += PUMP_MIN_MS) {
-    device.unsent -= 512;
+    device.unsent -= 256;
     s.tick(PUMP_MIN_MS);
     assert.equal(s.internals.pumpDelay, PUMP_MIN_MS, `beat at ${ms} ms`);
   }
@@ -234,4 +246,99 @@ test("new bytes in flight bring a backed-off pump beat forward", async (t) => {
   s.devices[1]!.unsent = 16 * 1024;
   await s.fromHub(2, new Uint8Array(16 * 1024));
   assert.ok(s.internals.pumpDueAt - Date.now() <= PUMP_MIN_MS, `${s.internals.pumpDueAt - Date.now()} ms`);
+});
+
+// ------------------------------------------------------------ lookups
+
+const data = (stream: number, size: number) => encode({ kind: "data", stream, payload: new Uint8Array(size) }).slice().buffer as ArrayBuffer;
+
+test("frames and credit look sockets up, never scan them: one reading of the object's sockets per wake, however many frames", async (t) => {
+  const s = setup(t, {}, 50);
+  for (let i = 0; i < 200; i++) {
+    await s.fromHub(1 + (i % 50), new Uint8Array(1000));
+    await s.fromDevice(s.devices[i % 50]!, 1000);
+  }
+  assert.equal(s.scans.count, 2, "the hub's sockets once, the devices' once");
+  assert.equal(s.hub.frames().filter((f) => f.kind === "data").length, 200);
+  assert.ok(s.devices.every((d) => d.received().length === 4));
+});
+
+test("after a hibernation the object finds the same hub and streams again, and none that ended before it", async (t) => {
+  const s = setup(t, {}, 3);
+  const [a, b, c] = s.devices as [FakeSocket, FakeSocket, FakeSocket];
+  await s.fromHub(1, new Uint8Array(10));
+  await s.relay.webSocketClose(a, 1000, "", true);
+  // Evicted from memory: a new object over the same sockets, knowing only their attachments.
+  const woken = s.wake();
+  s.scans.count = 0;
+  await woken.webSocketMessage(s.hub, data(2, 20));
+  await woken.webSocketMessage(s.hub, data(1, 20));
+  await woken.webSocketMessage(c, new Uint8Array(30).buffer);
+  assert.deepEqual(b.received().map((m) => m.length), [20]);
+  assert.deepEqual(a.received().map((m) => m.length), [10], "a stream that ended gets nothing");
+  assert.deepEqual(s.hub.frames().at(-1), { kind: "data", stream: 3, payload: new Uint8Array(30) });
+  assert.equal(s.scans.count, 2);
+  // Woken by the hub's own close: its devices are told, and nothing finds it after.
+  const again = s.wake();
+  await again.webSocketClose(s.hub, 1006, "", false);
+  assert.equal(b.closed?.code, CODE.HUB_GONE);
+  assert.equal(c.closed?.code, CODE.HUB_GONE);
+});
+
+test("every way a stream or a hub ends takes it out of the lookup at once", async (t) => {
+  const s = setup(t, {}, 5);
+  const [a, b, c, d, e] = s.devices as [FakeSocket, FakeSocket, FakeSocket, FakeSocket, FakeSocket];
+  await s.fromHub(1, new Uint8Array(1));
+  const index = () => (s.relay as unknown as { sockets: { hub: unknown; devices: Map<number, unknown> } }).sockets;
+  assert.deepEqual([...index().devices.keys()], [1, 2, 3, 4, 5]);
+  await s.relay.webSocketClose(a, 1000, "", true);
+  await s.relay.webSocketMessage(s.hub, encode({ kind: "close", stream: 2, code: 1000, reason: "" }).slice().buffer as ArrayBuffer);
+  await s.relay.webSocketMessage(c, "text");
+  assert.deepEqual([...index().devices.keys()], [4, 5]);
+  assert.equal(index().hub, s.hub);
+  // The hub breaks the protocol: it goes, and its last streams with it.
+  await s.relay.webSocketMessage(s.hub, "text");
+  assert.equal(index().hub, null);
+  assert.equal(index().devices.size, 0);
+  assert.deepEqual([b, d, e].map((ws) => ws.closed?.code), [1000, CODE.HUB_GONE, CODE.HUB_GONE]);
+});
+
+// ------------------------------------------------------------ nothing waits that could go
+
+test("a device's queued frames go with its next one, and other streams' with the hub's next grant: no pump beat between", async (t) => {
+  const s = setup(t);
+  const [a, b] = s.devices as [FakeSocket, FakeSocket];
+  const sent = () => s.hub.frames().flatMap((f) => (f.kind === "data" ? [`${f.stream}:${f.payload.length}`] : []));
+  // The hub's socket is full: both streams' frames wait here.
+  s.hub.unsent = MAX_HUB_BUFFERED;
+  await s.fromDevice(a, 1);
+  await s.fromDevice(a, 2);
+  await s.fromDevice(b, 3);
+  assert.deepEqual(sent(), []);
+  // It drains. The clock has not moved, so the pump has not run.
+  s.hub.unsent = 0;
+  await s.fromDevice(a, 4);
+  assert.deepEqual(sent(), ["1:1", "1:2", "1:4"], "in order, at once");
+  await s.relay.webSocketMessage(s.hub, encode({ kind: "window", stream: 1, credit: 1 }).slice().buffer as ArrayBuffer);
+  assert.deepEqual(sent(), ["1:1", "1:2", "1:4", "2:3"]);
+  s.tick(10);
+  assert.equal(s.internals.pumpTimer, undefined);
+  assert.equal((s.relay as unknown as { heldFromDevices: number }).heldFromDevices, 0);
+});
+
+test("bytes that drained since the last beat never count against the hub's budget: no stream is refused for them", async (t) => {
+  const s = setup(t, {}, 15);
+  const frame = 512 * 1024 - 128;
+  // 14 streams' windows, none drained: the budget to the byte.
+  for (const d of s.devices.slice(0, 14)) d.unsent = Number.MAX_SAFE_INTEGER;
+  for (let id = 1; id <= 14; id++) for (let i = 0; i < 4; i++) await s.fromHub(id, new Uint8Array(frame));
+  assert.equal(14 * BASE_WINDOW, MAX_HELD_TO_DEVICES);
+  for (const d of s.devices.slice(0, 14)) d.unsent = 0;
+  await s.fromHub(15, new Uint8Array(frame));
+  assert.equal(s.devices[14]!.closed, null);
+  assert.equal(s.devices[14]!.received().length, 1);
+});
+
+test("the pump's fastest beat is 2 ms", () => {
+  assert.equal(PUMP_MIN_MS, 2);
 });

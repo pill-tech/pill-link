@@ -107,11 +107,15 @@ function setup(t: TestContext) {
   hub.tags = ["hub"];
   const sockets: FakeSocket[] = [hub];
   const alarms: number[] = [];
+  const alarmOptions: unknown[] = [];
+  const waited: Promise<unknown>[] = [];
   let failing: Failing = null;
+  let held: Promise<void> = Promise.resolve();
   const fail = (call: Exclude<Failing, null>) => {
     if (failing === call) throw new Error(`storage ${call} failed`);
   };
   const ctx = {
+    waitUntil: (work: Promise<unknown>) => void waited.push(work),
     getWebSockets: (tag: string) => sockets.filter((ws) => ws.tags.includes(tag)),
     setWebSocketAutoResponse: () => {},
     acceptWebSocket: (ws: FakeSocket, tags: string[]) => {
@@ -120,12 +124,14 @@ function setup(t: TestContext) {
     },
     storage: {
       getAlarm: async () => {
+        await held;
         fail("getAlarm");
         return null;
       },
-      setAlarm: async (at: number) => {
+      setAlarm: async (at: number, options?: unknown) => {
         fail("setAlarm");
         alarms.push(at);
+        alarmOptions.push(options);
       },
       deleteAlarm: async () => {},
       get: async () => undefined,
@@ -137,7 +143,13 @@ function setup(t: TestContext) {
   const request = (path: string) =>
     new Request(`http://relay.test${path}`, { headers: { "CF-Connecting-IP": "192.0.2.1" } });
   return {
-    relay, hub, sockets, alarms, now,
+    relay, hub, sockets, alarms, alarmOptions, waited, now,
+    /** Storage answers nothing until the function this returns is called. */
+    holdStorage: () => {
+      let go = () => {};
+      held = new Promise((resolve) => (go = resolve));
+      return go;
+    },
     failStorage: (call: Failing) => {
       failing = call;
     },
@@ -198,10 +210,30 @@ for (const call of ["getAlarm", "setAlarm"] as const) {
       ["open", "ping"],
       "the hub hears the Open, then the probe",
     );
+    // The upgrade never waited for storage: the probe is unmarked as its alarm fails, just after.
+    await new Promise((resolve) => setImmediate(resolve));
     assert.equal(s.probe(), 0);
     assert.deepEqual(s.alarms, []);
   });
 }
+
+test("tunnel: the upgrade is answered, Open and Ping sent, while storage has yet to answer for the probe's alarm", async (t) => {
+  const s = setup(t);
+  const go = s.holdStorage();
+  const answer = (await s.tunnel()) as Response & { webSocket: unknown };
+  assert.equal(answer.status, 101);
+  assert.ok(answer.webSocket instanceof FakeSocket);
+  assert.deepEqual(s.hub.frames().map((f) => f.kind), ["open", "ping"]);
+  assert.equal(s.probe(), s.now, "marked: one probe, however many tunnels open meanwhile");
+  assert.deepEqual(s.alarms, [], "nothing of the alarm is stored yet");
+  await s.tunnel();
+  assert.equal(s.pings(), 1);
+  go();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(s.alarms, [s.now + PROBE_TIMEOUT_MS], "then the probe is timed out as ever");
+  assert.equal(s.waited.length, 2, "the object's event is kept up until then");
+  assert.deepEqual(s.alarmOptions, [{ allowUnconfirmed: true }], "and its write holds no message back");
+});
 
 test("a hub that answers a probe whose alarm failed is heard, and not probed again", async (t) => {
   const s = setup(t);

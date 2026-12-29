@@ -1070,9 +1070,9 @@ test("the Worker routes POST /v1/push/send to the push relay and keeps every oth
   const hubs = {
     idFromName: (name: string) => name,
     get: (name: string) => ({
-      fetch: async (url: string) => {
-        asked.push(`${name} ${url}`);
-        return Response.json({ connected });
+      fetch: async (request: Request) => {
+        asked.push(`${name} ${request.url}`);
+        return request.url.endsWith("/region") ? new Response("not found", { status: 404 }) : Response.json({ connected });
       },
     }),
   };
@@ -1093,9 +1093,9 @@ test("the Worker routes POST /v1/push/send to the push relay and keeps every oth
   }
   const limited = await worker.fetch(post(await signed({ ts: Date.now() })), { ...env, PUSH_LIMITER: limiter(false) }, wctx);
   assert.equal(limited.status, 429);
-  // The hub's own object was asked, once, whether it is connected; it is held to the smaller allowance when not.
+  // The hub's own object (no region on record: the one named by its id) was asked, once, whether it is connected; it is held to the smaller allowance when not.
   const { hubId } = await hub(1);
-  assert.deepEqual(asked, [`${hubId} https://do/v1/hub/${hubId}/connected`]);
+  assert.deepEqual(asked, [`${hubId} https://do/v1/hub/${hubId}/region`, `${hubId} https://do/v1/hub/${hubId}/connected`]);
   connected = false;
   assert.equal((await worker.fetch(post(await signed({ ts: Date.now() })), env, wctx)).status, 429);
   // Nobody else can ask that.

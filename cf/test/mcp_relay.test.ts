@@ -133,7 +133,10 @@ function setup(t: TestContext, options: Options = {}) {
   const woken: Request[] = [];
   env.HUB_RELAY = {
     idFromName: (name: string) => name,
-    get: () => ({ fetch: (request: Request) => (woken.push(request), relay.fetch(request)) }),
+    get: () => ({
+      // The directory's answer is the object's own (no region on record); only what is asked of the hub counts as woken.
+      fetch: (request: Request) => (request.url.endsWith("/region") || woken.push(request), relay.fetch(request)),
+    }),
   };
   const ask = (path: string, init: RequestInit & { duplex?: "half" } = {}, origin = "https://pill.link") =>
     worker.fetch(new Request(`${origin}${path}`, init), env, {});

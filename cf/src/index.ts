@@ -1,6 +1,7 @@
 // The pill.link relay on Cloudflare: a stateless edge Worker that answers
 // plain HTTP itself and hands every hub connection, device tunnel and status
-// lookup to the one Durable Object (HubRelay) that holds that hub_id.
+// lookup to the one Durable Object (HubRelay) that holds that hub: the one in
+// the region the hub dialed from (src/region.ts, src/locate.ts).
 //
 // Routes (parity with crates/server/src/{lib,http}.rs):
 //   GET /                          plain text
@@ -17,6 +18,9 @@
 //   GET /v1/hub/{hub_id}/status    {"online":bool}, CORS *, no-store
 //   WS  /v1/hub/connect/{hub_id}   the hub
 //   WS  /v1/tunnel/{hub_id}        a device
+//                                  Everything that reaches a hub takes ?r=<region>, where the
+//                                  caller last found it (X-Pill-Relay-Region): no lookup when
+//                                  right, one more hop when stale, ignored when not a region.
 //   POST /v1/push/send             a hub's signed, end-to-end encrypted push to
 //                                  APNs or FCM (src/push.ts); stateless, nothing
 //                                  stored or logged (429 past PUSH_LIMITER, and past
@@ -131,6 +135,7 @@ import {
   withSecurityHeaders,
 } from "./http.ts";
 import { type Env, HubRelay } from "./hub_relay.ts";
+import { askHub, hubConnected, placedIn, regionalStub } from "./locate.ts";
 import {
   declaredLength,
   isMcpRoute,
@@ -142,6 +147,7 @@ import {
   mcpError,
   mcpForwardBody,
   mcpMethodAllowed,
+  mcpOffline,
   mcpPreflight,
   mcpRequestHeaders,
   openMcpBody,
@@ -150,6 +156,7 @@ import {
 } from "./mcp.ts";
 import { edgeCountry, emitHubMetric, isPairVisit, metricsEnabled, withEdgeCountry } from "./metrics.ts";
 import { handlePush, PUSH_PATH, pushDeps, type PushEnv } from "./push.ts";
+import { REGION_HEADER, regionOf, requestedRegion } from "./region.ts";
 import { type WellKnownEnv, wellKnown } from "./well_known.ts";
 
 export { HubRelay };
@@ -335,12 +342,13 @@ async function card(request: Request, env: WorkerEnv, url: URL): Promise<Respons
   if (address) headers.set("CF-Connecting-IP", address);
   // For the card's CSP: never a header of the caller's (the request handed on is a fresh one).
   headers.set(CARD_ORIGIN_HEADER, servedAt);
-  const forward = new Request(`https://do${CARD_PREFIX}${target.hubId}`, {
-    method: "POST",
-    headers,
-    body: encodeCardEnvelope(head, body),
-  });
-  return stub(env, target.hubId).fetch(forward);
+  const envelope = encodeCardEnvelope(head, body);
+  return askHub(
+    env,
+    target.hubId,
+    requestedRegion(url),
+    () => new Request(`https://do${CARD_PREFIX}${target.hubId}`, { method: "POST", headers, body: envelope }),
+  );
 }
 
 /**
@@ -379,12 +387,13 @@ async function download(request: Request, env: WorkerEnv, url: URL): Promise<Res
   const headers = new Headers({ "Content-Type": "application/octet-stream" });
   const address = request.headers.get("CF-Connecting-IP");
   if (address) headers.set("CF-Connecting-IP", address);
-  const forward = new Request(`https://do${DOWNLOAD_PREFIX}${target.hubId}`, {
-    method: "POST",
-    headers,
-    body: encodeCardEnvelope(head, new Uint8Array()),
-  });
-  return stub(env, target.hubId).fetch(forward);
+  const envelope = encodeCardEnvelope(head, new Uint8Array());
+  return askHub(
+    env,
+    target.hubId,
+    requestedRegion(url),
+    () => new Request(`https://do${DOWNLOAD_PREFIX}${target.hubId}`, { method: "POST", headers, body: envelope }),
+  );
 }
 
 /**
@@ -443,29 +452,29 @@ async function mcp(request: Request, env: WorkerEnv, url: URL): Promise<Response
     // For the object's own cap on uploads per address; the hub is never told it.
     const address = request.headers.get("CF-Connecting-IP");
     if (address) inner.set("CF-Connecting-IP", address);
-    // `duplex` is Node's (cf/test): its fetch asks for it with a streamed body. Workers ignore it.
-    const init: RequestInit & { duplex: "half" } = {
-      method: "POST",
-      headers: inner,
-      body: mcpForwardBody(encodeCardEnvelope(head, body.opening), pieces, body.total - body.opening.length),
-      duplex: "half",
+    const envelope = encodeCardEnvelope(head, body.opening);
+    const rest = body.total - body.opening.length;
+    const make = () => {
+      // `duplex` is Node's (cf/test): its fetch asks for it with a streamed body. Workers ignore it.
+      const init: RequestInit & { duplex: "half" } = {
+        method: "POST",
+        headers: inner,
+        body: rest > 0 ? mcpForwardBody(envelope, pieces, rest) : envelope,
+        duplex: "half",
+      };
+      return new Request(`https://do${MCP_PREFIX}${target.hubId}`, init);
     };
-    return await stub(env, target.hubId).fetch(new Request(`https://do${MCP_PREFIX}${target.hubId}`, init));
+    const hint = requestedRegion(url);
+    // A body streamed on can be sent once only: where the hub is, is settled first (and remembered for the call).
+    if (rest > 0 && !(await hubConnected(env, target.hubId, hint))) {
+      pieces.cancel();
+      return mcpOffline(route);
+    }
+    return await askHub(env, target.hubId, rest > 0 ? null : hint, make);
   } catch {
     // The caller left partway, or the hub's object could not answer: a script still gets CORS with it.
     return mcpError(route, 503, "relay unavailable");
   }
-}
-
-function stub(env: Env, hubId: string): DurableObjectStub<HubRelay> {
-  return env.HUB_RELAY.get(env.HUB_RELAY.idFromName(hubId));
-}
-
-/** Whether the hub `hubId` holds an authenticated connection to this relay now. Throws when its object cannot say. */
-async function hubConnected(env: Env, hubId: string): Promise<boolean> {
-  const answer = await stub(env, hubId).fetch(`https://do/v1/hub/${hubId}/connected`);
-  if (!answer.ok) throw new Error(`status ${answer.status}`);
-  return ((await answer.json()) as { connected?: unknown }).connected === true;
 }
 
 async function route(request: Request, env: WorkerEnv, ctx: ExecutionContext): Promise<Response> {
@@ -497,7 +506,7 @@ async function route(request: Request, env: WorkerEnv, ctx: ExecutionContext): P
   if (isMcpRoute(path)) return await mcp(request, env, url);
   // Pushes answer 405 to anything but POST themselves.
   if (path === PUSH_PATH) {
-    return await handlePush(request, env, ctx, pushDeps((hubId) => hubConnected(env, hubId)));
+    return await handlePush(request, env, ctx, pushDeps((hubId) => hubConnected(env, hubId, requestedRegion(url))));
   }
   if (request.method !== "GET" && request.method !== "HEAD") return text("method not allowed\n", 405);
 
@@ -519,10 +528,14 @@ async function route(request: Request, env: WorkerEnv, ctx: ExecutionContext): P
     // A reset or overloaded object must still answer with CORS, or browsers
     // report a CORS error instead of the outage.
     try {
-      const answer = await stub(env, hubId).fetch(`https://do/v1/hub/${hubId}/status`);
+      const make = () => new Request(`https://do/v1/hub/${hubId}/status`);
+      const answer = await askHub(env, hubId, requestedRegion(url), make, { repeatable: true });
       if (!answer.ok) throw new Error(`status ${answer.status}`);
       const body = (await answer.json()) as { online?: unknown };
-      return json({ online: body.online === true }, 200, cors);
+      const region = answer.headers.get(REGION_HEADER);
+      // Exposed: a browser reads no header of a WebSocket upgrade, so this is where a web client learns its hub's region.
+      const at: Record<string, string> = region ? { [REGION_HEADER]: region, "Access-Control-Expose-Headers": REGION_HEADER } : {};
+      return json({ online: body.online === true }, 200, { ...cors, ...at });
     } catch {
       return json({ error: "relay unavailable" }, 503, cors);
     }
@@ -540,7 +553,13 @@ async function route(request: Request, env: WorkerEnv, ctx: ExecutionContext): P
     if (!isHubId(hubId)) return text("bad hub id", 400);
     if (!isUpgrade(request)) return text("expected a WebSocket upgrade\n", 426);
     if (!(await allowed(env.HUB_CONNECT_LIMITER, request))) return text("too many hub connection attempts", 429);
-    return stub(env, hubId).fetch(withEdgeCountry(request, metricsEnabled(env)));
+    // Straight to its region's object. The directory hears of it from that object, once the hub has proved its key:
+    // anyone can dial a hub's id, and must not be able to point its devices elsewhere.
+    const region = requestedRegion(url) ?? regionOf(request.cf as IncomingRequestCfProperties | undefined);
+    const forward = withEdgeCountry(request, metricsEnabled(env));
+    const headers = new Headers(forward.headers);
+    headers.set(REGION_HEADER, region);
+    return placedIn(await regionalStub(env, region, hubId).fetch(new Request(forward, { headers })), region);
   }
 
   // WS /v1/tunnel/{hub_id}
@@ -549,7 +568,8 @@ async function route(request: Request, env: WorkerEnv, ctx: ExecutionContext): P
     if (!isHubId(hubId)) return text("bad hub id", 400);
     if (!isUpgrade(request)) return text("expected a WebSocket upgrade\n", 426);
     if (!(await allowed(env.TUNNEL_LIMITER, request))) return text("too many tunnels opened from this address", 429);
-    return stub(env, hubId).fetch(withEdgeCountry(request, metricsEnabled(env)));
+    const forward = withEdgeCountry(request, metricsEnabled(env));
+    return askHub(env, hubId, requestedRegion(url), () => new Request(forward), { repeatable: true });
   }
 
   // No /metrics here: Cloudflare's own analytics cover the relay, and the
