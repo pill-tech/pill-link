@@ -27,20 +27,33 @@ pub(crate) enum DeviceOut {
     Close(u16, String),
 }
 
+/// How long a WebSocket's writer still has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Leave {
+    /// As long as the stream is held.
+    No,
+    /// `CLOSE_DEADLINE`, to send what is queued.
+    InTime,
+    /// None: only what the socket takes without waiting is sent.
+    AtOnce,
+}
+
 /// A stream's hold on its WebSocket's writer. Dropping it lets the socket go.
 ///
 /// The writer takes one frame at a time and waits for the socket to take it,
 /// so what is queued behind a frame the peer never reads is never reached.
-/// `leaving` is apart from the queue so that the writer learns of a close, or
+/// `leave` is apart from the queue so that the writer learns of a close, or
 /// of the drop, while it is stuck, and gives the socket up in time.
 pub(crate) struct DeviceTx {
     out: mpsc::Sender<DeviceOut>,
-    leaving: watch::Sender<bool>,
+    leave: watch::Sender<Leave>,
+    /// Its senders are held beside each half of the socket.
+    socket: watch::Receiver<()>,
 }
 
 impl DeviceTx {
-    pub fn new(out: mpsc::Sender<DeviceOut>, leaving: watch::Sender<bool>) -> Self {
-        Self { out, leaving }
+    pub fn new(out: mpsc::Sender<DeviceOut>, leave: watch::Sender<Leave>, socket: watch::Receiver<()>) -> Self {
+        Self { out, leave, socket }
     }
 
     /// Queues one sealed frame; an error once the writer is gone.
@@ -50,7 +63,27 @@ impl DeviceTx {
 
     /// Starts the time the writer has left to send what is queued.
     pub fn leave(&self) {
-        self.leaving.send_replace(true);
+        self.leave.send_if_modified(|leave| {
+            let first = *leave == Leave::No;
+            if first {
+                *leave = Leave::InTime;
+            }
+            first
+        });
+    }
+
+    /// Lets the socket go with no time to send what it does not take at once,
+    /// whatever was queued or is still held.
+    pub fn let_go(&self) {
+        let _ = self.out.try_send(DeviceOut::Close(close::NORMAL, String::new()));
+        self.leave.send_replace(Leave::AtOnce);
+    }
+
+    /// Ends once the socket is dropped, both halves of it. Until the stream's
+    /// receiver is dropped too, that is only once the writer was cut off.
+    pub async fn gone(&self) {
+        let mut socket = self.socket.clone();
+        while socket.changed().await.is_ok() {}
     }
 
     /// Closes the socket with `code` and `reason`, after what is queued.
@@ -158,6 +191,36 @@ impl FrameTx {
         match self {
             FrameTx::Device(out) => out.close(code, reason).await,
             FrameTx::Hub(stream) => stream.close_now(code, reason),
+        }
+    }
+
+    /// Closes with `last` as the last frame. On a device's WebSocket nothing
+    /// is waited for: what the socket does not take at once is dropped with
+    /// it.
+    pub async fn close_at_once(&self, last: Vec<u8>) -> Result<(), ClientError> {
+        match self {
+            FrameTx::Device(out) => {
+                let queued = out.out.try_send(DeviceOut::Frame(Bytes::from(last)));
+                out.let_go();
+                queued.map_err(|_| stream_ended())
+            }
+            FrameTx::Hub(stream) => {
+                let sent = self.send(last).await;
+                stream.close_now(close::NORMAL, "");
+                sent
+            }
+        }
+    }
+
+    /// Lets the transport go at once, and ends when it is gone: a device's
+    /// WebSocket dropped, or the relay told.
+    pub async fn let_go(&self) {
+        match self {
+            FrameTx::Device(out) => {
+                out.let_go();
+                out.gone().await;
+            }
+            FrameTx::Hub(stream) => stream.close_now(close::NORMAL, ""),
         }
     }
 }

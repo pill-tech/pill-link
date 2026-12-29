@@ -6,14 +6,14 @@ use futures_util::{SinkExt, StreamExt};
 use pill_link_crypto::{DEFAULT_MAX_MESSAGE, Initiator, MAX_SEALED};
 use pill_link_protocol::{HubKey, close};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 
 use crate::stream::SecureStream;
-use crate::transport::{DeviceOut, DeviceTx, FrameRx, FrameTx, Incoming};
+use crate::transport::{DeviceOut, DeviceTx, FrameRx, FrameTx, Incoming, Leave};
 use crate::{ClientError, tls_init, tunnel_url};
 
 /// How long a WebSocket's writer has, in all, once its stream is closed or
@@ -22,6 +22,23 @@ use crate::{ClientError, tls_init, tunnel_url};
 /// that stopped reading would otherwise hold the socket for as long as it
 /// likes, with nothing left on this side that could close it.
 pub(crate) const CLOSE_DEADLINE: Duration = Duration::from_secs(5);
+
+/// How often a writer let go of at once is tried again: the reader may have
+/// had the socket's lock just then.
+const AT_ONCE_TRIES: usize = 3;
+
+/// A WebSocket that takes messages up to `largest`, and holds two of them at
+/// most of what its peer has not read. Without that bound every ping read
+/// while a write is stuck adds a pong to it, for as long as the peer pings.
+/// tungstenite then keeps only the latest pong, and refuses a frame that does
+/// not fit.
+pub(crate) fn socket_config(largest: usize) -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_message_size(Some(largest))
+        .max_frame_size(Some(largest))
+        .write_buffer_size(0)
+        .max_write_buffer_size(2 * largest)
+}
 
 /// How a device opens its tunnel.
 #[derive(Debug, Clone)]
@@ -65,9 +82,7 @@ pub async fn connect_device_url(
     options: DeviceOptions,
 ) -> Result<SecureStream, ClientError> {
     tls_init();
-    let config = WebSocketConfig::default()
-        .max_message_size(Some(MAX_SEALED + 1024))
-        .max_frame_size(Some(MAX_SEALED + 1024));
+    let config = socket_config(MAX_SEALED + 1024);
     let (ws, _) = tokio::time::timeout(
         options.handshake_timeout,
         tokio_tungstenite::connect_async_with_config(url, Some(config), true),
@@ -114,8 +129,9 @@ pub async fn connect_device_url(
 /// Moves sealed frames over a WebSocket, in two tasks: what is sent to
 /// `out`, and what comes in (each binary message one frame, then how the
 /// socket closed). `peer` names the other end in a close reason. The socket
-/// is let go once both ends given here are dropped, whatever the peer does: at
-/// the latest [`CLOSE_DEADLINE`] after the first was closed or dropped.
+/// is let go once both ends given here are dropped, and, whatever the peer
+/// does or is still held here, [`CLOSE_DEADLINE`] after the sending end was
+/// closed or dropped if the close has not left by then.
 pub(crate) fn pump<S>(ws: WebSocketStream<S>, peer: &'static str) -> (DeviceTx, mpsc::Receiver<Incoming>)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -124,7 +140,11 @@ where
 
     let (out_tx, mut out_rx) = mpsc::channel::<DeviceOut>(32);
     let (in_tx, in_rx) = mpsc::channel::<Incoming>(64);
-    let (leaving_tx, mut leaving) = watch::channel(false);
+    let (leave_tx, mut leave) = watch::channel(Leave::No);
+    // One beside each half of the socket, dropped after it.
+    let (writing, socket) = watch::channel(());
+    let reading = writing.clone();
+    let (cut, was_cut) = oneshot::channel::<()>();
 
     let writer = async move {
         loop {
@@ -155,69 +175,109 @@ where
     // deadline is over all of it, and dropping the writer drops its half.
     let overdue = async move {
         // An error is the stream dropped without a close: it is leaving too.
-        let _ = leaving.wait_for(|leaving| *leaving).await;
-        tokio::time::sleep(CLOSE_DEADLINE).await;
+        let _ = leave.wait_for(|leave| *leave != Leave::No).await;
+        let at_once = async {
+            if leave.wait_for(|leave| *leave == Leave::AtOnce).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            () = at_once => {}
+            () = tokio::time::sleep(CLOSE_DEADLINE) => {}
+        }
+        for _ in 0..AT_ONCE_TRIES {
+            tokio::task::yield_now().await;
+        }
     };
     tokio::spawn(async move {
-        tokio::select! {
-            () = writer => {}
-            () = overdue => {}
+        // The writer first: let go of at once, it still sends what the
+        // socket takes without waiting.
+        let overdue = tokio::select! {
+            biased;
+            () = writer => false,
+            () = overdue => true,
+        };
+        // The reader has the other half. It is told only now: a close that
+        // left in time leaves it reading what the peer still says.
+        if overdue {
+            let _ = cut.send(());
+        }
+        drop(writing);
+    });
+
+    let reader = {
+        let in_tx = in_tx.clone();
+        async move {
+            loop {
+                match source.next().await {
+                    Some(Ok(Message::Binary(bytes))) => {
+                        if in_tx.send(Incoming::Frame(bytes)).await.is_err() {
+                            return None;
+                        }
+                    }
+                    Some(Ok(Message::Close(frame))) => {
+                        return Some(match frame {
+                            Some(f) => Incoming::Closed {
+                                code: f.code.into(),
+                                reason: f.reason.as_str().to_owned(),
+                            },
+                            None => Incoming::Closed {
+                                code: 1005,
+                                reason: String::new(),
+                            },
+                        });
+                    }
+                    Some(Ok(Message::Text(_))) => {
+                        return Some(Incoming::Closed {
+                            code: close::PROTOCOL,
+                            reason: format!("text frame from {peer}"),
+                        });
+                    }
+                    Some(Ok(_)) => continue,
+                    Some(Err(err)) => {
+                        return Some(Incoming::Closed {
+                            code: 1006,
+                            reason: err.to_string(),
+                        });
+                    }
+                    None => {
+                        return Some(Incoming::Closed {
+                            code: 1006,
+                            reason: "connection lost".into(),
+                        });
+                    }
+                }
+            }
+        }
+    };
+    let was_cut = async move {
+        // An error is the writer done in time.
+        if was_cut.await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    // The reader stops as soon as nothing takes what it reads (the stream
+    // dropped, or a handshake given up), and when the writer was cut off: else
+    // a peer that never sends nor closes would keep its half of the socket,
+    // and so the socket, open.
+    tokio::spawn(async move {
+        let end = tokio::select! {
+            biased;
+            () = in_tx.closed() => None,
+            () = was_cut => Some(Incoming::Closed {
+                code: 1006,
+                reason: "close timed out".into(),
+            }),
+            end = reader => end,
+        };
+        // Its half of the socket went with it, before this waits for room.
+        drop(reading);
+        if let Some(end) = end {
+            let _ = in_tx.send(end).await;
         }
     });
 
-    // The reader stops as soon as nothing takes what it reads (the stream
-    // dropped, or a handshake given up): else a peer that never sends nor
-    // closes would keep its half of the socket, and so the socket, open.
-    tokio::spawn(async move {
-        let end = loop {
-            let next = tokio::select! {
-                biased;
-                () = in_tx.closed() => return,
-                next = source.next() => next,
-            };
-            match next {
-                Some(Ok(Message::Binary(bytes))) => {
-                    if in_tx.send(Incoming::Frame(bytes)).await.is_err() {
-                        return;
-                    }
-                }
-                Some(Ok(Message::Close(frame))) => {
-                    break match frame {
-                        Some(f) => Incoming::Closed {
-                            code: f.code.into(),
-                            reason: f.reason.as_str().to_owned(),
-                        },
-                        None => Incoming::Closed {
-                            code: 1005,
-                            reason: String::new(),
-                        },
-                    };
-                }
-                Some(Ok(Message::Text(_))) => {
-                    break Incoming::Closed {
-                        code: close::PROTOCOL,
-                        reason: format!("text frame from {peer}"),
-                    };
-                }
-                Some(Ok(_)) => continue,
-                Some(Err(err)) => {
-                    break Incoming::Closed {
-                        code: 1006,
-                        reason: err.to_string(),
-                    };
-                }
-                None => {
-                    break Incoming::Closed {
-                        code: 1006,
-                        reason: "connection lost".into(),
-                    };
-                }
-            }
-        };
-        let _ = in_tx.send(end).await;
-    });
-
-    (DeviceTx::new(out_tx, leaving_tx), in_rx)
+    (DeviceTx::new(out_tx, leave_tx, socket), in_rx)
 }
 
 #[cfg(test)]
@@ -241,10 +301,13 @@ mod tests {
         assert!(ended.is_ok(), "the socket was kept open: {} bytes so far", seen.len());
     }
 
+    /// The largest message on a [`small_socket`].
+    const LARGEST: usize = 64 * 1024;
+
     /// A pumped socket that holds 1 KiB each way, and the peer's raw end.
     async fn small_socket() -> (DeviceTx, mpsc::Receiver<Incoming>, DuplexStream) {
         let (ours, theirs) = tokio::io::duplex(1024);
-        let ws = WebSocketStream::from_raw_socket(ours, Role::Server, None).await;
+        let ws = WebSocketStream::from_raw_socket(ours, Role::Server, Some(socket_config(LARGEST))).await;
         let (out_tx, in_rx) = pump(ws, "the peer");
         (out_tx, in_rx, theirs)
     }
@@ -300,8 +363,114 @@ mod tests {
         let (gone, after) = ping_until_let_go(&mut theirs, Duration::from_secs(600)).await;
         assert!(gone, "the socket was kept open");
         assert!(
-            after < CLOSE_DEADLINE + Duration::from_secs(1),
+            after >= CLOSE_DEADLINE && after < CLOSE_DEADLINE + Duration::from_secs(1),
             "let go after {after:?}"
+        );
+    }
+
+    /// The writer cut off takes the reader with it: a receiving half still
+    /// held, read or not, keeps no socket and hears why.
+    #[tokio::test(start_paused = true)]
+    async fn a_receiver_still_held_at_the_deadline_keeps_no_socket() {
+        for unread in [0, 100] {
+            let (out_tx, mut in_rx, mut theirs) = small_socket().await;
+            let (gone, _) = ping_until_let_go(&mut theirs, Duration::from_secs(1)).await;
+            assert!(!gone);
+            // More than the receiver holds waiting, so the reader waits on it.
+            let frames = [0x82, 0x80 | 1, 0, 0, 0, 0, b'f'].repeat(unread);
+            theirs.write_all(&frames).await.unwrap();
+            out_tx.close(close::NORMAL, "").await;
+            let started = Instant::now();
+            tokio::time::timeout(Duration::from_secs(600), out_tx.gone())
+                .await
+                .expect("the socket was kept open");
+            let after = started.elapsed();
+            assert!(
+                after >= CLOSE_DEADLINE && after < CLOSE_DEADLINE + Duration::from_secs(1),
+                "{unread} unread: let go after {after:?}"
+            );
+            assert!(theirs.write_all(b"x").await.is_err(), "the peer sees it gone");
+            let end = loop {
+                match in_rx.recv().await {
+                    Some(Incoming::Frame(_)) => continue,
+                    end => break end,
+                }
+            };
+            match end {
+                Some(Incoming::Closed { code: 1006, reason }) => assert_eq!(reason, "close timed out"),
+                other => panic!("{unread} unread: {other:?}"),
+            }
+        }
+    }
+
+    /// A close that left in time cuts nothing: what the peer still says is
+    /// read for as long as the receiving half is held.
+    #[tokio::test(start_paused = true)]
+    async fn a_close_taken_in_time_leaves_the_receiver_reading() {
+        let (out_tx, mut in_rx, mut theirs) = small_socket().await;
+        out_tx.close(close::NORMAL, "").await;
+        drop(out_tx);
+        tokio::time::sleep(4 * CLOSE_DEADLINE).await;
+        theirs.write_all(&[0x82, 0x80 | 1, 0, 0, 0, 0, b'f']).await.unwrap();
+        match tokio::time::timeout(Duration::from_secs(1), in_rx.recv()).await {
+            Ok(Some(Incoming::Frame(frame))) => assert_eq!(frame, &b"f"[..]),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Let go of at once, a peer that reads hears the close all the same, and
+    /// one that does not has no socket the moment that is said.
+    #[tokio::test(start_paused = true)]
+    async fn a_close_at_once_tells_a_peer_that_reads_and_waits_for_no_other() {
+        for jammed in [false, true] {
+            let identity = pill_link_crypto::HubIdentity::generate();
+            let initiator = Initiator::new(identity.hub_key());
+            let (session, reply) = pill_link_crypto::respond(&identity, &initiator.hello()).unwrap();
+            let (_, mut opener) = initiator.finish(&reply).unwrap().split();
+            let (out_tx, in_rx, mut theirs) = small_socket().await;
+            let stream = SecureStream::new(session, FrameTx::Device(out_tx), FrameRx::Device(in_rx), 1024);
+            if jammed {
+                let (gone, _) = ping_until_let_go(&mut theirs, Duration::from_secs(1)).await;
+                assert!(!gone);
+            }
+            let (sender, receiver) = stream.split();
+            let started = Instant::now();
+            sender.close_at_once("not paired").await.unwrap();
+            receiver.let_go().await;
+            assert_eq!(started.elapsed(), Duration::ZERO, "jammed {jammed}");
+            assert!(theirs.write_all(b"x").await.is_err(), "jammed {jammed}: still open");
+            if !jammed {
+                let mut peer = WebSocketStream::from_raw_socket(theirs, Role::Client, None).await;
+                match peer.next().await {
+                    Some(Ok(Message::Binary(frame))) => {
+                        let said = (pill_link_crypto::KIND_CLOSE, b"not paired".to_vec());
+                        assert_eq!(opener.open(&frame).unwrap(), said);
+                    }
+                    other => panic!("not told: {other:?}"),
+                }
+                assert!(matches!(peer.next().await, Some(Ok(Message::Close(_)))));
+            }
+        }
+    }
+
+    /// Pongs a peer does not read are held up to two of the largest messages,
+    /// however many pings it sends, and the socket still goes in time.
+    #[tokio::test(start_paused = true)]
+    async fn a_ping_flood_is_held_to_a_bounded_buffer() {
+        let (out_tx, in_rx, mut theirs) = small_socket().await;
+        let mut ping = vec![0x89, 0x80 | 125, 0, 0, 0, 0];
+        ping.resize(6 + 125, b'p');
+        // Sixteen times what may be held.
+        let flood = ping.repeat(16 * 2 * LARGEST / ping.len());
+        theirs.write_all(&flood).await.unwrap();
+        drop((out_tx, in_rx));
+        let mut held = Vec::new();
+        let ended = tokio::time::timeout(CLOSE_DEADLINE, theirs.read_to_end(&mut held)).await;
+        assert!(ended.is_ok(), "the socket was kept open");
+        assert!(
+            held.len() > LARGEST && held.len() <= 2 * LARGEST + 4 * 1024,
+            "{} bytes were held",
+            held.len()
         );
     }
 

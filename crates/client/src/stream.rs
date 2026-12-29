@@ -26,7 +26,7 @@ pub struct SecureReceiver {
     opener: MessageOpener,
     rx: FrameRx,
     ended: bool,
-    _tx: std::sync::Arc<FrameTx>,
+    tx: std::sync::Arc<FrameTx>,
 }
 
 impl SecureStream {
@@ -44,7 +44,7 @@ impl SecureStream {
                 opener: MessageOpener::new(opener, max_message),
                 rx,
                 ended: false,
-                _tx: tx,
+                tx,
             },
         }
     }
@@ -95,13 +95,25 @@ impl SecureSender {
 
     /// Closes the stream with an end-to-end close, then the transport. On a
     /// device's own WebSocket this ends within seconds even if the peer reads
-    /// nothing: what it has not taken by then is dropped with the socket.
+    /// nothing: what it has not taken by then is dropped with the socket, and
+    /// the receiving half's `recv` fails.
+    ///
+    /// `Ok` says the close was queued, not that the peer has it: the last
+    /// messages and the close may still be dropped that way.
     pub async fn close(mut self, reason: &str) -> Result<(), ClientError> {
         let frame = self.sealer.seal_close(reason)?;
         self.tx.leave();
         let sent = self.tx.send(frame).await;
         self.tx.close(close::NORMAL, "").await;
         sent
+    }
+
+    /// [`close`](Self::close), waiting for nothing on a device's own
+    /// WebSocket: a peer that is reading is told, and one that is not is let
+    /// go of without a word. For a peer that is owed no time.
+    pub async fn close_at_once(mut self, reason: &str) -> Result<(), ClientError> {
+        let frame = self.sealer.seal_close(reason)?;
+        self.tx.close_at_once(frame).await
     }
 }
 
@@ -116,6 +128,15 @@ impl SecureReceiver {
     /// The largest message currently taken.
     pub fn max_message(&self) -> usize {
         self.opener.max_message()
+    }
+
+    /// Lets the stream go at once, whatever its sending half still has to
+    /// send, and ends when a device's own WebSocket is really dropped: whoever
+    /// counts open sockets can count this one until then.
+    pub async fn let_go(self) {
+        let Self { rx, tx, .. } = self;
+        drop(rx);
+        tx.let_go().await;
     }
 
     /// The next message; `None` once the other end closed the stream.
