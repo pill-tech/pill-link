@@ -832,6 +832,23 @@ test("a hub that closes before the directory answers, its last alarm gone by: th
   assert.equal(owed(object), undefined);
 });
 
+/** An unlock of a card of `hub`'s, handed to it. Answers what makes it fail: the guard's alarm is a day away. */
+async function unlocking(w: ReturnType<typeof world>, id: string, hub: { ws: FakeSocket; name: string }) {
+  const { relay } = w.object(hub.name);
+  const unlock = w.ask(`/c/${id}/Q2FyZHNBcmVQdWJsaWNMaW5r/unlock?r=${hub.name.split(":")[0]}`, { method: "POST", body: "password=x" });
+  const opened = () => hub.ws.frames().find((f) => f.kind === "card-open");
+  // The guard's digest runs off the thread.
+  for (let i = 0; i < 1_000 && !opened(); i++) await settle();
+  const { stream } = opened()!;
+  const send = (frame: Frame) => relay.webSocketMessage(hub.ws, encode(frame).slice().buffer as ArrayBuffer);
+  return async () => {
+    await send({ kind: "card-head", stream, status: 401, head: new TextEncoder().encode('{"headers":[["x-pill-card-auth","fail"]]}') });
+    await send({ kind: "close", stream, code: 1000, reason: "" });
+    assert.equal((await unlock).status, 401);
+    await settle();
+  };
+}
+
 test("a failed unlock's alarm, a day away, never replaces the one set meanwhile for a region that is owed", async (t) => {
   const w = world(t);
   const keys = await newHubKeys();
@@ -857,11 +874,7 @@ test("a failed unlock's alarm, a day away, never replaces the one set meanwhile 
   assert.equal(owed(object), undefined);
   assert.equal(hub.ws.closed, null);
 
-  const unlock = w.ask(`/c/${id}/Q2FyZHNBcmVQdWJsaWNMaW5r/unlock?r=weur`, { method: "POST", body: "password=x" });
-  const opened = () => hub.ws.frames().find((f) => f.kind === "card-open");
-  // The guard's digest runs off the thread.
-  for (let i = 0; i < 1_000 && !opened(); i++) await settle();
-  const { stream } = opened()!;
+  const fail = await unlocking(w, id, hub);
   // The failure's record reads that no alarm is set; the first answer comes before it has set its own.
   let release = () => {};
   const reading = new Promise<void>((resolve) => (release = resolve));
@@ -875,11 +888,7 @@ test("a failed unlock's alarm, a day away, never replaces the one set meanwhile 
   w.hook.before = (_name, request) => {
     if (request.url.endsWith("/evict")) throw new Error("unavailable");
   };
-  const send = (frame: Frame) => object.relay.webSocketMessage(hub.ws, encode(frame).slice().buffer as ArrayBuffer);
-  await send({ kind: "card-head", stream, status: 401, head: new TextEncoder().encode('{"headers":[["x-pill-card-auth","fail"]]}') });
-  await send({ kind: "close", stream, code: 1000, reason: "" });
-  assert.equal((await unlock).status, 401);
-  await settle();
+  await fail();
   assert.equal(reads, 1);
   assert.equal(object.alarm.at, null);
   assert.ok((object.stored.get(GUARD_SWEEP_KEY) as number) >= Date.now() + 24 * 3_600_000);
@@ -889,6 +898,34 @@ test("a failed unlock's alarm, a day away, never replaces the one set meanwhile 
   await settle();
   assert.deepEqual(owed(object)!.left.map((e) => e.region), ["me"]);
   assert.equal(object.alarm.at, Date.now() + PUBLISH_RETRY_MS);
+});
+
+test("a failed unlock while a region is owed leaves its alarm where it is: the guard's own is a day away", async (t) => {
+  const w = world(t);
+  const keys = await newHubKeys();
+  const old = await w.connect(keys, "me");
+  w.tick(60_000);
+  w.hook.before = (_name, request) => {
+    if (request.url.endsWith("/evict")) throw new Error("unavailable");
+  };
+  // Three connections: the takeover bucket's alarm, 5 s for each, comes after the region's.
+  for (let i = 0; i < 2; i++) await w.connect(keys, "weur", "?cards=1");
+  const hub = await w.connect(keys, "weur", "?cards=1");
+  const object = w.object(hub.name);
+  const due = Date.now() + PUBLISH_RETRY_MS;
+  assert.equal(owed(object)!.due, due);
+  assert.equal(object.alarm.at, due);
+
+  await (await unlocking(w, keys.hubId, hub))();
+  assert.ok((object.stored.get(GUARD_SWEEP_KEY) as number) >= Date.now() + 24 * 3_600_000, "the failure is kept, to be swept");
+  assert.equal(object.alarm.at, due, "the sooner alarm stands");
+  // And it tells the region.
+  w.hook.before = null;
+  w.tick(PUBLISH_RETRY_MS);
+  await object.relay.alarm();
+  await settle();
+  assert.equal(closeCode(old.ws), CODE.REPLACED);
+  assert.equal(owed(object), undefined);
 });
 
 test("one object with two regions still to tell reaches both, and news of an older move does not touch the newest", async (t) => {
@@ -1277,6 +1314,40 @@ test("a hub connected before regions is still reached, and replaced when it come
   assert.deepEqual(w.serving(), [id]);
   assert.equal((await w.tunnel(id)).ws.closed, null);
   assert.equal(opens(back), 1);
+});
+
+test("a hub back in the region the directory still owes: that is forgotten, and the alarm set to what is next", async (t) => {
+  const w = world(t);
+  const keys = await newHubKeys();
+  const id = keys.hubId;
+  await w.connect(keys, "me");
+  w.tick(60_000);
+  w.hook.before = (_name, request) => {
+    if (request.url.endsWith("/evict")) throw new Error("unavailable");
+  };
+  // On the directory's own object the record still names the region the hub left, which is the directory's to tell.
+  for (let i = 0; i < 3; i++) await legacyHub(w, keys);
+  const directory = w.object(id);
+  const start = Date.now();
+  assert.equal((w.record(id) as { region: string }).region, "me");
+  assert.deepEqual(owed(directory)!.left.map((e) => e.region), ["me"]);
+  assert.equal(directory.alarm.at, start + PUBLISH_RETRY_MS);
+
+  w.tick(1_000);
+  const back = await w.connect(keys, "me");
+  const { rv } = back.ws.deserializeAttachment() as { rv?: number };
+  assert.equal(rv, (w.record(id) as { rev: number }).rev, "the directory answered: its changes do not wait for themselves");
+  assert.equal(owed(directory), undefined);
+  // What is next is the takeover bucket, full again 5 s for each of the three connections after the last.
+  assert.equal(directory.alarm.at, start + 15_000);
+  assert.deepEqual(w.serving(), [back.name]);
+  // The directory takes the next move too, and nothing is left behind.
+  w.hook.before = null;
+  const next = await w.connect(keys, "weur");
+  assert.equal((w.record(id) as { region: string }).region, "weur");
+  await drain(w);
+  assert.equal(closeCode(back.ws), CODE.REPLACED);
+  assert.deepEqual(w.serving(), [next.name]);
 });
 
 test("an object still on code from before regions (404 for its record) is asked for the hub itself", async (t) => {
