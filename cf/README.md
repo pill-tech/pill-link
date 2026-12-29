@@ -12,13 +12,19 @@ speak the same protocol to the same clients.
              ┌─────────────── Worker (stateless, every edge) ───────────────┐
  browser ──► │ /, /healthz, /pair/{id}, /secret/{id}, /.well-known/*: here  │
  hub ──────► │ /v1/hub/connect/{id}, /v1/tunnel/{id}, /v1/hub/{id}/status ──┼──► HubRelay DO
-             └───────────────────────────────────────────────────────────────┘   idFromName(hub_id)
+             └───────────────────────────────────────────────────────────────┘   <region>:<hub_id>
 ```
+
+A hub's object is made in the region the hub dials from. The object named by the hub id alone is its
+directory: it keeps which region that is, for callers that do not name it (docs/protocol.md,
+"Regions").
 
 | File | What |
 | --- | --- |
 | `src/index.ts` | the Worker: routing, `/healthz`, `/pair`, `/secret` (to `PILL_LINK_SECRETS_URL`, else `PILL_LINK_APP_URL/secret`), status, security headers, optional per-address rate limits |
 | `src/hub_relay.ts` | `HubRelay`: auth, takeover, frames, flow control, hibernation |
+| `src/region.ts` | the nine region codes, which one a request comes from, `?r=`, and what an isolate remembers of where hubs are (4,096 hubs, 60 s each) |
+| `src/locate.ts` | which object a request for a hub goes to: the region the caller names, the one remembered, then the directory's |
 | `src/auth.ts` | hub ids, origins, strict Ed25519 auth (checked against `web/test/vectors.json`) |
 | `src/frame.ts` | the binary frame codec, byte for byte as `crates/protocol/src/frame.rs` |
 | `src/http.ts` | pure HTTP helpers shared by both, `secretRedirect` (where `/secret` sends a browser) among them |
@@ -59,12 +65,17 @@ An authenticated hub with idle tunnels lets its object hibernate, and nothing wa
   way.
 - No `setInterval`, no recurring alarm. Alarms are one-shot: the 10 s auth timeout while a hub has
   not answered its challenge, a 10 s liveness probe of a quiet hub (only when a tunnel opens or its
-  status is asked), and the expiry of the hub's takeover bucket about 30 s after it last connected.
+  status is asked), the expiry of the hub's takeover bucket about 30 s after it last connected, and,
+  only when a call between objects failed, another try at telling the hub's directory where it is
+  (every 10 s while the hub is connected) or a region it left that it moved. The latter goes on with
+  the hub gone, so its waits double from 10 s to 5 minutes at most (about 12 wakes an hour for a
+  region that never answers); a new move or connection of the hub starts them over, and it ends once
+  the region answers.
   The pump runs only while bytes are in flight: unsent in a socket's buffer (`bufferedAmount`), or
   waiting for the hub's credit; credit for what drained at once goes back with the frame itself.
   Its beat backs off to 64 ms at most, so its timer (which keeps the object from hibernating, and
   so billed) outlives the last bytes' drain by at most that. Bytes leaving a socket mid-frame count
-  as progress, so it stays at its fastest beat (5 ms) while a large frame drains, and new bytes in
+  as progress, so it stays at its fastest beat (2 ms) while a large frame drains, and new bytes in
   flight bring a backed-off beat forward.
 - **A hub that times out, with no other peer, costs nothing after it.** A `bye` or close queued on
   a black-holed socket keeps the object's WebSocket pump awake (and billed, 60 s a minute) until
@@ -116,12 +127,14 @@ So the bill is requests and messages actually relayed, not connected time.
   data not yet drained to devices 28 MiB, device data waiting for the hub 12 MiB, the hub socket's
   unsent bytes 8 MiB (48 MiB). Card bodies waiting for their callers have a budget of their own,
   8 MiB, never the tunnels' (56 MiB in all).
-- **Concurrency.** Hub → device: 8 streams downloading at once in full flight (two of them grown to
-  8 MiB, the rest at their 2 MiB Open window), or 14 that have not grown, before the next frame is
-  refused (4029 "relay buffer full"). Device → hub: what the hub has credited goes on into its
-  socket (8 MiB unsent at most), and 12 MiB more waits here: 3 lines uploading 512 KiB pieces with
-  6 MiB each unanswered (18 MiB) fit in those 20 MiB, toward a hub that has stopped reading. Past
-  it, the stream holding the most is closed (4029).
+- **Concurrency.** Hub → device: a stream opens with a 4 MiB window and grows to 8 MiB. What streams
+  have past 2 MiB each comes out of 12 MiB per hub; once that is spent, a stream opens with what is
+  left, never under 2 MiB. So 8 streams downloading at once are in full flight (two grown to 8 MiB
+  and six at 2 MiB, or six at their 4 MiB Open window and two at 2 MiB), or 14 at 2 MiB each, before
+  the next frame is refused (4029 "relay buffer full"). Device → hub: what the hub has credited goes
+  on into its socket (8 MiB unsent at most), and 12 MiB more waits here: 3 lines uploading 512 KiB
+  pieces with 6 MiB each unanswered (18 MiB) fit in those 20 MiB, toward a hub that has stopped
+  reading. Past it, the stream holding the most is closed (4029).
 
 ### Billing alerts (recommended for a hosted relay)
 
@@ -288,9 +301,9 @@ not:
 | Relay → hub pings | binary `Ping` every 20 s, drops a silent hub after 60 s (4014) | none while idle; a hub's RFC 6455 pings are answered by the edge. A hub quiet for a ping interval gets one `Ping` frame when a tunnel opens or its status is asked, and 10 s to answer (else 4014, tunnels 4012) |
 | Device pings | WebSocket pings every 20 s; answered pings count as activity | none sent; text `ping` → `pong` at the edge; RFC 6455 pings answered by the edge |
 | Idle tunnels | closed after 300 s with no traffic (4008) | kept; a dead peer is noticed when the edge closes its socket |
-| Window toward devices | the `window` of `welcome`, fixed | the Open frame's 2 MiB (two 512 KiB frames: a hub agrees a fragment only when two of its sealed frames fit), grown fourfold at the first grant to 8 MiB, while every stream's growth together stays within 12 MiB per hub (a hub adds any Window credit it gets to its own; only data past the grown window ends a stream, 4000) |
+| Window toward devices | the `window` of `welcome`, fixed | the Open frame's 4 MiB (less once the hub's growth is spent, never under 2 MiB: two 512 KiB frames, as a hub agrees a fragment only when two of its sealed frames fit), grown to 8 MiB at the first grant, while what every stream has past 2 MiB together stays within 12 MiB per hub. A stream that sends its device nothing for 10 s gives its growth back, and one that has yet to carry a real transfer does when another needs it (a hub adds any Window credit it gets to its own; only data past the grown window ends a stream, 4000) |
 | Device data without credit | held back over TCP | waits in memory: 8 MiB per stream and 12 MiB per hub, else 4029 "relay buffer full". A full hub budget closes the stream holding the most (the sender itself when no other holds strictly more than it would), so one flooding device cannot keep others from queueing. Nothing of it sent on for 300 s → 4008 "the hub is not reading" |
-| Hub data not yet drained to devices | held back over TCP | its own budget of 28 MiB per hub (8 streams in full flight: 6 Open windows and two grown to 8 MiB; each stream's window already bounds it), else that stream 4029 "relay buffer full". Device data never counts against it, so devices flooding the hub cannot end the hub's streams to anyone else |
+| Hub data not yet drained to devices | held back over TCP | its own budget of 28 MiB per hub (8 streams in full flight: 8 × 2 MiB and the 12 MiB of growth they share; each stream's window already bounds it), else that stream 4029 "relay buffer full". Device data never counts against it, so devices flooding the hub cannot end the hub's streams to anyone else |
 | Hub → device credit | handed back when the write to the device completes; device not reading 45 s → 4008 | handed back as the bytes drain from the device socket (`bufferedAmount`), checked as each hub frame is forwarded and by the pump only while some have not drained, coalesced per quarter window; nothing drained for 45 s → 4008 "the device is not reading". A `bufferedAmount` the relay cannot read (not a finite number ≥ 0, or a throwing getter) counts as nothing drained: 4008 "the relay cannot read the device socket's buffer" |
 | Hub not reading | write timeout 45 s → 4014 | device data waits while the hub socket has 8 MiB unsent; nothing drained for 45 s → 4014 "the hub is not reading", with no `bye` (it would only queue behind what the hub never took). A `bufferedAmount` the relay cannot read counts as full, and a count becoming readable again is not progress: 4014 "the relay cannot read the hub socket's buffer" |
 | Device message larger than `max_frame` | refused at its frame header (1009) | the runtime reads the whole message first (up to 32 MiB), then 1009 |
@@ -304,7 +317,7 @@ not:
 | Text `ping` from a hub after `welcome` | 4000 (unexpected text) | `pong` (the same auto-response covers every socket of the object) |
 | Card bodies (`/c/…`) | streamed as the hub sends them, within the CardOpen window; 2 MiB per hub and 16 MiB relay-wide of their own | wait in the object until the caller reads them, at most CardOpen's 256 KiB window per card and within an 8 MiB card budget of their own, never the tunnels' (else cut off, 4029 "card buffer full"); cut off after 30 s unread or 300 s in all; at most 64 cards at once per hub (never more than a quarter of the stream cap), counted until the caller has read the last byte, sharing the hub's stream cap with tunnels (503 busy past it); off (404) without a cards origin or `PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN` |
 | Card unlock guard | in memory, gone on restart | one record per card in the hub's object storage, under a SHA-256 of `<hub_id>/<token>` (never the token), deleted by a one-shot alarm once nothing in it matters (24 h after the last failure or lock end) |
-| Logs and storage | short id prefixes in its own log; nothing on disk | no logs of its own, Workers Logs off; per hub id, a takeover bucket in DO storage until full again (~30 s), the time of the last dead-socket reset (`shed`, until a later alarm finds it over 2 minutes old; never given an alarm of its own), pending one-shot alarms, and card unlock guard records (above). Cloudflare sees every request. The zone's Network Error Logging (NEL) must be off: with it on, browsers report failed requests to `a.nel.cloudflare.com` with their full URLs, hub ids included |
+| Logs and storage | short id prefixes in its own log; nothing on disk | no logs of its own, Workers Logs off; per hub id, a takeover bucket in DO storage until full again (~30 s), the time of the last dead-socket reset (`shed`, until a later alarm finds it over 2 minutes old; never given an alarm of its own), pending one-shot alarms, card unlock guard records (above), and where the hub is: its directory object keeps the region code, how many times the hub moved and when it last connected, and the object it moved to keeps, until they have answered, the regions it left (region code, Cloudflare's hash of the object's name, the move's number and time, when to try next and how many tries there were). Cloudflare sees every request. The zone's Network Error Logging (NEL) must be off: with it on, browsers report failed requests to `a.nel.cloudflare.com` with their full URLs, hub ids included |
 
 **Checked on staging (Cloudflare's edge, 2026-12-09).** When the relay closed a device's
 *hibernatable* socket (4012 when the hub left, 4000 from a stream the hub closed), the close frame

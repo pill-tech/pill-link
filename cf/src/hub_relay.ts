@@ -421,6 +421,16 @@ export const REGION_KEY = "region";
 export const EVICT_KEY = "evict";
 /** After a directory (or the region a hub left) could not be told of a hub's move, how long until the next try. */
 export const PUBLISH_RETRY_MS = 10_000;
+/** The most the wait for a region the hub left grows to ({@link evictRetryMs}). */
+export const EVICT_RETRY_MAX_MS = 300_000;
+/**
+ * How long until the regions a hub left are told again, after `tries` alarms that did not reach them all: 10 s, then
+ * twice as long each time, 5 minutes at most. Those tries go on with the hub gone, so one that never answers must not
+ * wake this object every 10 s for good.
+ */
+export function evictRetryMs(tries: number): number {
+  return Math.min(EVICT_RETRY_MAX_MS, PUBLISH_RETRY_MS * 2 ** tries);
+}
 const REPLACED_REASON = "replaced by a newer connection of this hub";
 
 /** A token bucket: `burst` at once, then one every `everyMs`. */
@@ -641,12 +651,15 @@ interface Eviction {
 interface Evictions {
   /** When to try next. */
   due: number;
+  /** Alarms spent on them since the hub last moved or authenticated here ({@link evictRetryMs}). */
+  tries: number;
   left: Eviction[];
 }
 
 function asEvictions(value: unknown): Evictions | null {
-  const { due, left } = (value ?? {}) as { due?: unknown; left?: unknown };
-  return typeof due === "number" && Array.isArray(left) && left.length > 0 ? { due, left: left as Eviction[] } : null;
+  const { due, tries, left } = (value ?? {}) as { due?: unknown; tries?: unknown; left?: unknown };
+  if (typeof due !== "number" || !Array.isArray(left) || left.length === 0) return null;
+  return { due, tries: typeof tries === "number" && tries >= 0 ? tries : 0, left: left as Eviction[] };
 }
 
 /** The directory's answer to the hub's newest connection. */
@@ -1320,7 +1333,8 @@ export class HubRelay extends DurableObject<Env> {
     await this.editEvictions((kept) => {
       if (kept === null || !due(kept.due)) return kept;
       tell = true;
-      return { ...kept, due: now + PUBLISH_RETRY_MS };
+      const tries = kept.tries + 1;
+      return { ...kept, tries, due: now + evictRetryMs(tries) };
     });
     if (tell) this.untilDone(this.sendEvictions());
     await this.forgetTakeoverIfFull(now);
@@ -1698,8 +1712,10 @@ export class HubRelay extends DurableObject<Env> {
       // The directory names the region left this once only: kept before anything else, and told even if this
       // connection has been taken over or closed meanwhile.
       if (claimed?.previous) await this.keepEviction(att.id, claimed.previous, claimed);
+      // The hub is back in the same region: what is still owed from before is tried at once, its waits short again.
+      const owed = claimed?.previous ? true : await this.hastenEvictions();
       this.published(ws, claimed?.rev);
-      if (claimed?.previous) await this.sendEvictions();
+      if (owed) await this.sendEvictions();
     } catch {
       const hub = authed();
       if (!hub) return;
@@ -1753,12 +1769,32 @@ export class HubRelay extends DurableObject<Env> {
     return { rev, at: updatedAt, previous: record.region };
   }
 
-  /** Keeps in storage that the object in `region`, which the hub left, is to be told; the alarm sees to it. */
+  /**
+   * Keeps in storage that the object in `region`, which the hub left, is to be told; the alarm sees to it. The
+   * directory's answers may arrive out of order: what is owed that region for a later move stays, as told of the
+   * earlier one only, it would keep the connection the later move left there.
+   */
   private async keepEviction(hubId: string, region: Region, { rev, at }: Claimed): Promise<void> {
     const due = Date.now() + PUBLISH_RETRY_MS;
     const eviction: Eviction = { region, object: regionalObject(this.env, region, hubId), rev, at };
-    await this.editEvictions((kept) => ({ due, left: [...(kept?.left ?? []).filter((e) => e.region !== region), eviction] }));
+    await this.editEvictions((kept) => {
+      const left = kept?.left ?? [];
+      if (left.some((e) => e.region === region && e.rev >= rev)) return kept;
+      return { due, tries: 0, left: [...left.filter((e) => e.region !== region), eviction] };
+    });
     await this.armAlarm(due);
+  }
+
+  /** Starts the waits between tries over for the regions still to be told. Whether there are any. */
+  private async hastenEvictions(): Promise<boolean> {
+    const due = Date.now() + PUBLISH_RETRY_MS;
+    let owed = false;
+    await this.editEvictions((kept) => {
+      owed = kept !== null;
+      return kept && { ...kept, due, tries: 0 };
+    });
+    if (owed) await this.armAlarm(due);
+    return owed;
   }
 
   /** Changes what is kept to `edit`'s answer (null: nothing); the same one back writes nothing. */

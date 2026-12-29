@@ -1,6 +1,6 @@
 // Where a hub's Durable Object lives (src/region.ts, src/locate.ts and the
 // directory in src/hub_relay.ts): the Worker over real HubRelay objects, one
-// per name, with hubs that prove real keys. Run from test/index.test.ts.
+// per name, with hubs that prove real keys.
 //
 // - A hub's connection lives in the object of the region it dials from; its
 //   directory learns of it only once the hub has proved its key.
@@ -173,11 +173,13 @@ const index = (await import(new URL("../src/index.ts", import.meta.url).href)) a
   HubRelay: new (ctx: unknown, env: unknown) => Relay;
 };
 const { knownRegions } = (await import(new URL("../src/locate.ts", import.meta.url).href)) as { knownRegions: RegionCache };
-const { CODE, REGION_KEY, EVICT_KEY, PUBLISH_RETRY_MS } = (await import(new URL("../src/hub_relay.ts", import.meta.url).href)) as {
+const { CODE, REGION_KEY, EVICT_KEY, PUBLISH_RETRY_MS, EVICT_RETRY_MAX_MS, evictRetryMs } = (await import(new URL("../src/hub_relay.ts", import.meta.url).href)) as {
   CODE: Record<string, number>;
   REGION_KEY: string;
   EVICT_KEY: string;
   PUBLISH_RETRY_MS: number;
+  EVICT_RETRY_MAX_MS: number;
+  evictRetryMs(tries: number): number;
 };
 
 const ORIGIN = "https://pill.link";
@@ -299,6 +301,8 @@ function world(t: TestContext) {
 async function settle(): Promise<void> {
   for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
 }
+/** What an object still has to tell the regions its hub left. */
+const owed = (object: Obj) => object.stored.get(EVICT_KEY) as { due: number; left: { region: string; rev: number }[] } | undefined;
 const closeCode = (ws: FakeSocket) => ws.closed?.code;
 const opens = (ws: FakeSocket) => ws.frames().filter((f) => f.kind === "open").length;
 
@@ -632,13 +636,13 @@ for (const [what, leave] of [
     object.restart();
     for (let i = 0; i < 2; i++) {
       assert.ok(object.alarm.at !== null, "the alarm stands with no hub to hold it");
-      w.tick(PUBLISH_RETRY_MS);
+      w.tick(owed(object)!.due - Date.now());
       await object.relay.alarm();
       await settle();
       assert.equal(old.ws.closed, null);
     }
     down = false;
-    w.tick(PUBLISH_RETRY_MS);
+    w.tick(owed(object)!.due - Date.now());
     await object.relay.alarm();
     await settle();
     assert.equal(closeCode(old.ws), CODE.REPLACED);
@@ -673,6 +677,122 @@ test("one object with two regions still to tell reaches both, and news of an old
   assert.deepEqual(w.serving(), [last.name]);
   for (const name of [c.name, last.name]) assert.equal(w.object(name).stored.has(EVICT_KEY), false);
 });
+
+test("a directory's answer two moves late does not undo what a region is owed for the later move", async (t) => {
+  const w = world(t);
+  const keys = await newHubKeys();
+  const id = keys.hubId;
+  await w.connect(keys, "me");
+  w.tick(1_000);
+  // The directory records the move at once (revision 2); its answer is on its way for two more moves.
+  let go = () => {};
+  const held = new Promise<void>((resolve) => (go = resolve));
+  const { relay } = w.object(id);
+  w.object(id).relay = Object.assign(Object.create(relay) as Relay, {
+    fetch: async (request: Request) => {
+      const answer = await relay.fetch(request);
+      await held;
+      return answer;
+    },
+  });
+  const first = await w.connect(keys, "weur");
+  w.object(id).relay = relay;
+  w.tick(1_000);
+  const back = await w.connect(keys, "me");
+  assert.equal(closeCode(first.ws), CODE.REPLACED);
+  w.tick(1_000);
+  // The region it leaves again cannot be told.
+  let down = true;
+  w.hook.before = (_name, request) => {
+    if (down && request.url.endsWith("/evict")) throw new Error("unavailable");
+  };
+  const last = await w.connect(keys, "weur");
+  const object = w.object(last.name);
+  assert.deepEqual(owed(object)!.left.map((e) => [e.region, e.rev]), [["me", 4]]);
+  go();
+  await settle();
+  assert.deepEqual(owed(object)!.left.map((e) => [e.region, e.rev]), [["me", 4]], "the late answer is of revision 2");
+  assert.equal(back.ws.closed, null);
+  down = false;
+  w.tick(owed(object)!.due - Date.now());
+  await object.relay.alarm();
+  await settle();
+  assert.equal(closeCode(back.ws), CODE.REPLACED);
+  assert.equal(last.ws.closed, null);
+  assert.deepEqual(w.serving(), [last.name], "one region serves it");
+  assert.equal(owed(object), undefined);
+});
+
+/** A hub that moved from `me`, whose object there does not answer (until `up`), to `weur`. */
+async function unreachable(t: TestContext) {
+  const w = world(t);
+  const keys = await newHubKeys();
+  const old = await w.connect(keys, "me");
+  w.tick(60_000);
+  let down = true;
+  const tried: number[] = [];
+  w.hook.before = (name, request) => {
+    if (!name.startsWith("me:") || !request.url.endsWith("/evict")) return;
+    tried.push(Date.now());
+    if (down) throw new Error("unavailable");
+  };
+  const moved = await w.connect(keys, "weur");
+  const object = w.object(moved.name);
+  /** The object's next alarm, whatever it is for. */
+  const wake = async () => {
+    w.tick(object.alarm.at! - Date.now());
+    await object.relay.alarm();
+    await settle();
+  };
+  /** Wakes until the region has been tried `n` more times; how long each wait was. */
+  const waits = async (n: number) => {
+    const from = tried.length;
+    while (tried.length < from + n) await wake();
+    return tried.slice(from).map((at, i) => at - tried[from + i - 1]!);
+  };
+  return { w, keys, old, moved, object, tried, wake, waits, up: () => void (down = false) };
+}
+
+test("a region that never answers is tried less and less often, 5 minutes apart at most, and forgotten once it answers", async (t) => {
+  assert.deepEqual([0, 1, 2, 3, 4, 5, 6, 5_000].map(evictRetryMs), [10_000, 20_000, 40_000, 80_000, 160_000, 300_000, 300_000, 300_000]);
+  const { w, old, moved, object, tried, wake, waits, up } = await unreachable(t);
+  const start = Date.now();
+  assert.deepEqual(tried, [start], "told at once");
+  // The hub goes; what is owed does not, nor how often it was tried, though the object is forgotten from memory.
+  await object.relay.webSocketClose(moved.ws, 1000, "", true);
+  assert.deepEqual(await waits(2), [10_000, 20_000]);
+  object.restart();
+  assert.deepEqual(await waits(5), [40_000, 80_000, 160_000, EVICT_RETRY_MAX_MS, EVICT_RETRY_MAX_MS]);
+  let wakes = 0;
+  for (const end = Date.now() + 3_600_000; object.alarm.at! <= end; wakes++) await wake();
+  assert.equal(wakes, 12, "an hour of it");
+  assert.equal(old.ws.closed, null);
+  up();
+  await wake();
+  assert.equal(closeCode(old.ws), CODE.REPLACED);
+  assert.equal(owed(object), undefined);
+  assert.equal(object.alarm.at, null, "nothing wakes it again");
+  assert.deepEqual(w.serving(), []);
+});
+
+for (const [what, again] of [
+  ["authenticates again", ["weur"]],
+  ["moves again", ["apac", "weur"]],
+] as const) {
+  test(`a hub that ${what} has the region it left tried at once, and the waits start over`, async (t) => {
+    const { w, keys, old, object, tried, waits, up } = await unreachable(t);
+    assert.deepEqual(await waits(6), [10_000, 20_000, 40_000, 80_000, 160_000, EVICT_RETRY_MAX_MS]);
+    w.tick(60_000);
+    for (const from of again) await w.connect(keys, from);
+    assert.equal(tried.at(-1), Date.now());
+    assert.deepEqual(await waits(3), [10_000, 20_000, 40_000]);
+    up();
+    await waits(1);
+    assert.equal(closeCode(old.ws), CODE.REPLACED);
+    assert.equal(owed(object), undefined);
+    assert.deepEqual(w.serving(), [`weur:${keys.hubId}`]);
+  });
+}
 
 test("once the directory knows, the alarm set to tell it again is gone", async (t) => {
   const w = world(t);
