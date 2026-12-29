@@ -14,7 +14,11 @@
 import type { Env, HubRelay } from "./hub_relay.ts";
 import { isValidRegion, OFFLINE_HEADER, type Region, REGION_HEADER, RegionCache } from "./region.ts";
 
-/** What this isolate remembers of where hubs are. Only what a connected hub's object, or the directory, said. */
+/**
+ * What this isolate remembers of where hubs are: only what the directory said, where the hub then was. Finding a hub
+ * by a caller's `?r=`, or by what is remembered, adds nothing and renews nothing: the directory is asked again within
+ * REGION_CACHE_TTL_MS, however busy the hub is.
+ */
 export const knownRegions = new RegionCache();
 
 /** The object that holds a hub's connection when it dials from `region`. */
@@ -87,13 +91,10 @@ interface Found {
   region: Region | null;
 }
 
-/** Keeps what `found` says of where the hub is. Whether it is there. */
-function learn(hubId: string, found: Found): boolean {
+/** Whether the hub is where `found` was asked; if not, that it was there is forgotten. */
+function isHere(hubId: string, found: Found): boolean {
   const here = !found.answer.headers.has(OFFLINE_HEADER);
-  if (found.region) {
-    if (here) knownRegions.set(hubId, found.region);
-    else knownRegions.drop(hubId, found.region);
-  }
+  if (!here && found.region) knownRegions.drop(hubId, found.region);
   return here;
 }
 
@@ -125,7 +126,7 @@ async function find(env: Env, hubId: string, hint: Region | null, make: () => Re
     if (last.offline) discard(last.offline.answer);
     last.offline = null;
     const found = { answer, region };
-    if (learn(hubId, found)) return found;
+    if (isHere(hubId, found)) return found;
     last.offline = found;
     return null;
   };
@@ -141,9 +142,12 @@ async function find(env: Env, hubId: string, hint: Region | null, make: () => Re
       if (found) return found;
     }
     // The directory decides: what the object it names said, or failed to say, is the answer.
+    const at = Date.now();
     const recorded = await recordedRegion(env, hubId);
     if (!asked.has(recorded)) {
       const found = await ask(recorded);
+      // Known since the directory was asked: the hub's own answer (a card's, say) may have taken long.
+      if (found && recorded) knownRegions.set(hubId, recorded, at);
       if (found) return found;
     }
     if (failed.has(recorded)) throw failed.get(recorded);
@@ -184,7 +188,7 @@ export async function locateHub(env: Env, hubId: string, hint: Region | null): P
  */
 export async function askOnce(env: Env, hubId: string, region: Region | null, request: Request): Promise<Response> {
   const answer = await (region ? regionalStub(env, region, hubId) : canonicalStub(env, hubId)).fetch(request);
-  learn(hubId, { answer, region });
+  isHere(hubId, { answer, region });
   return forCaller(answer, null);
 }
 

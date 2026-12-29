@@ -88,13 +88,14 @@ export function regionOf(cf: EdgeLocation | null | undefined): Region {
   return BY_CONTINENT.get(continent) ?? DEFAULT_REGION;
 }
 
-/** How long a Worker isolate trusts what it learned of a hub's region, and of how many hubs. */
+/** How long a Worker isolate trusts what the directory said of a hub's region, used or not, and of how many hubs. */
 export const REGION_CACHE_TTL_MS = 60_000;
 export const REGION_CACHE_MAX = 4096;
 
 /**
- * Hub id → region, in one Worker isolate's memory: least recently used out first. Only a shortcut: a wrong entry
- * costs a hop (its object says it has no hub), never an answer.
+ * Hub id → region, in one Worker isolate's memory: least recently used out first. Reading an entry never makes it last
+ * longer: it goes `ttlMs` after the time it was set with. Only a shortcut: a wrong entry costs a hop (its object says
+ * it has no hub), never an answer.
  */
 export class RegionCache {
   private readonly entries = new Map<string, { region: Region; at: number }>();
@@ -119,13 +120,16 @@ export class RegionCache {
     return entry.region;
   }
 
-  set(hubId: string, region: Region, now = Date.now()): void {
+  /** `at`: when it was learned. What was learned later stays. */
+  set(hubId: string, region: Region, at = Date.now()): void {
+    const known = this.entries.get(hubId);
+    if (known && known.at > at) return;
     this.entries.delete(hubId);
     if (this.entries.size >= this.max) {
       const oldest = this.entries.keys().next().value;
       if (oldest !== undefined) this.entries.delete(oldest);
     }
-    this.entries.set(hubId, { region, at: now });
+    this.entries.set(hubId, { region, at });
   }
 
   /** Forgets that `hubId` is in `region` (it was not there); what was learned since stays. */

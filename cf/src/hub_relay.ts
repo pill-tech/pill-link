@@ -1,8 +1,8 @@
 // HubRelay: the Durable Object holding a hub's connection and every device
 // tunnel to it, on the WebSocket Hibernation API. A hub's is named for the
 // region it dials from (`<region>:<hub_id>`, src/region.ts); the one named by
-// the hub id alone is its directory, which keeps only that region ("the
-// directory", below). It held the connection itself before regions, and still
+// the hub id alone is its directory, which keeps only that region, and for a
+// moment the one the hub left ("the directory", below). It held the connection itself before regions, and still
 // does for a hub that comes through a Worker from then.
 //
 // Protocol v1 (docs/protocol.md), with the Rust relay's semantics. What
@@ -417,7 +417,10 @@ export const PUMP_MAX_MS = 64;
 
 /** Where a hub's directory keeps its region ({@link RegionRecord}), in its storage. */
 export const REGION_KEY = "region";
-/** Where the object a hub moved to keeps the ones it left that have yet to be told ({@link Evictions}), in its storage. */
+/**
+ * Where the object a hub moved to keeps the ones it left that have yet to be told ({@link Evictions}), in its storage;
+ * and the hub's directory, until that object has them.
+ */
 export const EVICT_KEY = "evict";
 /** After a directory (or the region a hub left) could not be told of a hub's move, how long until the next try. */
 export const PUBLISH_RETRY_MS = 10_000;
@@ -621,8 +624,8 @@ export function isEstablishedDevice(att: DeviceAttachment, inflightBytes = 0): b
 }
 
 /**
- * All a hub's directory stores: the region of the hub's last connection to prove its key, how many times the hub moved,
- * and when that connection did. Never an address, a token, a URL or anything a hub or device sent.
+ * All a hub's directory stores, but for the regions the hub left until they are handed on ({@link Evictions}): the region
+ * of the hub's last connection to prove its key, how many times the hub moved, and when that connection did. Never an address, a token, a URL or anything a hub or device sent.
  */
 export interface RegionRecord {
   region: Region;
@@ -662,13 +665,17 @@ function asEvictions(value: unknown): Evictions | null {
   return { due, tries: typeof tries === "number" && tries >= 0 ? tries : 0, left: left as Eviction[] };
 }
 
+function isEviction(value: unknown): value is Eviction {
+  const { region, object, rev, at } = (value ?? {}) as Partial<Record<keyof Eviction, unknown>>;
+  return isValidRegion(region) && typeof object === "string" && Number.isFinite(rev) && Number.isFinite(at);
+}
+
 /** The directory's answer to the hub's newest connection. */
 interface Claimed {
-  /** Its revision now, and when it takes that connection to have authenticated (by its own clock at the latest). */
+  /** Its revision now. */
   rev: number;
-  at: number;
-  /** The region the hub left, whose object is still to be told. */
-  previous: Region | null;
+  /** The regions the hub left that the directory still keeps: this object is to keep them, then say so. */
+  left: Eviction[];
 }
 
 /** When the hub of `att` authenticated (before that was kept: when it connected). */
@@ -920,7 +927,7 @@ export class HubRelay extends DurableObject<Env> {
   private readonly publishing = new WeakSet<WebSocket>();
   /** The regions a hub left are being told right now (`sendEvictions`): one round at a time. */
   private evicting = false;
-  /** Changes to the evictions kept in storage, one after another: none is lost to another made meanwhile. */
+  /** Changes to the evictions and the region record in storage, one after another: none is lost to another made meanwhile. */
   private evictionChain: Promise<unknown> = Promise.resolve();
   private readonly dirty = new Set<WebSocket>();
   private flushTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1052,7 +1059,11 @@ export class HubRelay extends DurableObject<Env> {
       return hub ? answer : noHub(answer);
     }
     // Between the hub's own objects and from the Worker's lookup only: the Worker routes no caller to either.
-    if (path.endsWith("/region")) return request.method === "PUT" ? await this.recordRegion(request) : await this.recordedRegion();
+    if (path.endsWith("/region")) {
+      if (request.method === "PUT") return await this.recordRegion(request, parts[3] ?? "");
+      if (request.method === "DELETE") return await this.handedOn(request);
+      return await this.recordedRegion();
+    }
     if (path.endsWith("/evict")) return await this.evictHub(request);
     return new Response("not found\n", { status: 404 });
   }
@@ -1617,6 +1628,11 @@ export class HubRelay extends DurableObject<Env> {
   // authenticated last stands, whichever order its news arrives in, and the object in the region the hub left drops
   // the older one: a hub is never served from two regions. Between regions the directory's revision says which is the
   // older, not their clocks.
+  //
+  // A move and the region it left are recorded in one write. The directory names that region in its answer, and to
+  // every later claim, until the object the hub moved to says it has it in its own storage. If that word never comes
+  // (an object was reset, the hub is gone), the directory's alarm tells the region itself: a lost answer never leaves
+  // an old connection live.
 
   /** The directory's record of where the hub is; `{"region":null}`: none, or the hub is connected to this very object. */
   private async recordedRegion(): Promise<Response> {
@@ -1626,11 +1642,11 @@ export class HubRelay extends DurableObject<Env> {
 
   /**
    * A hub authenticated in `region` at `at`, says its object there. Answers whether that is its newest connection
-   * (`current`) and, when it is, the revision it stands at and the region it left (`previous`), whose object is still to
-   * be told. The time is kept at every newer connection, the region changed or not: this object is soon forgotten from
-   * memory, and an older connection's news may come long after. The revision counts moves only.
+   * (`current`) and, when it is, the revision it stands at and the regions the hub left that this object still keeps
+   * (`left`; `handedOn` ends that). The time is kept at every newer connection, the region changed or not: this object
+   * is soon forgotten from memory, and an older connection's news may come long after. The revision counts moves only.
    */
-  private async recordRegion(request: Request): Promise<Response> {
+  private async recordRegion(request: Request, hubId: string): Promise<Response> {
     const claim = (await request.json().catch(() => null)) as { region?: unknown; at?: unknown } | null;
     const region = claim?.region;
     const claimed = claim?.at;
@@ -1639,18 +1655,71 @@ export class HubRelay extends DurableObject<Env> {
     }
     // Never past this object's own clock: one that runs ahead must not outrank the hub's next connection.
     const at = Math.min(claimed, Date.now());
-    const record = asRegionRecord(await this.ctx.storage.get<unknown>(REGION_KEY));
-    const moved = record?.region !== region;
-    const newest = record?.updatedAt ?? 0;
-    if (moved && at < newest) return Response.json({ current: false });
-    // A hub connected to this object itself (from before regions, or through a Worker from then).
-    const here = this.hub();
-    if (here && authedAt(here.att) > at) return Response.json({ current: false });
-    if (here) this.replaceHub(here);
-    const rev = (record?.rev ?? 0) + (moved ? 1 : 0);
-    if (moved || at > newest) await this.ctx.storage.put(REGION_KEY, { region, rev, updatedAt: at } satisfies RegionRecord);
+    const answer = await this.changeRecord((record) => {
+      const moved = record?.region !== region;
+      const newest = record?.updatedAt ?? 0;
+      if (moved && at < newest) return null;
+      // A hub connected to this object itself (from before regions, or through a Worker from then).
+      const here = this.hub();
+      if (here && authedAt(here.att) > at) return null;
+      if (here) this.replaceHub(here);
+      const rev = (record?.rev ?? 0) + (moved ? 1 : 0);
+      return {
+        record: moved || at > newest ? { region, rev, updatedAt: at } : record,
+        left: moved && record ? { region: record.region, object: regionalObject(this.env, record.region, hubId), rev, at } : null,
+        // Its object replaced what it had of this hub when the hub authenticated there.
+        returned: region,
+      };
+    });
     this.flushIfIdle();
-    return Response.json({ current: true, rev, at, previous: moved ? (record?.region ?? null) : null });
+    return Response.json(answer ? { current: true, ...answer } : { current: false });
+  }
+
+  /**
+   * Changes the record to `change`'s answer (null: nothing changes), and what is kept of the regions the hub left with
+   * it: `left` is added, `returned` (where the hub is now) taken out. Answers the revision and all that is still kept.
+   */
+  private changeRecord(
+    change: (record: RegionRecord | null) => { record: RegionRecord; left: Eviction | null; returned: Region | null } | null,
+  ): Promise<Claimed | null> {
+    return this.inEvictionOrder(async () => {
+      const { storage } = this.ctx;
+      const [stored, evictions, alarm] = await Promise.all([
+        storage.get<unknown>(REGION_KEY),
+        storage.get<unknown>(EVICT_KEY),
+        storage.getAlarm(),
+      ]);
+      const before = asRegionRecord(stored);
+      const kept = asEvictions(evictions);
+      const changed = change(before);
+      if (!changed) return null;
+      const { record, left: gone, returned } = changed;
+      const left = (kept?.left ?? []).filter((e) => e.region !== returned && e.region !== gone?.region);
+      if (gone) left.push(gone);
+      // Nothing is awaited between these writes: storage takes them all or none, so a move is never kept without the
+      // region it left, nor that without its alarm.
+      const writes: Promise<unknown>[] = [];
+      if (record !== before) writes.push(storage.put(REGION_KEY, record));
+      if (gone) {
+        const due = Date.now() + PUBLISH_RETRY_MS;
+        writes.push(storage.put(EVICT_KEY, { due, tries: 0, left } satisfies Evictions));
+        if (alarm === null || alarm > due) writes.push(storage.setAlarm(due));
+      } else if (kept && left.length !== kept.left.length) {
+        // Its time stands: claims asked again and again must not put off this object's own try.
+        writes.push(left.length > 0 ? storage.put(EVICT_KEY, { ...kept, left }) : storage.delete(EVICT_KEY));
+      }
+      await Promise.all(writes);
+      if (kept && left.length === 0) await this.rearm();
+      return { rev: record.rev, left };
+    });
+  }
+
+  /** The object the hub moved to has these regions it left in its own storage: they are its to tell from now on. */
+  private async handedOn(request: Request): Promise<Response> {
+    const { left } = ((await request.json().catch(() => null)) ?? {}) as { left?: unknown };
+    if (!Array.isArray(left) || !left.every(isEviction)) return Response.json({ error: "bad regions" }, { status: 400 });
+    if (await this.forgetEvictions(left)) await this.rearm();
+    return Response.json({ ok: true });
   }
 
   /**
@@ -1682,7 +1751,7 @@ export class HubRelay extends DurableObject<Env> {
   }
 
   /**
-   * Tells the hub's directory that the hub of `ws` is here, then the object in the region it left to let its old
+   * Tells the hub's directory that the hub of `ws` is here, then the objects in the regions it left to let its old
    * connection go (`sendEvictions`). Told there is a newer connection elsewhere, this one goes instead. What fails is
    * tried again (`pu`, on the alarm) for as long as the hub is connected: until then devices that do not know its
    * region miss it.
@@ -1702,20 +1771,20 @@ export class HubRelay extends DurableObject<Env> {
     if (this.publishing.has(ws)) return;
     this.publishing.add(ws);
     try {
-      const claimed = att.rg ? await this.claimRegion(att.id, att.rg, authedAt(att)) : await this.claimHere(authedAt(att));
+      const claimed = att.rg ? await this.claimRegion(att.id, att.rg, authedAt(att)) : await this.claimHere(att.id, authedAt(att));
       if (claimed === "newer") {
         const hub = authed();
         if (hub) this.replaceHub({ ws, att: hub });
         this.flushIfIdle();
         return;
       }
-      // The directory names the region left this once only: kept before anything else, and told even if this
-      // connection has been taken over or closed meanwhile.
-      if (claimed?.previous) await this.keepEviction(att.id, claimed.previous, claimed);
+      // Kept before anything else, and told even if this connection has been taken over or closed meanwhile.
+      const left = claimed?.left ?? [];
+      if (left.length > 0) await this.keepEvictions(left);
       // The hub is back in the same region: what is still owed from before is tried at once, its waits short again.
-      const owed = claimed?.previous ? true : await this.hastenEvictions();
+      const owed = left.length > 0 || (await this.hastenEvictions());
       this.published(ws, claimed?.rev);
-      if (owed) await this.sendEvictions();
+      await Promise.all([left.length > 0 && this.confirmKept(att.id, left), owed && this.sendEvictions()]);
     } catch {
       const hub = authed();
       if (!hub) return;
@@ -1750,39 +1819,69 @@ export class HubRelay extends DurableObject<Env> {
       await answer.body?.cancel();
       throw new Error(`status ${answer.status}`);
     }
-    const said = (await answer.json()) as { current?: unknown; rev?: unknown; at?: unknown; previous?: unknown };
-    if (said.current !== true) return "newer";
-    if (typeof said.rev !== "number" || typeof said.at !== "number") throw new Error("bad answer from the directory");
-    return { rev: said.rev, at: said.at, previous: isValidRegion(said.previous) ? said.previous : null };
+    const { current, rev, left } = (await answer.json()) as { current?: unknown; rev?: unknown; left?: unknown };
+    if (current !== true) return "newer";
+    if (typeof rev !== "number" || !Array.isArray(left) || !left.every(isEviction)) throw new Error("bad answer from the directory");
+    return { rev, left };
+  }
+
+  /**
+   * Tells the directory that `left` is in this object's storage. Never tried again: until it hears, the directory names
+   * them to the hub's next claim, and tells them itself.
+   */
+  private async confirmKept(hubId: string, left: Eviction[]): Promise<void> {
+    try {
+      const answer = await canonicalStub(this.env, hubId).fetch(
+        new Request(`https://do/v1/hub/${hubId}/region`, { method: "DELETE", body: JSON.stringify({ left }) }),
+      );
+      await answer.body?.cancel();
+    } catch {
+      // The directory's alarm sees to it.
+    }
   }
 
   /**
    * The hub came to the directory's own object, through a Worker from before regions. While it is here the record is
-   * not read (`recordedRegion`). It stays for its revision, which must never start over, one move on.
+   * not read (`recordedRegion`). It stays for its revision, which must never start over, one move on. The region the
+   * hub left is this object's own to tell: there is nobody to hand it to.
    */
-  private async claimHere(at: number): Promise<Claimed | null> {
-    const record = asRegionRecord(await this.ctx.storage.get<unknown>(REGION_KEY));
-    if (!record) return null;
-    const rev = record.rev + 1;
-    const updatedAt = Math.max(at, record.updatedAt);
-    await this.ctx.storage.put(REGION_KEY, { region: record.region, rev, updatedAt } satisfies RegionRecord);
-    return { rev, at: updatedAt, previous: record.region };
+  private async claimHere(hubId: string, at: number): Promise<Claimed | null> {
+    const claimed = await this.changeRecord((record) => {
+      if (!record) return null;
+      const { region } = record;
+      const rev = record.rev + 1;
+      const updatedAt = Math.max(at, record.updatedAt);
+      const left = { region, object: regionalObject(this.env, region, hubId), rev, at: updatedAt };
+      return { record: { region, rev, updatedAt }, left, returned: null };
+    });
+    return claimed && { rev: claimed.rev, left: [] };
   }
 
   /**
-   * Keeps in storage that the object in `region`, which the hub left, is to be told; the alarm sees to it. The
-   * directory's answers may arrive out of order: what is owed that region for a later move stays, as told of the
-   * earlier one only, it would keep the connection the later move left there.
+   * Keeps in storage that the objects of `evictions`, which the hub left, are to be told; the alarm sees to it. The
+   * directory's answers may arrive out of order: what is owed a region for a later move stays, as told of the earlier
+   * one only, it would keep the connection the later move left there.
    */
-  private async keepEviction(hubId: string, region: Region, { rev, at }: Claimed): Promise<void> {
+  private async keepEvictions(evictions: Eviction[]): Promise<void> {
     const due = Date.now() + PUBLISH_RETRY_MS;
-    const eviction: Eviction = { region, object: regionalObject(this.env, region, hubId), rev, at };
     await this.editEvictions((kept) => {
       const left = kept?.left ?? [];
-      if (left.some((e) => e.region === region && e.rev >= rev)) return kept;
-      return { due, tries: 0, left: [...left.filter((e) => e.region !== region), eviction] };
+      const news = evictions.filter(({ region, rev }) => !left.some((e) => e.region === region && e.rev >= rev));
+      if (news.length === 0) return kept;
+      return { due, tries: 0, left: [...left.filter((e) => !news.some((n) => n.region === e.region)), ...news] };
     });
     await this.armAlarm(due);
+  }
+
+  /** Forgets exactly `done`: a later move out of the same region is news of its own. Whether nothing is left to tell. */
+  private async forgetEvictions(done: Eviction[]): Promise<boolean> {
+    let none = false;
+    await this.editEvictions((kept) => {
+      const left = (kept?.left ?? []).filter((e) => !done.some((d) => d.region === e.region && d.rev === e.rev));
+      none = left.length === 0;
+      return kept && left.length !== kept.left.length ? { ...kept, left } : kept;
+    });
+    return none;
   }
 
   /** Starts the waits between tries over for the regions still to be told. Whether there are any. */
@@ -1799,14 +1898,18 @@ export class HubRelay extends DurableObject<Env> {
 
   /** Changes what is kept to `edit`'s answer (null: nothing); the same one back writes nothing. */
   private editEvictions(edit: (kept: Evictions | null) => Evictions | null): Promise<void> {
-    const work = async () => {
+    return this.inEvictionOrder(async () => {
       const kept = asEvictions(await this.ctx.storage.get<unknown>(EVICT_KEY));
       const next = edit(kept);
       if (next === kept) return;
       if (next === null || next.left.length === 0) await this.ctx.storage.delete(EVICT_KEY);
       else await this.ctx.storage.put(EVICT_KEY, next);
-    };
-    const run = this.evictionChain.then(work, work);
+    });
+  }
+
+  /** Runs `work` once every change before it is made ({@link evictionChain}). */
+  private inEvictionOrder<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.evictionChain.then(work);
     this.evictionChain = run.catch(() => {});
     return run;
   }
@@ -1825,9 +1928,7 @@ export class HubRelay extends DurableObject<Env> {
         const next = kept?.left.find((e) => !tried.has(`${e.region} ${e.rev}`));
         if (!next) break;
         tried.add(`${next.region} ${next.rev}`);
-        // A later move out of the same region is news of its own: only this one is forgotten.
-        const told = (e: Eviction) => e.region === next.region && e.rev === next.rev;
-        if (await this.tellLeft(next)) await this.editEvictions((now) => now && { ...now, left: now.left.filter((e) => !told(e)) });
+        if (await this.tellLeft(next)) await this.forgetEvictions([next]);
       }
     } finally {
       this.evicting = false;

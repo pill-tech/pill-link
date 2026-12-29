@@ -101,6 +101,13 @@ test("the isolate's cache: bounded, least recently used out first, a minute at m
   assert.equal(cache.get("c", 10), "apac", "only the region that was wrong is forgotten");
   cache.drop("c", "apac");
   assert.equal(cache.get("c", 10), null);
+  // Its age counts from when it was learned, however often it is read, and older news never replaces newer.
+  cache.set("d", "me", 0);
+  for (let now = 100; now < 1_000; now += 100) assert.equal(cache.get("d", now), "me");
+  cache.set("d", "oc", 500);
+  cache.set("d", "me", 400);
+  assert.equal(cache.get("d", 1_499), "oc");
+  assert.equal(cache.get("d", 1_500), null);
 });
 
 // ------------------------------------------------------------ the relay
@@ -392,6 +399,62 @@ test("a stale ?r=, and a stale isolate, still reach the hub", async (t) => {
   assert.equal(after.value.region, "weur");
   assert.equal(opens(moved.ws), 1);
   assert.equal((await w.since(() => w.tunnel(id))()).asked.length, 1, "and remembers where it went");
+});
+
+for (const [what, queries] of [
+  ["without ?r=", [""]],
+  ["with and without ?r=", ["?r=me", ""]],
+] as const) {
+  test(`steady traffic ${what} does not keep an isolate on what it remembers past a minute: the directory is asked again`, async (t) => {
+    const w = world(t);
+    const keys = await newHubKeys();
+    const id = keys.hubId;
+    const old = await w.connect(keys, "me");
+    const lookup = `${id} GET /v1/hub/${id}/region`;
+    await w.tunnel(id);
+    // The hub moves, and the region it left cannot be told: both have a live connection.
+    w.hook.before = (_name, request) => {
+      if (request.url.endsWith("/evict")) throw new Error("unavailable");
+    };
+    const moved = await w.connect(keys, "weur");
+    const step = REGION_CACHE_TTL_MS / 6;
+    for (let age = step; age < REGION_CACHE_TTL_MS; age += step) {
+      w.tick(step);
+      for (const query of queries) {
+        const hit = await w.since(() => w.tunnel(id, query))();
+        assert.deepEqual(hit.asked, [`me:${id} GET /v1/tunnel/${id}`], `${age} ms old, "${query}": no lookup`);
+      }
+    }
+    assert.equal(old.ws.closed, null);
+    w.tick(step);
+    // A caller that names the region goes straight there still, and teaches the isolate nothing.
+    for (const query of queries.filter((q) => q)) await w.tunnel(id, query);
+    const healed = await w.since(() => w.tunnel(id))();
+    assert.deepEqual(healed.asked, [lookup, `weur:${id} GET /v1/tunnel/${id}`]);
+    assert.equal(healed.value.region, "weur");
+    assert.equal(opens(moved.ws), 1);
+    // And again a minute after that lookup, now that everything is as it should be.
+    w.tick(REGION_CACHE_TTL_MS - 1);
+    assert.equal((await w.since(() => w.tunnel(id))()).asked.includes(lookup), false);
+    w.tick(1);
+    assert.equal((await w.since(() => w.tunnel(id))()).asked.includes(lookup), true);
+  });
+}
+
+test("what the directory said counts from when it was asked, not from the hub's slow answer", async (t) => {
+  const w = world(t);
+  const keys = await newHubKeys();
+  const id = keys.hubId;
+  await w.connect(keys, "me");
+  w.hook.before = (name) => {
+    if (name === `me:${id}`) w.tick(40_000);
+  };
+  await w.tunnel(id);
+  w.hook.before = null;
+  w.tick(19_999);
+  assert.equal((await w.since(() => w.tunnel(id))()).asked.length, 1);
+  w.tick(1);
+  assert.equal((await w.since(() => w.tunnel(id))()).asked.length, 2);
 });
 
 test("a hub that moves: the region it left drops its old connection (4013) and tunnels (4012); one object serves it", async (t) => {
@@ -723,6 +786,133 @@ test("a directory's answer two moves late does not undo what a region is owed fo
   assert.equal(owed(object), undefined);
 });
 
+/** The directory records the next claim, then is reset before its answer is out. */
+function loseNextAnswer(w: ReturnType<typeof world>, id: string) {
+  const directory = w.object(id);
+  const { relay } = directory;
+  directory.relay = Object.assign(Object.create(relay) as Relay, {
+    fetch: async (request: Request) => {
+      const answer = await relay.fetch(request);
+      if (request.method !== "PUT") return answer;
+      directory.restart();
+      throw new Error("the object was reset");
+    },
+  });
+}
+
+/** Fires every alarm in its turn until none is left: nothing is owed by then, and nobody is woken again. */
+async function drain(w: ReturnType<typeof world>) {
+  for (let i = 0; ; i++) {
+    const next = [...w.objects.values()].filter((o) => o.alarm.at !== null).sort((a, b) => a.alarm.at! - b.alarm.at!)[0];
+    if (!next) break;
+    assert.ok(i < 50, "an alarm that never ends");
+    w.tick(Math.max(0, next.alarm.at! - Date.now()));
+    next.alarm.at = null;
+    await next.relay.alarm();
+    await settle();
+  }
+  for (const [name, o] of w.objects) assert.equal(o.stored.has(EVICT_KEY), false, name);
+}
+
+for (const [what, then, serving] of [
+  ["its object asks again", async () => {}, ["weur"]],
+  ["the hub has gone by then", async (w, keys, ws) => w.object(`weur:${keys.hubId}`).relay.webSocketClose(ws, 1000, "", true), []],
+  ["the hub connects there again", async (w, keys) => void (await w.connect(keys, "weur")), ["weur"]],
+  ["the hub moves on", async (w, keys) => void (await w.connect(keys, "apac")), ["apac"]],
+  ["the hub comes back", async (w, keys) => void (await w.connect(keys, "me")), ["me"]],
+] as [string, (w: ReturnType<typeof world>, keys: HubKeys, ws: FakeSocket) => Promise<void>, string[]][]) {
+  test(`the directory is reset as it answers a move: the region left still drops its connection (${what})`, async (t) => {
+    const w = world(t);
+    const keys = await newHubKeys();
+    const id = keys.hubId;
+    const old = await w.connect(keys, "me");
+    await drain(w);
+    w.tick(1_000);
+    loseNextAnswer(w, id);
+    const moved = await w.connect(keys, "weur");
+    assert.deepEqual(w.record(id), { region: "weur", rev: 2, updatedAt: Date.now() }, "the move is recorded");
+    assert.equal(old.ws.closed, null, "and nobody has told the region it left");
+    // The directory keeps it: a region code, a hash (these doubles' ids are the names) and numbers, with its alarm.
+    assert.deepEqual(w.object(id).stored.get(EVICT_KEY), {
+      due: Date.now() + PUBLISH_RETRY_MS, tries: 0, left: [{ region: "me", object: `me:${id}`, rev: 2, at: Date.now() }],
+    });
+    assert.equal(w.object(id).alarm.at, Date.now() + PUBLISH_RETRY_MS);
+    w.tick(1_000);
+    await then(w, keys, moved.ws);
+    await settle();
+    // The hub's next claim is told of it, wherever it is made: no alarm is waited for.
+    if (what.startsWith("the hub connects") || what.startsWith("the hub moves")) assert.equal(closeCode(old.ws), CODE.REPLACED);
+    await drain(w);
+    assert.equal(closeCode(old.ws), CODE.REPLACED);
+    assert.deepEqual(w.serving(), serving.map((region) => `${region}:${id}`));
+  });
+}
+
+test("the directory keeps the region a hub left until the object it moved to has it, and no longer", async (t) => {
+  const w = world(t);
+  const keys = await newHubKeys();
+  const id = keys.hubId;
+  const old = await w.connect(keys, "me");
+  await drain(w);
+  let down = true;
+  w.hook.before = (_name, request) => {
+    if (down && request.url.endsWith("/evict")) throw new Error("unavailable");
+  };
+  const moved = await w.connect(keys, "weur");
+  assert.deepEqual(owed(w.object(moved.name))!.left.map((e) => [e.region, e.rev]), [["me", 2]]);
+  assert.equal(w.object(id).stored.has(EVICT_KEY), false, "handed on");
+  assert.equal(w.object(id).alarm.at, null, "the directory costs nothing again");
+  down = false;
+  await drain(w);
+  assert.equal(closeCode(old.ws), CODE.REPLACED);
+
+  // That word is lost, and the region answers nobody: the directory tries on its own, less and less often.
+  await w.connect(keys, "me");
+  await drain(w);
+  down = true;
+  w.hook.before = (_name, request) => {
+    if (request.method === "DELETE" || (down && request.url.endsWith("/evict"))) throw new Error("unavailable");
+  };
+  const last = await w.connect(keys, "weur");
+  const directory = w.object(id);
+  for (const wait of [10_000, 20_000, 40_000]) {
+    assert.equal(directory.alarm.at, Date.now() + wait);
+    w.tick(wait);
+    await directory.relay.alarm();
+    await settle();
+  }
+  down = false;
+  await drain(w);
+  assert.deepEqual(w.serving(), [last.name]);
+});
+
+test("word that a region is handed on forgets that move alone, and must name one", async (t) => {
+  const w = world(t);
+  const keys = await newHubKeys();
+  const id = keys.hubId;
+  w.hook.before = (_name, request) => {
+    if (request.method === "DELETE" || request.url.endsWith("/evict")) throw new Error("unavailable");
+  };
+  for (const from of ["me", "weur", "apac"]) await w.connect(keys, from);
+  const directory = w.object(id);
+  const left = () => owed(directory)?.left.map((e) => [e.region, e.rev]);
+  assert.deepEqual(left(), [["me", 2], ["weur", 3]]);
+  const word = async (body: unknown) =>
+    (await directory.relay.fetch(new Request(`https://do/v1/hub/${id}/region`, { method: "DELETE", body: JSON.stringify(body) }))).status;
+  const one = (region: string, rev: unknown) => ({ left: [{ region, object: `${region}:${id}`, rev, at: 1 }] });
+  for (const bad of [null, {}, { left: "me" }, { left: [null] }, one("mars", 2), one("me", "2")]) assert.equal(await word(bad), 400);
+  assert.equal(await word(one("me", 1)), 200);
+  assert.deepEqual(left(), [["me", 2], ["weur", 3]], "of an earlier move");
+  for (let i = 0; i < 2; i++) assert.equal(await word(one("me", 2)), 200);
+  assert.deepEqual(left(), [["weur", 3]]);
+  assert.equal(await word(one("weur", 3)), 200);
+  assert.equal(left(), undefined);
+  assert.equal(directory.alarm.at, null);
+  // A region the hub is back in is owed nothing: its object replaced the old connection itself.
+  for (const from of ["me", "apac"]) await w.connect(keys, from);
+  assert.deepEqual(left(), [["me", 5]]);
+});
+
 /** A hub that moved from `me`, whose object there does not answer (until `up`), to `weur`. */
 async function unreachable(t: TestContext) {
   const w = world(t);
@@ -845,6 +1035,7 @@ test("a hub connected before regions is still reached, and replaced when it come
   const back = await legacyHub(w, keys);
   assert.equal(back.closed, null);
   assert.equal((w.record(id) as { rev: number }).rev, 2, "the revision goes on, never over");
+  assert.equal(w.object(id).stored.has(EVICT_KEY), false, "told, and forgotten");
   assert.deepEqual(w.serving(), [id]);
   assert.equal((await w.tunnel(id)).ws.closed, null);
   assert.equal(opens(back), 1);
@@ -999,7 +1190,7 @@ test("the record and the eviction are the relay's own: no caller reaches them, a
   const from = w.asked.length;
   for (const path of [`/v1/hub/${id}/region`, `/v1/hub/${id}/evict`, `/v1/hub/${id}/connected`]) {
     assert.equal((await w.ask(path)).status, 404, path);
-    for (const method of ["PUT", "POST"]) assert.equal((await w.ask(path, { method, body: '{"region":"oc","at":9e15}' })).status, 405, path);
+    for (const method of ["PUT", "POST", "DELETE"]) assert.equal((await w.ask(path, { method, body: '{"region":"oc","at":9e15}' })).status, 405, path);
   }
   assert.equal(w.asked.length, from, "no object is woken");
   const put = (body: string) => w.object(id).relay.fetch(new Request(`https://do/v1/hub/${id}/region`, { method: "PUT", body }));

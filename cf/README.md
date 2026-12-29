@@ -17,13 +17,13 @@ speak the same protocol to the same clients.
 
 A hub's object is made in the region the hub dials from. The object named by the hub id alone is its
 directory: it keeps which region that is, for callers that do not name it (docs/protocol.md,
-"Regions").
+"Regions"), and after a move the region the hub left, until the object it moved to has stored that.
 
 | File | What |
 | --- | --- |
 | `src/index.ts` | the Worker: routing, `/healthz`, `/pair`, `/secret` (to `PILL_LINK_SECRETS_URL`, else `PILL_LINK_APP_URL/secret`), status, security headers, optional per-address rate limits |
 | `src/hub_relay.ts` | `HubRelay`: auth, takeover, frames, flow control, hibernation |
-| `src/region.ts` | the nine region codes, which one a request comes from, `?r=`, and what an isolate remembers of where hubs are (4,096 hubs, each until 60 s unused: every request that finds the hub renews it) |
+| `src/region.ts` | the nine region codes, which one a request comes from, `?r=`, and what an isolate remembers of where hubs are (4,096 hubs, each for 60 s from when the directory was asked, however often it is used) |
 | `src/locate.ts` | which object a request for a hub goes to: the region the caller names, the one remembered, then the directory's |
 | `src/auth.ts` | hub ids, origins, strict Ed25519 auth (checked against `web/test/vectors.json`) |
 | `src/frame.ts` | the binary frame codec, byte for byte as `crates/protocol/src/frame.rs` |
@@ -70,7 +70,9 @@ An authenticated hub with idle tunnels lets its object hibernate, and nothing wa
   (every 10 s while the hub is connected) or a region it left that it moved. The latter goes on with
   the hub gone, so its waits double from 10 s to 5 minutes at most (about 12 wakes an hour for a
   region that never answers); a new move or connection of the hub starts them over, and it ends once
-  the region answers.
+  the region answers. The directory sets such an alarm at every move, 10 s ahead, and clears it as
+  soon as the object the hub moved to has stored the region it left; if that word is lost (an object
+  was reset), the directory tells the region itself, with the same waits.
   The pump runs only while bytes are in flight: unsent in a socket's buffer (`bufferedAmount`), or
   waiting for the hub's credit; credit for what drained at once goes back with the frame itself.
   Its beat backs off to 64 ms at most, so its timer (which keeps the object from hibernating, and
@@ -317,7 +319,7 @@ not:
 | Text `ping` from a hub after `welcome` | 4000 (unexpected text) | `pong` (the same auto-response covers every socket of the object) |
 | Card bodies (`/c/…`) | streamed as the hub sends them, within the CardOpen window; 2 MiB per hub and 16 MiB relay-wide of their own | wait in the object until the caller reads them, at most CardOpen's 256 KiB window per card and within an 8 MiB card budget of their own, never the tunnels' (else cut off, 4029 "card buffer full"); cut off after 30 s unread or 300 s in all; at most 64 cards at once per hub (never more than a quarter of the stream cap), counted until the caller has read the last byte, sharing the hub's stream cap with tunnels (503 busy past it); off (404) without a cards origin or `PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN` |
 | Card unlock guard | in memory, gone on restart | one record per card in the hub's object storage, under a SHA-256 of `<hub_id>/<token>` (never the token), deleted by a one-shot alarm once nothing in it matters (24 h after the last failure or lock end) |
-| Logs and storage | short id prefixes in its own log; nothing on disk | no logs of its own, Workers Logs off; per hub id, a takeover bucket in DO storage until full again (~30 s), the time of the last dead-socket reset (`shed`, until a later alarm finds it over 2 minutes old; never given an alarm of its own), pending one-shot alarms, card unlock guard records (above), and where the hub is: its directory object keeps the region code, how many times the hub moved and when it last connected, and the object it moved to keeps, until they have answered, the regions it left (region code, Cloudflare's hash of the object's name, the move's number and time, when to try next and how many tries there were). Cloudflare sees every request. The zone's Network Error Logging (NEL) must be off: with it on, browsers report failed requests to `a.nel.cloudflare.com` with their full URLs, hub ids included |
+| Logs and storage | short id prefixes in its own log; nothing on disk | no logs of its own, Workers Logs off; per hub id, a takeover bucket in DO storage until full again (~30 s), the time of the last dead-socket reset (`shed`, until a later alarm finds it over 2 minutes old; never given an alarm of its own), pending one-shot alarms, card unlock guard records (above), and where the hub is: its directory object keeps the region code, how many times the hub moved and when it last connected, and the object it moved to keeps, until they have answered, the regions it left (the directory too, until that object has them: region code, Cloudflare's hash of the object's name, the move's number and time, when to try next and how many tries there were). Cloudflare sees every request. The zone's Network Error Logging (NEL) must be off: with it on, browsers report failed requests to `a.nel.cloudflare.com` with their full URLs, hub ids included |
 
 **Checked on staging (Cloudflare's edge, 2026-12-09).** When the relay closed a device's
 *hibernatable* socket (4012 when the hub left, 4000 from a stream the hub closed), the close frame

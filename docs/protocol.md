@@ -315,13 +315,13 @@ The header is the relay's to send: one in a request counts for nothing.
 **The fast path: `?r=<region>`.** A caller that knows the region names it
 (`/v1/tunnel/<hub_id>?r=weur`), and the relay goes straight there with no
 lookup. The status, cards, downloads, MCP and push requests take it too.
-Without it the relay goes where it last found the hub. That memory is each
-Worker isolate's own, and every request that finds the hub renews it, with
-or without `?r=`: it is forgotten once unused for 60 s. An isolate that has
-not found the hub in the last minute asks the hub's directory.
+Without it the relay goes where the hub's directory last said it was. Each
+Worker isolate remembers that for 60 s from when it asked, and then asks
+again: no request makes the memory last longer, with `?r=` or without, and
+finding the hub by `?r=` adds nothing to it.
 
 **A stale region still works.** `?r=` is a hint, never an instruction. When
-the hub is not in that region, the relay looks where it last saw the hub,
+the hub is not in that region, the relay looks where it remembers the hub,
 then asks the hub's directory, and answers from where the hub is: a wrong
 hint costs extra hops, not the connection. The answer names the right
 region, which the caller then uses. A tunnel or status whose hinted region
@@ -332,10 +332,10 @@ that is connected nowhere is offline as ever (4004, `{"online":false}`),
 and no region is named.
 
 A caller should replace the region it keeps when an answer names another.
-Leaving `?r=` out does not by itself have the region looked up again: the
-directory is asked only by an isolate that has not found the hub in the last
-minute, so under steady traffic the region remembered goes on being used for
-as long as the hub is found there.
+Leaving `?r=` out has the region looked up again within 60 s, under steady
+traffic too: an isolate goes by what the directory told it for no longer than
+that. A caller that keeps naming a region is sent there for as long as a
+connection of the hub is found there.
 
 **What it tells, and to whom.** A region is a coarse, non-secret code for a
 part of the world, not an address or a city, and no key, token or content
@@ -1287,7 +1287,9 @@ network):**
   about 30 s after the hub's last connection, plus pending one-shot alarms
   and, after a move, the regions the hub left until they have been told.
   The one named by the id alone keeps the hub's last
-  [region](#regions), how many times it moved and when it last connected.
+  [region](#regions), how many times it moved and when it last connected,
+  and, after a move, the regions it left until the object it moved to has
+  them (or they have been told).
   Cloudflare itself sees every
   request (full hub ids in URLs) and may keep platform logs and analytics
   outside the relay's control.
