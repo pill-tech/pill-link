@@ -927,7 +927,10 @@ export class HubRelay extends DurableObject<Env> {
   private readonly publishing = new WeakSet<WebSocket>();
   /** The regions a hub left are being told right now (`sendEvictions`): one round at a time. */
   private evicting = false;
-  /** Changes to the evictions and the region record in storage, one after another: none is lost to another made meanwhile. */
+  /**
+   * Changes to the evictions and the region record in storage, and the alarm set again from them, one after another:
+   * none is lost to another made meanwhile, and no region is kept without its alarm.
+   */
   private evictionChain: Promise<unknown> = Promise.resolve();
   private readonly dirty = new Set<WebSocket>();
   private flushTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1593,8 +1596,13 @@ export class HubRelay extends DurableObject<Env> {
     }
   }
 
-  /** Sets the alarm to the next deadline still ahead, or clears it. */
-  private async rearm(): Promise<void> {
+  /** Sets the alarm to the next deadline still ahead, or clears it: never while the evictions are being changed. */
+  private rearm(): Promise<void> {
+    return this.inEvictionOrder(() => this.rearmInOrder());
+  }
+
+  /** {@link rearm}, for what runs in the evictions' order already: waiting for its turn there would never end. */
+  private async rearmInOrder(): Promise<void> {
     const [takeover, sweep, evictions] = await Promise.all([
       this.ctx.storage.get<{ tokens: number; at: number }>(TAKEOVER_KEY),
       this.ctx.storage.get<unknown>(GUARD_SWEEP_KEY),
@@ -1709,7 +1717,7 @@ export class HubRelay extends DurableObject<Env> {
         writes.push(left.length > 0 ? storage.put(EVICT_KEY, { ...kept, left }) : storage.delete(EVICT_KEY));
       }
       await Promise.all(writes);
-      if (kept && left.length === 0) await this.rearm();
+      if (kept && left.length === 0) await this.rearmInOrder();
       return { rev: record.rev, left };
     });
   }
@@ -1779,10 +1787,9 @@ export class HubRelay extends DurableObject<Env> {
         return;
       }
       // Kept before anything else, and told even if this connection has been taken over or closed meanwhile.
+      // What is still owed from before is tried at once too, its waits short again: the hub is back.
       const left = claimed?.left ?? [];
-      if (left.length > 0) await this.keepEvictions(left);
-      // The hub is back in the same region: what is still owed from before is tried at once, its waits short again.
-      const owed = left.length > 0 || (await this.hastenEvictions());
+      const owed = await this.keepEvictions(left);
       this.published(ws, claimed?.rev);
       await Promise.all([left.length > 0 && this.confirmKept(att.id, left), owed && this.sendEvictions()]);
     } catch {
@@ -1859,18 +1866,21 @@ export class HubRelay extends DurableObject<Env> {
 
   /**
    * Keeps in storage that the objects of `evictions`, which the hub left, are to be told; the alarm sees to it. The
-   * directory's answers may arrive out of order: what is owed a region for a later move stays, as told of the earlier
-   * one only, it would keep the connection the later move left there.
+   * waits between tries start over for all that is kept, new or not. Answers whether there is any. The directory's
+   * answers may arrive out of order: what is owed a region for a later move stays, as told of the earlier one only, it
+   * would keep the connection the later move left there.
    */
-  private async keepEvictions(evictions: Eviction[]): Promise<void> {
+  private async keepEvictions(evictions: Eviction[]): Promise<boolean> {
     const due = Date.now() + PUBLISH_RETRY_MS;
+    let owed = false;
     await this.editEvictions((kept) => {
       const left = kept?.left ?? [];
       const news = evictions.filter(({ region, rev }) => !left.some((e) => e.region === region && e.rev >= rev));
-      if (news.length === 0) return kept;
-      return { due, tries: 0, left: [...left.filter((e) => !news.some((n) => n.region === e.region)), ...news] };
+      owed = left.length + news.length > 0;
+      return owed ? { due, tries: 0, left: [...left.filter((e) => !news.some((n) => n.region === e.region)), ...news] } : kept;
     });
-    await this.armAlarm(due);
+    if (owed) await this.armAlarm(due);
+    return owed;
   }
 
   /** Forgets exactly `done`: a later move out of the same region is news of its own. Whether nothing is left to tell. */
@@ -1882,18 +1892,6 @@ export class HubRelay extends DurableObject<Env> {
       return kept && left.length !== kept.left.length ? { ...kept, left } : kept;
     });
     return none;
-  }
-
-  /** Starts the waits between tries over for the regions still to be told. Whether there are any. */
-  private async hastenEvictions(): Promise<boolean> {
-    const due = Date.now() + PUBLISH_RETRY_MS;
-    let owed = false;
-    await this.editEvictions((kept) => {
-      owed = kept !== null;
-      return kept && { ...kept, due, tries: 0 };
-    });
-    if (owed) await this.armAlarm(due);
-    return owed;
   }
 
   /** Changes what is kept to `edit`'s answer (null: nothing); the same one back writes nothing. */

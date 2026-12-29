@@ -12,14 +12,39 @@
 // and the isolate remembers hub ids and region codes only.
 
 import type { Env, HubRelay } from "./hub_relay.ts";
-import { isValidRegion, OFFLINE_HEADER, type Region, REGION_HEADER, RegionCache } from "./region.ts";
+import { isValidRegion, OFFLINE_HEADER, type Region, REGION_CACHE_MAX, REGION_HEADER, RegionCache } from "./region.ts";
+
+/** {@link RegionCache}, and what it held of each hub last, however old: {@link lastSaid}. */
+class KnownRegions extends RegionCache {
+  private readonly last = new RegionCache(REGION_CACHE_MAX, Number.POSITIVE_INFINITY);
+
+  /** Where the hub was when the directory last said, past its time too: only for when the directory cannot answer. */
+  lastSaid(hubId: string): Region | null {
+    return this.last.get(hubId);
+  }
+
+  override set(hubId: string, region: Region, at = Date.now()): void {
+    super.set(hubId, region, at);
+    this.last.set(hubId, region, at);
+  }
+
+  override drop(hubId: string, region: Region): void {
+    super.drop(hubId, region);
+    this.last.drop(hubId, region);
+  }
+
+  override clear(): void {
+    super.clear();
+    this.last.clear();
+  }
+}
 
 /**
  * What this isolate remembers of where hubs are: only what the directory said, where the hub then was. Finding a hub
  * by a caller's `?r=`, or by what is remembered, adds nothing and renews nothing: the directory is asked again within
  * REGION_CACHE_TTL_MS, however busy the hub is.
  */
-export const knownRegions = new RegionCache();
+export const knownRegions = new KnownRegions();
 
 /** The object that holds a hub's connection when it dials from `region`. */
 export function regionalStub(env: Env, region: Region, hubId: string): DurableObjectStub<HubRelay> {
@@ -143,7 +168,18 @@ async function find(env: Env, hubId: string, hint: Region | null, make: () => Re
     }
     // The directory decides: what the object it names said, or failed to say, is the answer.
     const at = Date.now();
-    const recorded = await recordedRegion(env, hubId);
+    const before = knownRegions.lastSaid(hubId);
+    let recorded: Region | null;
+    try {
+      recorded = await recordedRegion(env, hubId);
+    } catch (error) {
+      // It cannot say: where it last said the hub was, for this request alone. The next one asks it first again. If the
+      // hub is not there, nobody can say where it is, nor that it is offline.
+      const found = before && !asked.has(before) ? await ask(before) : null;
+      if (found) return found;
+      throw error;
+    }
+    if (before && before !== recorded) knownRegions.drop(hubId, before);
     if (!asked.has(recorded)) {
       const found = await ask(recorded);
       // Known since the directory was asked: the hub's own answer (a card's, say) may have taken long.

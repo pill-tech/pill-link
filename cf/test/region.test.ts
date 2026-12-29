@@ -441,6 +441,82 @@ for (const [what, queries] of [
   });
 }
 
+test("the directory cannot answer once a minute is up: what it last said serves that request, and it is asked again by the next", async (t) => {
+  const w = world(t);
+  const keys = await newHubKeys();
+  const id = keys.hubId;
+  const old = await w.connect(keys, "me");
+  await w.tunnel(id);
+  const lookup = `${id} GET /v1/hub/${id}/region`;
+  const [me, weur] = ["me", "weur"].map((region) => `${region}:${id} GET /v1/tunnel/${id}`);
+  // The hub moves, and the region it left cannot be told: both have a live connection.
+  let down = false;
+  w.hook.before = (_name, request) => {
+    const { pathname } = new URL(request.url);
+    if (pathname.endsWith("/evict") || (down && request.method === "GET" && pathname.endsWith("/region"))) throw new Error("unavailable");
+  };
+  const moved = await w.connect(keys, "weur");
+  w.tick(REGION_CACHE_TTL_MS);
+  down = true;
+  for (let i = 0; i < 3; i++) {
+    const served = await w.since(() => w.tunnel(id))();
+    assert.deepEqual(served.asked, [lookup, me], "asked first, every time: using the old answer does not renew it");
+    assert.equal(served.value.response.status, 101);
+    assert.equal(served.value.region, "me");
+  }
+  assert.equal(opens(old.ws), 4);
+  down = false;
+  const healed = await w.since(() => w.tunnel(id))();
+  assert.deepEqual(healed.asked, [lookup, weur], "the directory's word again, as soon as it has one");
+  assert.equal(healed.value.region, "weur");
+  assert.equal(opens(moved.ws), 1);
+  // Its new word replaces the old one for good.
+  w.tick(REGION_CACHE_TTL_MS);
+  down = true;
+  assert.deepEqual((await w.since(() => w.tunnel(id))()).asked, [lookup, weur]);
+});
+
+test("the directory cannot answer, and the hub is not where it last was: a failure, never said to be offline", async (t) => {
+  const w = world(t);
+  const keys = await newHubKeys();
+  const id = keys.hubId;
+  const old = await w.connect(keys, "me");
+  await w.tunnel(id);
+  await w.object(old.name).relay.webSocketClose(old.ws, 1000, "", true);
+  w.hook.before = (_name, request) => {
+    if (new URL(request.url).pathname.endsWith("/region")) throw new Error("unavailable");
+  };
+  w.tick(REGION_CACHE_TTL_MS);
+  const lookup = `${id} GET /v1/hub/${id}/region`;
+  const status = () => w.since(async () => (await w.ask(`/v1/hub/${id}/status`)).status)();
+  const first = await status();
+  assert.deepEqual(first.asked, [lookup, `me:${id} GET /v1/hub/${id}/status`]);
+  assert.ok(first.value >= 500, `${first.value}`);
+  // It was not there: that is forgotten.
+  assert.deepEqual((await status()).asked, [lookup]);
+});
+
+test("what the directory last said is not gone back to once it has said otherwise", async (t) => {
+  const w = world(t);
+  const keys = await newHubKeys();
+  const id = keys.hubId;
+  await w.connect(keys, "me");
+  await w.tunnel(id);
+  let down = false;
+  w.hook.before = (_name, request) => {
+    const { pathname } = new URL(request.url);
+    if (pathname.endsWith("/evict") || (down && request.method === "GET" && pathname.endsWith("/region"))) throw new Error("unavailable");
+  };
+  const moved = await w.connect(keys, "weur");
+  await w.object(moved.name).relay.webSocketClose(moved.ws, 1000, "", true);
+  w.tick(REGION_CACHE_TTL_MS);
+  // The directory names `weur`, where the hub no longer is; `me` still has the connection it left.
+  await w.tunnel(id);
+  down = true;
+  const lookup = `${id} GET /v1/hub/${id}/region`;
+  assert.deepEqual((await w.since(() => w.ask(`/v1/hub/${id}/status`))()).asked, [lookup]);
+});
+
 test("what the directory said counts from when it was asked, not from the hub's slow answer", async (t) => {
   const w = world(t);
   const keys = await newHubKeys();
@@ -886,6 +962,47 @@ test("the directory keeps the region a hub left until the object it moved to has
   assert.deepEqual(w.serving(), [last.name]);
 });
 
+for (const [what, meanwhile] of [
+  ["word that the last region is handed on", (directory, id) =>
+    directory.relay.fetch(new Request(`https://do/v1/hub/${id}/region`, {
+      method: "DELETE", body: JSON.stringify({ left: [{ region: "me", object: `me:${id}`, rev: 2, at: 1 }] }),
+    }))],
+  ["its own alarm, which reaches the last region", (directory) => {
+    directory.alarm.at = null;
+    return directory.relay.alarm();
+  }],
+] as [string, (directory: Obj, id: string) => Promise<unknown>][]) {
+  test(`the directory never keeps a region without an alarm, however a move interleaves with ${what}`, async (t) => {
+    // The move's claim comes `lead` storage steps after the other call (before it, below zero).
+    for (let lead = -12; lead <= 30; lead++) {
+      const w = world(t);
+      const keys = await newHubKeys();
+      const id = keys.hubId;
+      await w.connect(keys, "me");
+      await drain(w);
+      // The directory still has the region the hub left first, and cannot tell the one it leaves next.
+      w.hook.before = (name, request) => {
+        if (request.method === "DELETE" || (name.startsWith("weur:") && request.url.endsWith("/evict"))) throw new Error("unavailable");
+      };
+      await w.connect(keys, "weur");
+      const directory = w.object(id);
+      assert.deepEqual(owed(directory)!.left.map((e) => [e.region, e.rev]), [["me", 2]]);
+      w.tick(PUBLISH_RETRY_MS);
+      const after = async (steps: number, run: () => Promise<unknown>) => {
+        for (let i = 0; i < steps; i++) await Promise.resolve();
+        await run();
+      };
+      const claim = () =>
+        directory.relay.fetch(new Request(`https://do/v1/hub/${id}/region`, { method: "PUT", body: JSON.stringify({ region: "apac", at: Date.now() }) }));
+      await Promise.all([after(-lead, () => meanwhile(directory, id)), after(lead, claim)]);
+      await settle();
+      assert.ok(owed(directory)?.left.some((e) => e.region === "weur" && e.rev === 3), `${lead}: the region it left is kept`);
+      assert.ok(directory.alarm.at !== null && directory.alarm.at <= owed(directory)!.due, `${lead}: with an alarm to tell it`);
+      t.mock.timers.reset();
+    }
+  });
+}
+
 test("word that a region is handed on forgets that move alone, and must name one", async (t) => {
   const w = world(t);
   const keys = await newHubKeys();
@@ -913,8 +1030,11 @@ test("word that a region is handed on forgets that move alone, and must name one
   assert.deepEqual(left(), [["me", 5]]);
 });
 
-/** A hub that moved from `me`, whose object there does not answer (until `up`), to `weur`. */
-async function unreachable(t: TestContext) {
+/**
+ * A hub that moved from `me`, whose object there does not answer (until `up`), to `weur`. `unconfirmed`: the directory
+ * never hears that the object there keeps `me`.
+ */
+async function unreachable(t: TestContext, { unconfirmed = false } = {}) {
   const w = world(t);
   const keys = await newHubKeys();
   const old = await w.connect(keys, "me");
@@ -922,6 +1042,7 @@ async function unreachable(t: TestContext) {
   let down = true;
   const tried: number[] = [];
   w.hook.before = (name, request) => {
+    if (unconfirmed && request.method === "DELETE") throw new Error("unavailable");
     if (!name.startsWith("me:") || !request.url.endsWith("/evict")) return;
     tried.push(Date.now());
     if (down) throw new Error("unavailable");
@@ -963,6 +1084,22 @@ test("a region that never answers is tried less and less often, 5 minutes apart 
   assert.equal(owed(object), undefined);
   assert.equal(object.alarm.at, null, "nothing wakes it again");
   assert.deepEqual(w.serving(), []);
+});
+
+test("the waits start over when the hub reconnects though the directory only names a region its object already keeps", async (t) => {
+  const { w, keys, old, object, tried, waits, up } = await unreachable(t, { unconfirmed: true });
+  const directory = w.object(keys.hubId);
+  assert.deepEqual(owed(directory)!.left, owed(object)!.left, "the directory was never told its object has it");
+  assert.deepEqual(await waits(5), [10_000, 20_000, 40_000, 80_000, 160_000]);
+  w.tick(1_000);
+  await w.connect(keys, "weur");
+  assert.equal(tried.at(-1), Date.now(), "tried at once");
+  assert.equal(owed(object)!.due, Date.now() + PUBLISH_RETRY_MS);
+  assert.deepEqual(await waits(3), [10_000, 20_000, 40_000]);
+  up();
+  await waits(1);
+  assert.equal(closeCode(old.ws), CODE.REPLACED);
+  assert.equal(owed(object), undefined);
 });
 
 for (const [what, again] of [
