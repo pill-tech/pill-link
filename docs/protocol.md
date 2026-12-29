@@ -398,8 +398,8 @@ kills that direction for good.
 16,401 bytes, well under any relay's `max_frame`. Longer messages are split
 into `MORE` fragments and a `FINAL`; receivers cap reassembly (16 MiB by
 default). A `MORE` always has data: an empty one would add nothing towards
-that cap, so a sender never makes one and a hub fails the stream over it. A
-`FINAL` may be empty. A stream whose transport ends without a `CLOSE` was **cut**, and
+that cap, so a sender never makes one, and a hub fails the stream over it, as
+does the Rust client. A `FINAL` may be empty. A stream whose transport ends without a `CLOSE` was **cut**, and
 the receiver reports it as an error, never as a clean end. A sender stops at
 2^64 − 1 frames.
 

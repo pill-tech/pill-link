@@ -406,11 +406,13 @@ impl MessageOpener {
             // `max_message` would never stop a peer sending them forever.
             KIND_MORE if data.is_empty() => {
                 self.closed = true;
+                self.partial = Vec::new();
                 Err(CryptoError::BadKind)
             }
             _ => {
                 if self.partial.len() + data.len() > self.max_message {
                     self.closed = true;
+                    self.partial = Vec::new();
                     return Err(CryptoError::TooLarge);
                 }
                 if kind == KIND_MORE {
@@ -633,6 +635,7 @@ mod tests {
             }
             let empty = x.seal(KIND_MORE, b"").unwrap();
             assert_eq!(opener.push(&empty), Err(CryptoError::BadKind));
+            assert_eq!(opener.partial.capacity(), 0, "what came before it is let go of");
             // The stream is over, even for a frame that would open.
             let next = x.seal(KIND_FINAL, b"rest").unwrap();
             assert_eq!(opener.push(&next), Err(CryptoError::Closed));
@@ -666,6 +669,7 @@ mod tests {
             }
         }
         assert_eq!(result, Err(CryptoError::TooLarge));
+        assert_eq!(opener.partial.capacity(), 0, "what came before it is let go of");
     }
 
     /// Pushes every frame of one message, stopping at the first error.
