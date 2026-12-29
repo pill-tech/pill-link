@@ -39,7 +39,7 @@ pub mod origin;
 pub mod push;
 
 pub use auth::{AuthError, AuthPolicy, Challenge, HubAuth};
-pub use control::{HubMessage, Limits, RelayMessage};
+pub use control::{HubMessage, Limits, RelayMessage, WelcomeExtras};
 pub use frame::{Frame, FrameError};
 pub use ids::{HubId, HubKey, IdError};
 pub use origin::{OriginError, canonical_origin, parse_origin};

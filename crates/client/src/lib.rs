@@ -54,6 +54,7 @@ mod card;
 mod device;
 mod error;
 mod hub;
+mod outbound;
 mod pairing;
 mod push;
 mod stream;
