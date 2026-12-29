@@ -928,8 +928,8 @@ export class HubRelay extends DurableObject<Env> {
   /** The regions a hub left are being told right now (`sendEvictions`): one round at a time. */
   private evicting = false;
   /**
-   * Changes to the evictions and the region record in storage, and the alarm set again from them, one after another:
-   * none is lost to another made meanwhile, and no region is kept without its alarm.
+   * Changes to the evictions and the region record in storage, and every change of the alarm, one after another: none
+   * is lost to another made meanwhile, and no region is kept without its alarm.
    */
   private evictionChain: Promise<unknown> = Promise.resolve();
   private readonly dirty = new Set<WebSocket>();
@@ -1309,9 +1309,16 @@ export class HubRelay extends DurableObject<Env> {
 
   // ------------------------------------------------------------ alarms
 
-  private async armAlarm(at: number, options?: DurableObjectSetAlarmOptions): Promise<void> {
-    const current = await this.ctx.storage.getAlarm();
-    if (current === null || current > at) await this.ctx.storage.setAlarm(at, options);
+  /**
+   * Sets the alarm to `at` unless it is due sooner. In the evictions' order: an earlier alarm set between the read and
+   * the write would be lost. Never called from what runs in that order already: waiting for its turn there would
+   * never end.
+   */
+  private armAlarm(at: number, options?: DurableObjectSetAlarmOptions): Promise<void> {
+    return this.inEvictionOrder(async () => {
+      const current = await this.ctx.storage.getAlarm();
+      if (current === null || current > at) await this.ctx.storage.setAlarm(at, options);
+    });
   }
 
   /**

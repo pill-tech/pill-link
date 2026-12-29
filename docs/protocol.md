@@ -318,7 +318,9 @@ lookup. The status, cards, downloads, MCP and push requests take it too.
 Without it the relay goes where the hub's directory last said it was. Each
 Worker isolate remembers that for 60 s from when it asked, and then asks
 again: no request makes the memory last longer, with `?r=` or without, and
-finding the hub by `?r=` adds nothing to it.
+finding the hub by `?r=` adds nothing to it. Only when the directory cannot
+answer does the relay go by what the directory last said, however old, for
+that request alone: the next one asks the directory again.
 
 **A stale region still works.** `?r=` is a hint, never an instruction. When
 the hub is not in that region, the relay looks where it remembers the hub,
@@ -334,8 +336,9 @@ and no region is named.
 A caller should replace the region it keeps when an answer names another.
 Leaving `?r=` out has the region looked up again within 60 s, under steady
 traffic too: an isolate goes by what the directory told it for no longer than
-that. A caller that keeps naming a region is sent there for as long as a
-connection of the hub is found there.
+that, except for a request the directory cannot answer (above). A caller that
+keeps naming a region is sent there for as long as a connection of the hub is
+found there.
 
 **What it tells, and to whom.** A region is a coarse, non-secret code for a
 part of the world, not an address or a city, and no key, token or content

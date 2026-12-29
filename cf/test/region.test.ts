@@ -180,10 +180,11 @@ const index = (await import(new URL("../src/index.ts", import.meta.url).href)) a
   HubRelay: new (ctx: unknown, env: unknown) => Relay;
 };
 const { knownRegions } = (await import(new URL("../src/locate.ts", import.meta.url).href)) as { knownRegions: RegionCache };
-const { CODE, REGION_KEY, EVICT_KEY, PUBLISH_RETRY_MS, EVICT_RETRY_MAX_MS, evictRetryMs } = (await import(new URL("../src/hub_relay.ts", import.meta.url).href)) as {
+const { CODE, REGION_KEY, EVICT_KEY, GUARD_SWEEP_KEY, PUBLISH_RETRY_MS, EVICT_RETRY_MAX_MS, evictRetryMs } = (await import(new URL("../src/hub_relay.ts", import.meta.url).href)) as {
   CODE: Record<string, number>;
   REGION_KEY: string;
   EVICT_KEY: string;
+  GUARD_SWEEP_KEY: string;
   PUBLISH_RETRY_MS: number;
   EVICT_RETRY_MAX_MS: number;
   evictRetryMs(tries: number): number;
@@ -203,6 +204,8 @@ interface Obj {
   sockets: FakeSocket[];
   stored: Map<string, unknown>;
   alarm: { at: number | null };
+  /** What the object calls, to be held or failed by a test. */
+  storage: { getAlarm(): Promise<number | null> };
 }
 
 /** A relay: the Worker, and a real HubRelay for every name asked for. */
@@ -239,7 +242,7 @@ function world(t: TestContext) {
         list: async () => new Map(),
       },
     };
-    const made: Obj = { relay: new index.HubRelay(ctx, env), restart: () => void (made.relay = new index.HubRelay(ctx, env)), sockets, stored, alarm };
+    const made: Obj = { relay: new index.HubRelay(ctx, env), restart: () => void (made.relay = new index.HubRelay(ctx, env)), sockets, stored, alarm, storage: ctx.storage };
     objects.set(name, made);
     return made;
   };
@@ -789,6 +792,104 @@ for (const [what, leave] of [
     assert.deepEqual(w.serving(), what === "closes" ? [] : [moved.name]);
   });
 }
+
+/** Lets the object's alarm fire, each time at its time, until none is set. */
+async function untilNoAlarm(w: ReturnType<typeof world>, object: Obj) {
+  for (let i = 0; i < 5 && object.alarm.at !== null; i++) {
+    w.tick(object.alarm.at - Date.now());
+    await object.relay.alarm();
+    await settle();
+  }
+  assert.equal(object.alarm.at, null);
+}
+
+test("a hub that closes before the directory answers, its last alarm gone by: the region it left is owed with an alarm", async (t) => {
+  const w = world(t);
+  const keys = await newHubKeys();
+  const old = await w.connect(keys, "me");
+  w.tick(60_000);
+  let go = () => {};
+  const held = new Promise<void>((resolve) => (go = resolve));
+  w.hook.before = (_name, request) => {
+    if (request.method === "PUT") return held;
+    if (request.url.endsWith("/evict")) throw new Error("unavailable");
+  };
+  const moved = await w.connect(keys, "weur");
+  const object = w.object(moved.name);
+  await object.relay.webSocketClose(moved.ws, 1000, "", true);
+  await untilNoAlarm(w, object);
+  go();
+  await settle();
+  assert.deepEqual(owed(object)!.left.map((e) => e.region), ["me"]);
+  assert.equal(object.alarm.at, Date.now() + PUBLISH_RETRY_MS);
+  // That alarm alone tells the region, the object forgotten from memory.
+  w.hook.before = null;
+  object.restart();
+  w.tick(PUBLISH_RETRY_MS);
+  await object.relay.alarm();
+  await settle();
+  assert.equal(closeCode(old.ws), CODE.REPLACED);
+  assert.equal(owed(object), undefined);
+});
+
+test("a failed unlock's alarm, a day away, never replaces the one set meanwhile for a region that is owed", async (t) => {
+  const w = world(t);
+  const keys = await newHubKeys();
+  const id = keys.hubId;
+  await w.connect(keys, "me");
+  w.tick(60_000);
+  // The directory records the move at once; its answer to the first connection is on its way past the second's.
+  let go = () => {};
+  const held = new Promise<void>((resolve) => (go = resolve));
+  const { relay } = w.object(id);
+  let puts = 0;
+  w.object(id).relay = Object.assign(Object.create(relay) as Relay, {
+    fetch: async (request: Request) => {
+      const answer = await relay.fetch(request);
+      if (request.method === "PUT" && puts++ === 0) await held;
+      return answer;
+    },
+  });
+  await w.connect(keys, "weur", "?cards=1");
+  const hub = await w.connect(keys, "weur", "?cards=1");
+  const object = w.object(hub.name);
+  await untilNoAlarm(w, object);
+  assert.equal(owed(object), undefined);
+  assert.equal(hub.ws.closed, null);
+
+  const unlock = w.ask(`/c/${id}/Q2FyZHNBcmVQdWJsaWNMaW5r/unlock?r=weur`, { method: "POST", body: "password=x" });
+  const opened = () => hub.ws.frames().find((f) => f.kind === "card-open");
+  // The guard's digest runs off the thread.
+  for (let i = 0; i < 1_000 && !opened(); i++) await settle();
+  const { stream } = opened()!;
+  // The failure's record reads that no alarm is set; the first answer comes before it has set its own.
+  let release = () => {};
+  const reading = new Promise<void>((resolve) => (release = resolve));
+  const { getAlarm } = object.storage;
+  let reads = 0;
+  object.storage.getAlarm = async () => {
+    const at = await getAlarm();
+    if (reads++ === 0) await reading;
+    return at;
+  };
+  w.hook.before = (_name, request) => {
+    if (request.url.endsWith("/evict")) throw new Error("unavailable");
+  };
+  const send = (frame: Frame) => object.relay.webSocketMessage(hub.ws, encode(frame).slice().buffer as ArrayBuffer);
+  await send({ kind: "card-head", stream, status: 401, head: new TextEncoder().encode('{"headers":[["x-pill-card-auth","fail"]]}') });
+  await send({ kind: "close", stream, code: 1000, reason: "" });
+  assert.equal((await unlock).status, 401);
+  await settle();
+  assert.equal(reads, 1);
+  assert.equal(object.alarm.at, null);
+  assert.ok((object.stored.get(GUARD_SWEEP_KEY) as number) >= Date.now() + 24 * 3_600_000);
+  go();
+  await settle();
+  release();
+  await settle();
+  assert.deepEqual(owed(object)!.left.map((e) => e.region), ["me"]);
+  assert.equal(object.alarm.at, Date.now() + PUBLISH_RETRY_MS);
+});
 
 test("one object with two regions still to tell reaches both, and news of an older move does not touch the newest", async (t) => {
   const w = world(t);
