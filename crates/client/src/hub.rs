@@ -36,7 +36,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::card::{CardReply, CardRequest};
-use crate::outbound::{Out, Scheduler};
+use crate::outbound::{Out, Scheduler, is_bulk};
 use crate::stream::SecureStream;
 use crate::transport::{FrameRx, FrameTx, HubStream, Incoming};
 use crate::url::relay_origin;
@@ -44,12 +44,20 @@ use crate::{ClientError, hub_connect_url, tls_init};
 
 /// The largest WebSocket message a hub takes from the relay.
 const MAX_WS_MESSAGE: usize = 1024 * 1024 + 64;
-/// Data frames queued for the relay at once; senders wait beyond this.
+/// Bulk data frames ([`is_bulk`]) queued for the relay at once; senders wait
+/// beyond this.
 const DATA_SLOTS: usize = 256;
+/// Smaller data frames (handshakes among them) and card heads queued at once,
+/// apart from bulk, so downloads that take every slot of theirs never keep
+/// these from the queue.
+const INTERACTIVE_SLOTS: usize = 64;
 /// The most frames, and the most bytes, written to the relay's connection
 /// before it is flushed. A larger frame goes alone.
 const BATCH_FRAMES: usize = 32;
 const BATCH_BYTES: usize = 256 * 1024;
+/// What the WebSocket gathers before it writes on its own: a whole batch and
+/// its WebSocket headers, so the batch's flush is its one write.
+const WRITE_BUFFER: usize = BATCH_BYTES + 4096;
 /// The most streams a hub keeps room for, whatever the relay announces.
 const MAX_STREAMS: usize = 65_536;
 /// MCP request bodies past what a `CardOpen` holds that a hub puts together
@@ -72,6 +80,10 @@ const UPLOAD_IDLE: Duration = Duration::from_secs(60);
 /// silent for three pings (60 s at the usual 20 s apart).
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(20);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+/// How much the system may hold that it has not sent yet. Beyond this,
+/// frames wait here, where an urgent one can still pass them.
+#[cfg(any(target_os = "android", target_os = "linux"))]
+const UNSENT_MAX: u32 = 128 * 1024;
 /// The largest per-stream window a hub accepts from a relay.
 const MAX_WINDOW: u32 = 16 * 1024 * 1024;
 
@@ -234,16 +246,25 @@ pub(crate) struct Shared {
     /// One queue in order, which the writer sorts into lanes ([`Scheduler`])
     /// that keep each stream's order, so a stream's close never passes its
     /// data.
-    /// Data frames take a slot of `data_slots` first; the queue has room
-    /// for the control frames on top (at most a close and a window per
-    /// stream, and one pong), so they never wait. A full queue all the same
-    /// means the relay stopped reading: the connection ends.
+    /// Data frames and card heads take a slot of `data_slots` or
+    /// `interactive_slots` first; the queue ([`queue_len`]) has room for the
+    /// control frames on top (at most a close and a window per stream, and
+    /// one pong), so they never wait. A full queue all the same means the
+    /// relay stopped reading: the connection ends.
     out: mpsc::Sender<Out>,
+    /// [`DATA_SLOTS`], for bulk data.
     data_slots: Arc<Semaphore>,
+    /// [`INTERACTIVE_SLOTS`], for the rest.
+    interactive_slots: Arc<Semaphore>,
     streams: Mutex<HashMap<u32, Entry>>,
     max_streams: usize,
     pong: Arc<PongSlot>,
     ended: Arc<watch::Sender<Option<Disconnect>>>,
+}
+
+/// How many items the queue to the writer holds.
+fn queue_len(max_streams: usize) -> usize {
+    DATA_SLOTS + INTERACTIVE_SLOTS + 2 * max_streams + 16
 }
 
 impl Shared {
@@ -258,9 +279,16 @@ impl Shared {
         self.control(Out::Frame(frame));
     }
 
-    /// Queues a data frame, waiting while the queue is full.
+    /// Queues a data frame or a card's head, waiting while the slots for its
+    /// kind are taken. A stream sends one at a time, so which slots each
+    /// takes never changes their order.
     pub(crate) async fn send_data(&self, frame: Frame) -> Result<(), ()> {
-        let slot = self.data_slots.clone().acquire_owned().await.map_err(|_| ())?;
+        let slots = if is_bulk(&frame) {
+            &self.data_slots
+        } else {
+            &self.interactive_slots
+        };
+        let slot = slots.clone().acquire_owned().await.map_err(|_| ())?;
         self.out.send(Out::Data { frame, _slot: slot }).await.map_err(|_| ())
     }
 
@@ -322,8 +350,19 @@ fn keep_alive(socket: &TcpStream) -> std::io::Result<()> {
     SockRef::from(socket).set_tcp_keepalive(&keepalive)
 }
 
+/// Caps what the system holds unsent, where `socket2` can: at 128 KiB on
+/// Linux and Android. Elsewhere nothing changes.
+fn cap_unsent(socket: &TcpStream) -> std::io::Result<()> {
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    SockRef::from(socket).set_tcp_notsent_lowat(UNSENT_MAX)?;
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    let _ = socket;
+    Ok(())
+}
+
 /// The TCP connection to `request`'s host (the port its scheme names unless
-/// it has one), without Nagle's delay and with keepalive on.
+/// it has one), without Nagle's delay, with keepalive on and with little held
+/// unsent.
 async fn dial(request: &Request) -> Result<TcpStream, WsError> {
     let uri = request.uri();
     let host = uri.host().ok_or(UrlError::NoHostName)?;
@@ -339,6 +378,10 @@ async fn dial(request: &Request) -> Result<TcpStream, WsError> {
     if let Err(error) = keep_alive(&socket) {
         // The connection works without it.
         tracing::debug!(%error, "no TCP keepalive on the relay connection");
+    }
+    if let Err(error) = cap_unsent(&socket) {
+        // So it does without this: urgent frames just wait longer.
+        tracing::debug!(%error, "no cap on what the relay connection holds unsent");
     }
     Ok(socket)
 }
@@ -383,7 +426,8 @@ impl HubConnection {
         let request = hub_request(url, options.user_agent.as_deref())?;
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_WS_MESSAGE))
-            .max_frame_size(Some(MAX_WS_MESSAGE));
+            .max_frame_size(Some(MAX_WS_MESSAGE))
+            .write_buffer_size(WRITE_BUFFER);
         let timeout = options.auth_timeout;
         let ws = tokio::time::timeout(timeout, open_socket(request, config))
             .await
@@ -463,11 +507,12 @@ impl HubConnection {
         let (ended_tx, ended) = watch::channel(None);
         let ended_tx = Arc::new(ended_tx);
         let max_streams = (welcome.limits.max_streams as usize).clamp(1, MAX_STREAMS);
-        let (out_tx, out_rx) = mpsc::channel(DATA_SLOTS + 2 * max_streams + 16);
+        let (out_tx, out_rx) = mpsc::channel(queue_len(max_streams));
         let pong = Arc::new(PongSlot::default());
         let shared = Arc::new(Shared {
             out: out_tx,
             data_slots: Arc::new(Semaphore::new(DATA_SLOTS)),
+            interactive_slots: Arc::new(Semaphore::new(INTERACTIVE_SLOTS)),
             streams: Mutex::new(HashMap::new()),
             max_streams,
             pong: pong.clone(),
@@ -629,9 +674,9 @@ fn heartbeat_ping() -> Message {
     Message::Ping(OsRng.next_u64().to_be_bytes().to_vec().into())
 }
 
-/// Waits for one step of writing to the relay, giving up after `limit`.
-async fn timed(limit: Duration, step: impl Future<Output = Result<(), WsError>>) -> Result<(), (u16, String)> {
-    match tokio::time::timeout(limit, step).await {
+/// Waits for a write to the relay, giving up after `limit`.
+async fn timed(limit: Duration, write: impl Future<Output = Result<(), WsError>>) -> Result<(), (u16, String)> {
+    match tokio::time::timeout(limit, write).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(err)) => Err((1006, err.to_string())),
         Err(_) => Err((close::HEARTBEAT_TIMEOUT, "writing to the relay timed out".into())),
@@ -670,9 +715,9 @@ async fn queued(out: &mut mpsc::Receiver<Out>, waiting: &mut Scheduler) -> bool 
 }
 
 /// Sends what is ready now, up to [`BATCH_FRAMES`] and [`BATCH_BYTES`], and
-/// flushes once. Never waits for more to send, and never leaves a frame
-/// unflushed. What is queued meanwhile takes its place before each frame, so
-/// an urgent one goes next.
+/// flushes once, all within `limit`. Never waits for more to send, and never
+/// leaves a frame unflushed. What is queued meanwhile takes its place before
+/// each frame, so an urgent one goes next.
 async fn write_batch<S>(
     sink: &mut S,
     out: &mut mpsc::Receiver<Out>,
@@ -683,25 +728,28 @@ async fn write_batch<S>(
 where
     S: futures_util::Sink<Message, Error = WsError> + Unpin,
 {
-    let (mut frames, mut bytes) = (0, 0);
-    while frames < BATCH_FRAMES {
-        waiting.fill(out);
-        let room = if frames == 0 {
-            usize::MAX
-        } else {
-            BATCH_BYTES.saturating_sub(bytes)
-        };
-        let Some(item) = waiting.pop(room) else { break };
-        let Some(frame) = frame_for(item, pong) else { continue };
-        let frame = frame.encode();
-        frames += 1;
-        bytes += frame.len();
-        timed(limit, sink.feed(Message::Binary(frame))).await?;
-    }
-    if frames > 0 {
-        timed(limit, sink.flush()).await?;
-    }
-    Ok(())
+    let batch = async {
+        let (mut frames, mut bytes) = (0, 0);
+        while frames < BATCH_FRAMES {
+            waiting.fill(out);
+            let room = if frames == 0 {
+                usize::MAX
+            } else {
+                BATCH_BYTES.saturating_sub(bytes)
+            };
+            let Some(item) = waiting.pop(room) else { break };
+            let Some(frame) = frame_for(item, pong) else { continue };
+            let frame = frame.encode();
+            frames += 1;
+            bytes += frame.len();
+            sink.feed(Message::Binary(frame)).await?;
+        }
+        if frames > 0 {
+            sink.flush().await?;
+        }
+        Ok(())
+    };
+    timed(limit, batch).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -723,30 +771,24 @@ async fn write_loop<S>(
     tick.tick().await;
     loop {
         tokio::select! {
-            more = queued(&mut out, &mut waiting) => {
-                if !more {
-                    break;
-                }
-                if let Err((code, reason)) = write_batch(&mut sink, &mut out, &mut waiting, &pong, write_timeout).await {
-                    end(&ended_tx, code, reason);
-                    break;
-                }
+            // In this order: nothing more is sent once the connection ended,
+            // and the heartbeat goes out however much there is to send.
+            biased;
+            _ = ended.changed() => {
+                let _ = tokio::time::timeout(write_timeout, sink.send(Message::Close(None))).await;
+                break;
             }
             _ = &mut stop => {
                 // Send what the streams already queued (their last data and
                 // end-to-end closes) before closing.
                 waiting.fill(&mut out);
-                while !waiting.is_empty() {
+                while !waiting.is_empty() && ended.borrow().is_none() {
                     if write_batch(&mut sink, &mut out, &mut waiting, &pong, write_timeout).await.is_err() {
                         break;
                     }
                     waiting.fill(&mut out);
                 }
                 end(&ended_tx, close::NORMAL, "closed by the hub");
-                let _ = tokio::time::timeout(write_timeout, sink.send(Message::Close(None))).await;
-                break;
-            }
-            _ = ended.changed() => {
                 let _ = tokio::time::timeout(write_timeout, sink.send(Message::Close(None))).await;
                 break;
             }
@@ -762,8 +804,19 @@ async fn write_loop<S>(
                     break;
                 }
             }
+            more = queued(&mut out, &mut waiting) => {
+                if !more {
+                    break;
+                }
+                if let Err((code, reason)) = write_batch(&mut sink, &mut out, &mut waiting, &pong, write_timeout).await {
+                    end(&ended_tx, code, reason);
+                    break;
+                }
+            }
         }
     }
+    // Whoever waits for a slot learns now, not after the close below.
+    drop((out, waiting));
     let _ = tokio::time::timeout(write_timeout, sink.close()).await;
 }
 
@@ -1373,7 +1426,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn the_relay_connection_has_keepalive_and_no_nagle_delay() {
+    async fn the_relay_connection_has_keepalive_no_nagle_delay_and_little_unsent() {
         for host in ["127.0.0.1", "[::1]"] {
             let Ok(listener) = tokio::net::TcpListener::bind(format!("{host}:0")).await else {
                 assert_ne!(host, "127.0.0.1");
@@ -1385,6 +1438,8 @@ mod tests {
             assert!(socket.nodelay().unwrap(), "{host}");
             let socket = SockRef::from(&socket);
             assert!(socket.keepalive().unwrap(), "{host}");
+            #[cfg(any(target_os = "android", target_os = "linux"))]
+            assert_eq!(socket.tcp_notsent_lowat().unwrap(), UNSENT_MAX, "{host}");
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
                 assert_eq!(socket.tcp_keepalive_time().unwrap(), KEEPALIVE_IDLE, "{host}");
@@ -1483,6 +1538,7 @@ mod tests {
         let shared = Shared {
             out: tx,
             data_slots: Arc::new(Semaphore::new(1)),
+            interactive_slots: Arc::new(Semaphore::new(1)),
             streams: Mutex::new(HashMap::new()),
             max_streams: 1,
             pong: Arc::new(PongSlot::default()),
@@ -1661,23 +1717,26 @@ mod tests {
         wire: Recorder,
         stop: Option<oneshot::Sender<()>>,
         ping_every: Duration,
-        /// Taken when the loop starts.
+        /// Taken when the loop starts, as is `parts`.
+        ended: Option<watch::Receiver<Option<Disconnect>>>,
         parts: Option<(mpsc::Receiver<Out>, oneshot::Receiver<()>)>,
     }
 
     impl Writer {
         fn new() -> Self {
-            let (out, rx) = mpsc::channel(DATA_SLOTS + 64);
+            let (out, rx) = mpsc::channel(queue_len(16));
             let (stop, stop_rx) = oneshot::channel();
             let shared = Arc::new(Shared {
                 out,
                 data_slots: Arc::new(Semaphore::new(DATA_SLOTS)),
+                interactive_slots: Arc::new(Semaphore::new(INTERACTIVE_SLOTS)),
                 streams: Mutex::new(HashMap::new()),
                 max_streams: 16,
                 pong: Arc::new(PongSlot::default()),
                 ended: Arc::new(watch::channel(None).0),
             });
             Self {
+                ended: Some(shared.ended.subscribe()),
                 shared,
                 wire: Recorder::default(),
                 stop: Some(stop),
@@ -1687,12 +1746,19 @@ mod tests {
         }
 
         fn start(&mut self) -> tokio::task::JoinHandle<()> {
+            self.start_on(self.wire.clone(), Duration::from_secs(5))
+        }
+
+        fn start_on<S>(&mut self, sink: S, write_timeout: Duration) -> tokio::task::JoinHandle<()>
+        where
+            S: futures_util::Sink<Message, Error = WsError> + Unpin + Send + 'static,
+        {
             let (rx, stop_rx) = self.parts.take().unwrap();
             tokio::spawn(write_loop(
-                self.wire.clone(),
+                sink,
                 rx,
                 stop_rx,
-                self.shared.ended.subscribe(),
+                self.ended.take().unwrap(),
                 self.shared.ended.clone(),
                 Heartbeat {
                     base: Instant::now(),
@@ -1701,7 +1767,7 @@ mod tests {
                     ping_every: self.ping_every,
                 },
                 self.shared.pong.clone(),
-                Duration::from_secs(5),
+                write_timeout,
             ))
         }
 
@@ -1821,28 +1887,143 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_data_slot_is_held_until_its_frame_is_written() {
-        let mut writer = Writer::new();
-        for _ in 0..DATA_SLOTS {
-            writer.data(1, 10).await;
+    async fn a_slot_is_held_until_its_frame_is_written() {
+        const BULK: usize = 16 * 1024 + 1;
+        for (len, slots) in [(BULK, DATA_SLOTS), (BULK - 1, INTERACTIVE_SLOTS)] {
+            let mut writer = Writer::new();
+            let shared = writer.shared.clone();
+            let free = || {
+                let bulk = shared.data_slots.available_permits();
+                let small = shared.interactive_slots.available_permits();
+                // The other kind's are never touched.
+                if len == BULK {
+                    assert_eq!(small, INTERACTIVE_SLOTS);
+                    bulk
+                } else {
+                    assert_eq!(bulk, DATA_SLOTS);
+                    small
+                }
+            };
+            for _ in 0..slots {
+                writer.data(1, len).await;
+            }
+            assert_eq!(free(), 0);
+            // Sorted into lanes, but not written: still held.
+            let (mut rx, stop_rx) = writer.parts.take().unwrap();
+            let mut waiting = Scheduler::default();
+            waiting.fill(&mut rx);
+            assert_eq!(free(), 0);
+            for written in 1..=3 {
+                let item = waiting.pop(usize::MAX).unwrap();
+                assert!(frame_for(item, &shared.pong).is_some());
+                assert_eq!(free(), written);
+            }
+            drop(waiting);
+            writer.parts = Some((rx, stop_rx));
+            let _running = writer.start();
+            writer.data(1, len).await;
+            writer.written(1).await;
+            assert_eq!(free(), slots);
         }
-        assert_eq!(writer.shared.data_slots.available_permits(), 0);
-        // Sorted into lanes, but not written: still held.
-        let (mut rx, stop_rx) = writer.parts.take().unwrap();
-        let mut waiting = Scheduler::default();
-        waiting.fill(&mut rx);
-        assert_eq!(writer.shared.data_slots.available_permits(), 0);
-        for written in 1..=3 {
-            let item = waiting.pop(usize::MAX).unwrap();
-            assert!(frame_for(item, &writer.shared.pong).is_some());
-            assert_eq!(writer.shared.data_slots.available_permits(), written);
+    }
+
+    /// How a [`Stalling`] sink holds the writer up.
+    #[derive(Debug, Clone, Copy)]
+    enum Stall {
+        /// It takes two messages and no more.
+        Feed,
+        /// It never flushes.
+        Flush,
+        /// It takes this long over each message.
+        Slow(Duration),
+    }
+
+    struct Stalling {
+        stall: Stall,
+        taken: usize,
+        sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    }
+
+    impl futures_util::Sink<Message> for Stalling {
+        type Error = WsError;
+
+        fn poll_ready(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), WsError>> {
+            match self.stall {
+                Stall::Feed if self.taken == 2 => std::task::Poll::Pending,
+                Stall::Slow(each) => {
+                    let sleep = self.sleep.get_or_insert_with(|| Box::pin(tokio::time::sleep(each)));
+                    std::task::ready!(sleep.as_mut().poll(cx));
+                    self.sleep = None;
+                    std::task::Poll::Ready(Ok(()))
+                }
+                _ => std::task::Poll::Ready(Ok(())),
+            }
         }
-        drop(waiting);
-        writer.parts = Some((rx, stop_rx));
-        let _running = writer.start();
-        writer.data(1, 10).await;
-        writer.written(1).await;
-        assert_eq!(writer.shared.data_slots.available_permits(), DATA_SLOTS);
+
+        fn start_send(mut self: Pin<&mut Self>, _: Message) -> Result<(), WsError> {
+            self.taken += 1;
+            Ok(())
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), WsError>> {
+            match self.stall {
+                Stall::Flush => std::task::Poll::Pending,
+                _ => std::task::Poll::Ready(Ok(())),
+            }
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), WsError>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_that_stalls_ends_the_connection_and_frees_every_slot() {
+        // The slow one takes no single message for as long as the limit, but
+        // its batch of 32 would take 2.5 s.
+        let limit = Duration::from_millis(200);
+        for stall in [Stall::Feed, Stall::Flush, Stall::Slow(Duration::from_millis(80))] {
+            let mut writer = Writer::new();
+            for _ in 0..INTERACTIVE_SLOTS {
+                writer.data(1, 10).await;
+            }
+            for _ in 0..DATA_SLOTS {
+                writer.data(2, 20 * 1024).await;
+            }
+            // And two more senders, waiting for slots until the connection is gone.
+            let senders = [10, 20 * 1024].map(|len| {
+                let shared = writer.shared.clone();
+                tokio::spawn(async move {
+                    let payload = Bytes::from(vec![7; len]);
+                    let frame = Frame::Data { stream: 3, payload };
+                    while shared.send_data(frame.clone()).await.is_ok() {}
+                })
+            });
+            let sink = Stalling {
+                stall,
+                taken: 0,
+                sleep: None,
+            };
+            let running = writer.start_on(sink, limit);
+            for task in [running].into_iter().chain(senders) {
+                tokio::time::timeout(Duration::from_secs(20), task)
+                    .await
+                    .expect("the writer gives up, and whoever waits for it is told")
+                    .unwrap();
+            }
+            let ended = writer.shared.ended.borrow().clone().unwrap();
+            assert_eq!(ended.code, 4014, "{stall:?}");
+            let shared = &writer.shared;
+            assert_eq!(shared.data_slots.available_permits(), DATA_SLOTS, "{stall:?}");
+            assert_eq!(
+                shared.interactive_slots.available_permits(),
+                INTERACTIVE_SLOTS,
+                "{stall:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1883,10 +2064,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_ended_connection_closes_without_leaving_the_loop_running() {
+    async fn an_ended_connection_sends_nothing_more_and_closes() {
         let mut writer = Writer::new();
-        let running = writer.start();
+        // Queued data and a stop as well: still none of it goes out.
+        writer.data(1, 10).await;
+        writer.stop.take().unwrap().send(()).unwrap();
         end(&writer.shared.ended, close::PROTOCOL, "test");
+        let running = writer.start();
         running.await.unwrap();
         assert_eq!(writer.wire.take(), [Wire::Message(Message::Close(None)), Wire::Flush]);
     }
@@ -1916,7 +2100,7 @@ mod tests {
 
     /// A relay's end of a hub's connection, let in with `welcome`'s extra
     /// fields.
-    async fn relay_side(listener: tokio::net::TcpListener, hub_id: HubId, extra: &str) -> WebSocketStream<TcpStream> {
+    async fn relay_side(listener: tokio::net::TcpListener, hub_id: HubId, extra: String) -> WebSocketStream<TcpStream> {
         let (tcp, _) = listener.accept().await.unwrap();
         let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
         let challenge = pill_link_protocol::auth::Challenge::random(unix_ms()).message();
@@ -1930,26 +2114,36 @@ mod tests {
         ws
     }
 
-    async fn connected(extra: &'static str) -> (HubConnection, WebSocketStream<TcpStream>) {
+    async fn connected(extra: &str) -> (HubConnection, WebSocketStream<TcpStream>) {
+        connected_with(Arc::new(HubIdentity::generate()), extra, HubOptions::default()).await
+    }
+
+    async fn connected_with(
+        identity: Arc<HubIdentity>,
+        extra: &str,
+        options: HubOptions,
+    ) -> (HubConnection, WebSocketStream<TcpStream>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let relay = format!("http://{}", listener.local_addr().unwrap());
-        let identity = Arc::new(HubIdentity::generate());
-        let side = tokio::spawn(relay_side(listener, identity.hub_id(), extra));
-        let hub = HubConnection::connect(&relay, identity).await.unwrap();
+        let side = tokio::spawn(relay_side(listener, identity.hub_id(), extra.to_owned()));
+        let hub = HubConnection::connect_with(&relay, identity, options).await.unwrap();
         (hub, side.await.unwrap())
     }
 
     #[tokio::test]
     async fn welcome_says_the_region_when_the_relay_does() {
+        let oversized = format!(r#","region":"{}""#, "a".repeat(900_000));
         for (extra, region) in [
             ("", None),
+            (oversized.as_str(), None),
+            (r#","region":"me&r=weur#\r\nX-Evil: 1\u001b[31m""#, None),
             (r#","region":"weur""#, Some("weur")),
             (r#","region":null"#, None),
             // Only for information: never a reason to stay disconnected.
             (r#","region":7"#, None),
         ] {
             let (hub, _relay) = connected(extra).await;
-            assert_eq!(hub.welcome().region.as_deref(), region, "{extra}");
+            assert_eq!(hub.welcome().region.as_deref(), region);
             assert_eq!(hub.welcome().limits.max_streams, 16);
         }
     }
@@ -1987,5 +2181,107 @@ mod tests {
         assert!(before.unwrap() < CHUNKS / 2, "after {before:?} of {CHUNKS} chunks");
         assert_eq!(lens.pop(), Some(5), "the download's own small tail stays last");
         assert!(lens.iter().all(|&len| len == 512 * 1024));
+    }
+
+    #[tokio::test]
+    async fn downloads_that_take_every_bulk_slot_keep_nothing_small_waiting() {
+        const WINDOW: u32 = 64 * 1024 * 1024;
+        let identity = Arc::new(HubIdentity::generate());
+        let device = pill_link_crypto::Initiator::new(identity.hub_key());
+        let options = HubOptions {
+            cards: true,
+            ..HubOptions::default()
+        };
+        let (mut hub, mut relay) = connected_with(identity, "", options).await;
+        // Three downloads in the 64 KiB chunks Pill's hub sends, to a relay
+        // that reads nothing.
+        let mut shared = None;
+        for stream in 1..=3 {
+            let open = Frame::Open { stream, window: WINDOW };
+            relay.send(Message::Binary(open.encode())).await.unwrap();
+            let tx = hub.accept().await.unwrap().tx;
+            let FrameTx::Hub(handle) = &tx else {
+                unreachable!("a hub's stream");
+            };
+            shared = Some(handle.shared.clone());
+            tokio::spawn(async move { while tx.send(vec![1; 64 * 1024]).await.is_ok() {} });
+        }
+        let shared = shared.unwrap();
+        let full = async {
+            // Every slot taken, and staying so: the sockets take no more either.
+            let mut checks = 0;
+            while checks < 20 {
+                let taken = shared.data_slots.available_permits() == 0;
+                checks = if taken { checks + 1 } else { 0 };
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), full)
+            .await
+            .expect("the bulk slots run out");
+
+        // A handshake, a small message and a card's head are all queued.
+        let head = CardRequestHead {
+            method: "GET".into(),
+            token: "t".into(),
+            path: "/".into(),
+            query: String::new(),
+            origin: "https://relay.example".into(),
+            headers: Vec::new(),
+        };
+        for frame in [
+            Frame::Open {
+                stream: 4,
+                window: WINDOW,
+            },
+            Frame::Data {
+                stream: 4,
+                payload: device.hello().into(),
+            },
+            Frame::CardOpen {
+                stream: 5,
+                window: WINDOW,
+                head: serde_json::to_vec(&head).unwrap().into(),
+                body: Bytes::new(),
+            },
+        ] {
+            relay.send(Message::Binary(frame.encode())).await.unwrap();
+        }
+        let small = async {
+            let mut stream = hub.accept().await.unwrap().handshake().await.unwrap();
+            stream.send(b"small").await.unwrap();
+            let mut card = hub.accept_card().await.unwrap();
+            card.reply.head(200, &Default::default()).await.unwrap();
+            (stream, card)
+        };
+        let _open = tokio::time::timeout(Duration::from_secs(20), small)
+            .await
+            .expect("none of them waits for a bulk slot");
+        assert_eq!(shared.data_slots.available_permits(), 0, "which are all still taken");
+
+        // And once the relay reads, they arrive while the downloads go on.
+        let arrive = async {
+            let (mut device, mut data, mut card) = (Some(device), 0, false);
+            while data < 2 || !card {
+                let Some(Ok(Message::Binary(bytes))) = relay.next().await else {
+                    panic!("the hub went away");
+                };
+                match Frame::decode(&bytes).unwrap() {
+                    Frame::Data { stream: 4, payload } => {
+                        // The handshake's reply first, then the message.
+                        if let Some(device) = device.take() {
+                            assert!(device.finish(&payload).is_ok());
+                        }
+                        data += 1;
+                    }
+                    Frame::CardHead { stream: 5, status, .. } => card = status == 200,
+                    Frame::Data { stream, .. } => assert!(stream <= 3),
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), arrive)
+            .await
+            .expect("they arrive");
     }
 }

@@ -10,7 +10,8 @@
 //! After `welcome` everything else on the connection is binary
 //! [`Frame`](crate::Frame)s.
 
-use serde::{Deserialize, Serialize};
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::auth::HubAuth;
 use crate::ids::HubId;
@@ -49,14 +50,39 @@ pub enum RelayMessage {
 }
 
 /// What `welcome` may also say, apart from [`RelayMessage::Welcome`]: a relay
-/// that leaves any of it out is as good. Read from the same text; it only
-/// informs, so one that cannot be read counts as left out.
+/// that leaves any of it out is as good. Read from the same text. It only
+/// informs, so a field that is not as described counts as left out, and takes
+/// no other with it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct WelcomeExtras {
     /// Where the relay keeps the hub's connection, in the relay's own words
-    /// (on Cloudflare, a Durable Object location hint such as `weur`).
-    #[serde(default)]
+    /// (on Cloudflare, a Durable Object location hint such as `weur`): 1 to
+    /// [`MAX_REGION`] of `a-z`, `0-9`, `-` and `_`, so it is safe in a URL, a
+    /// header or a log whatever the relay sent.
+    #[serde(default, deserialize_with = "region")]
     pub region: Option<String>,
+}
+
+/// The longest region, in bytes.
+pub const MAX_REGION: usize = 32;
+
+/// Reads a region from any JSON value: `None` when it is not one.
+fn region<'de, D: Deserializer<'de>>(value: D) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value {
+        Text(String),
+        Other(IgnoredAny),
+    }
+    let Value::Text(text) = Value::deserialize(value)? else {
+        return Ok(None);
+    };
+    let region = text.trim();
+    let valid = (1..=MAX_REGION).contains(&region.len())
+        && region
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'));
+    Ok(valid.then(|| region.to_owned()))
 }
 
 /// A text message from a hub to the relay.
@@ -127,26 +153,44 @@ mod tests {
                 "a".repeat(32)
             )
         };
+        let oversized = format!(r#","region":"{}""#, "a".repeat(900_000));
         for (extra, region) in [
             ("", None),
+            (oversized.as_str(), None),
             (r#","region":"me""#, Some("me")),
             (r#","region":null"#, None),
             (r#","region":["me"]"#, None),
+            (r#","region":123"#, None),
+            (r#","region":1.5"#, None),
+            (r#","region":true"#, None),
+            (r#","region":{}"#, None),
+            (r#","region":{"a":[1,{"b":null}]}"#, None),
+            (r#","region":"weur""#, Some("weur")),
+            (r#","region":"us-east-1""#, Some("us-east-1")),
+            (r#","region":"eu_west_2""#, Some("eu_west_2")),
+            (r#","region":" weur\t""#, Some("weur")),
+            (r#","region":"""#, None),
+            (r#","region":"   ""#, None),
+            (r#","region":"WEUR""#, None),
+            (r#","region":"w eur""#, None),
+            (r#","region":"wéur""#, None),
+            (r#","region":"me&r=weur#\r\nX-Evil: 1\u001b[31m""#, None),
+            (
+                r#","region":"abcdefghijklmnopqrstuvwxyz012345""#,
+                Some("abcdefghijklmnopqrstuvwxyz012345"),
+            ),
+            (r#","region":"abcdefghijklmnopqrstuvwxyz0123456""#, None),
         ] {
             let text = welcome(extra);
+            let shown: String = extra.chars().take(60).collect();
             // The message itself reads the same: a hub from before `region` too.
             assert!(
                 matches!(serde_json::from_str(&text), Ok(RelayMessage::Welcome { .. })),
-                "{extra}"
+                "{shown}"
             );
-            assert_eq!(
-                serde_json::from_str::<WelcomeExtras>(&text)
-                    .unwrap_or_default()
-                    .region
-                    .as_deref(),
-                region,
-                "{extra}"
-            );
+            // Read, not failed: a bad region takes no other field with it.
+            let extras: WelcomeExtras = serde_json::from_str(&text).expect(&shown);
+            assert_eq!(extras.region.as_deref(), region, "{shown}");
         }
     }
 

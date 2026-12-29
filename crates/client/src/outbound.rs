@@ -35,6 +35,11 @@ pub(crate) enum Out {
     Pong,
 }
 
+/// Whether a frame is bulk data: `Data` over [`INTERACTIVE_MAX`].
+pub(crate) fn is_bulk(frame: &Frame) -> bool {
+    matches!(frame, Frame::Data { payload, .. } if payload.len() > INTERACTIVE_MAX)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Lane {
     /// Everything but `Data`: always first.
@@ -46,28 +51,24 @@ enum Lane {
 }
 
 impl Out {
-    /// The stream whose order the item keeps (0: the connection's own).
+    /// The stream whose order the item keeps. 0, which no stream has, for a
+    /// pong and for credit: credit is for what the relay sends, so it says
+    /// nothing about the stream's own data and need not wait behind it.
     fn stream(&self) -> u32 {
         match self {
             Out::Frame(frame) | Out::Data { frame, .. } => frame.stream(),
-            Out::Window(stream, _) => *stream,
-            Out::Pong => 0,
+            Out::Window(..) | Out::Pong => 0,
         }
     }
 
     fn lane(&self) -> Lane {
         match self {
-            Out::Frame(Frame::Data { payload, .. })
+            Out::Frame(frame) | Out::Data { frame, .. } if is_bulk(frame) => Lane::Bulk,
+            Out::Frame(Frame::Data { .. })
             | Out::Data {
-                frame: Frame::Data { payload, .. },
+                frame: Frame::Data { .. },
                 ..
-            } => {
-                if payload.len() <= INTERACTIVE_MAX {
-                    Lane::Interactive
-                } else {
-                    Lane::Bulk
-                }
-            }
+            } => Lane::Interactive,
             _ => Lane::Control,
         }
     }
@@ -95,9 +96,9 @@ struct StreamQueue {
     deficit: usize,
 }
 
-/// Items waiting to be written. A stream's items always leave in the order
-/// they came in: the lane is that of a stream's **first** item, so only
-/// other streams' items ever overtake it.
+/// Items waiting to be written. A stream's card head, data and close always
+/// leave in the order they came in: the lane is that of a stream's **first**
+/// item, so only other streams' items, credit and pongs ever overtake it.
 #[derive(Default)]
 pub(crate) struct Scheduler {
     streams: HashMap<u32, StreamQueue>,
@@ -291,7 +292,7 @@ mod tests {
             close(4),
             head(5),
         ]);
-        assert_eq!(drain(&mut waiting), ["w3", "pong", "c4", "h5", "d2.0", "d1.0", "d1.1"]);
+        assert_eq!(drain(&mut waiting), ["w3", "c4", "h5", "pong", "d2.0", "d1.0", "d1.1"]);
         assert!(waiting.is_empty());
         assert!(
             waiting.streams.is_empty(),
@@ -307,12 +308,11 @@ mod tests {
 
     #[test]
     fn a_streams_own_frames_never_reorder() {
-        // Its small frames, credit and close wait behind its own bulk data.
+        // Its small frames and close wait behind its own bulk data.
         let mut waiting = scheduler([
             head(1),
             data(1, 0, BULK),
             data(1, 1, 10),
-            Out::Window(1, Arc::new(Grant::default())),
             data(1, 2, BULK),
             data(1, 3, 10),
             close(1),
@@ -320,8 +320,17 @@ mod tests {
         ]);
         assert_eq!(
             drain(&mut waiting),
-            ["h1", "d2.0", "d1.0", "d1.1", "w1", "d1.2", "d1.3", "c1"]
+            ["h1", "d2.0", "d1.0", "d1.1", "d1.2", "d1.3", "c1"]
         );
+    }
+
+    #[test]
+    fn a_streams_credit_passes_its_own_bulk() {
+        let mut waiting = scheduler([data(1, 0, BULK), data(1, 1, BULK)]);
+        assert_eq!(name(&waiting.pop(usize::MAX).unwrap()), "d1.0");
+        waiting.push(Out::Window(1, Arc::default()));
+        waiting.push(close(1));
+        assert_eq!(drain(&mut waiting), ["w1", "d1.1", "c1"]);
     }
 
     #[test]
