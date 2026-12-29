@@ -89,6 +89,8 @@ export function markdown(report) {
 
 const name = (cell, m) => `${cell.relay} ${cell.rtt_ms} ms ${m.id}`;
 const numbers = (report) => new Map(report.cells.flatMap((c) => c.metrics.map((m) => [name(c, m), m])));
+/** The code a run measured: its commit, and the relay's where that is another repository's. */
+const code = (r) => [r.commit, r.pill_link_commit].filter(Boolean).map((c) => c.slice(0, 7)).join(" with pill-link ");
 const alike = (a, b) => a.host.cpu === b.host.cpu && a.host.cpus === b.host.cpus && a.scale === b.scale;
 
 /**
@@ -97,7 +99,7 @@ const alike = (a, b) => a.host.cpu === b.host.cpu && a.host.cpus === b.host.cpus
  */
 export function pool(runs) {
   const [first, ...rest] = runs;
-  if (rest.some((r) => r.commit !== first.commit)) throw new Error(`runs of different code are not one side: ${runs.map((r) => r.commit)}`);
+  if (rest.some((r) => code(r) !== code(first))) throw new Error(`runs of different code are not one side: ${runs.map(code)}`);
   if (rest.some((r) => !alike(first, r))) throw new Error("runs on different machines or scales are not one side");
   const others = runs.map(numbers);
   const metrics = (c) =>
@@ -140,7 +142,7 @@ export function compare(before, after) {
       rows.push([`\`${id}\` ${p}`, now.unit, num(then[p]), num(now[p]), then[p] > 0 && now[p] > 0 ? `${times.toFixed(2)}×` : "–", { true: "yes", false: "no" }[apart(then, now, p)] ?? "–"]);
     }
   }
-  const head = `\`${before.commit?.slice(0, 7)}\` → \`${after.commit?.slice(0, 7)}\`. Above 1× is better. A change is real when the two runs' rounds do not overlap.`;
+  const head = `${code(before) || "unknown"} → ${code(after) || "unknown"}. Above 1× is better. A change is real when the two runs' rounds do not overlap.`;
   const warn = alike(before, after) ? [] : ["", "The two ran on different machines or scales: compare ratios within a run, not these numbers."];
   return `${[head, ...warn, "", table(["Metric", "Unit", "Before", "After", "Better by", "Real"], rows)].join("\n")}\n`;
 }
