@@ -100,5 +100,6 @@ test("runs on several boxes are one side, as wide as all their rounds", () => {
   assert.match(compare(before, run(8, 11)), /\| no \|/, "faster than one box, not than the other");
   assert.match(compare(before, run(6, 7)), /\| yes \|/);
   assert.throws(() => pool([run(1, 2), run(1, 2, { commit: "1111111" })]), /different code/);
+  assert.throws(() => pool([run(1, 2, { pill_link_commit: "2222222" }), run(1, 2, { pill_link_commit: "3333333" })]), /different code/, "the same hub behind another relay");
   assert.throws(() => pool([run(1, 2), run(1, 2, { scale: "quick" })]), /different machines/);
 });

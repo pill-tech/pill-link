@@ -21,7 +21,8 @@ round, and `--compare` calls a change real only when the two runs' ranges do not
 
 Two boxes of the same kind can differ by more than the rounds on one do. So run each side twice, on two boxes, and give
 `--compare` both with a comma between them: a change is then real only when it is outside every round of both. The
-baseline was taken that way.
+baseline was taken that way, and its two runs agreed throughout; those of `pill`'s end-to-end benchmark did not. For a
+small change, run the old code and the new one after the other on one box.
 
 ## What is measured
 
