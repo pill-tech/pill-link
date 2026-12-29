@@ -1,6 +1,8 @@
 // Rounds put together, a run's report as Markdown, and two runs side by side. The same file in pill-link/bench/lib and
 // pill/pill/bench/pill-link/lib: change both.
 
+import { readFileSync } from "node:fs";
+
 import { percentile, round } from "./stats.mjs";
 
 /**
@@ -85,7 +87,39 @@ export function markdown(report) {
   return `${out.join("\n")}\n`;
 }
 
-const numbers = (report) => new Map(report.cells.flatMap((c) => c.metrics.map((m) => [`${c.relay} ${c.rtt_ms} ms ${m.id}`, m])));
+const name = (cell, m) => `${cell.relay} ${cell.rtt_ms} ms ${m.id}`;
+const numbers = (report) => new Map(report.cells.flatMap((c) => c.metrics.map((m) => [name(c, m), m])));
+const alike = (a, b) => a.host.cpu === b.host.cpu && a.host.cpus === b.host.cpus && a.scale === b.scale;
+
+/**
+ * Runs of the same code on different boxes, as one to compare: each number is the middle of the runs', and its range
+ * every round of all of them. Boxes of the same name differ in speed by more than the rounds on one do.
+ */
+export function pool(runs) {
+  const [first, ...rest] = runs;
+  if (rest.some((r) => r.commit !== first.commit)) throw new Error(`runs of different code are not one side: ${runs.map((r) => r.commit)}`);
+  if (rest.some((r) => !alike(first, r))) throw new Error("runs on different machines or scales are not one side");
+  const others = runs.map(numbers);
+  const metrics = (c) =>
+    c.metrics.map((m) => {
+      const all = others.map((o) => o.get(name(c, m))).filter(Boolean);
+      const out = { ...m, over_rounds: {} };
+      for (const p of ["p50", "p99"]) {
+        if (!isNumber(m[p])) continue;
+        out[p] = middle(all.map((x) => x[p]));
+        const ranges = all.map((x) => x.over_rounds?.[p]);
+        if (ranges.every(Boolean)) out.over_rounds[p] = [Math.min(...ranges.map((r) => r[0])), Math.max(...ranges.map((r) => r[1]))];
+      }
+      return out;
+    });
+  return { ...first, cells: first.cells.map((c) => ({ ...c, metrics: metrics(c) })) };
+}
+
+/** `--compare`: each side one report, or several of the same code with commas between them. */
+export function compareFiles(sides) {
+  if (sides.length !== 2) throw new Error("--compare takes two sides: before.json[,again.json] after.json[,again.json]");
+  return compare(...sides.map((side) => pool(side.split(",").map((f) => JSON.parse(readFileSync(f, "utf8"))))));
+}
 
 /** Whether no round of one run is among the other's: null where either has no rounds to say so. */
 function apart(then, now, p) {
@@ -106,8 +140,7 @@ export function compare(before, after) {
       rows.push([`\`${id}\` ${p}`, now.unit, num(then[p]), num(now[p]), then[p] > 0 && now[p] > 0 ? `${times.toFixed(2)}×` : "–", { true: "yes", false: "no" }[apart(then, now, p)] ?? "–"]);
     }
   }
-  const alike = before.host.cpu === after.host.cpu && before.host.cpus === after.host.cpus && before.scale === after.scale;
   const head = `\`${before.commit?.slice(0, 7)}\` → \`${after.commit?.slice(0, 7)}\`. Above 1× is better. A change is real when the two runs' rounds do not overlap.`;
-  const warn = alike ? [] : ["", "The two ran on different machines or scales: compare ratios within a run, not these numbers."];
+  const warn = alike(before, after) ? [] : ["", "The two ran on different machines or scales: compare ratios within a run, not these numbers."];
   return `${[head, ...warn, "", table(["Metric", "Unit", "Before", "After", "Better by", "Real"], rows)].join("\n")}\n`;
 }

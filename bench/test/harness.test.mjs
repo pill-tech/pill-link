@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 
 import { benchIp } from "../lib/device.mjs";
 import { Link } from "../lib/proxy.mjs";
-import { combine, compare, metric } from "../lib/report.mjs";
+import { combine, compare, metric, pool } from "../lib/report.mjs";
 import { mbps, summary } from "../lib/stats.mjs";
 
 test("a link delays every chunk by its one-way delay, in order, after the connection is up", () => {
@@ -91,4 +91,14 @@ test("a change within the rounds' own range is not called real", () => {
   const run = (lo, hi) => ({ commit: "0000000", scale: "full", host: { cpu: "x", cpus: 1 }, cells: [{ relay: "cf", rtt_ms: 0, metrics: [{ id: "m", unit: "ms", better: "lower", p50: (lo + hi) / 2, over_rounds: { p50: [lo, hi] } }] }] });
   assert.match(compare(run(10, 14), run(12, 15)), /\| no \|/);
   assert.match(compare(run(10, 14), run(5, 7)), /2\.00× \| yes \|/);
+});
+
+test("runs on several boxes are one side, as wide as all their rounds", () => {
+  const run = (lo, hi, more) => ({ commit: "0000000", scale: "full", host: { cpu: "x", cpus: 1 }, cells: [{ relay: "cf", rtt_ms: 0, metrics: [{ id: "m", unit: "ms", better: "lower", p50: (lo + hi) / 2, over_rounds: { p50: [lo, hi] } }] }], ...more });
+  const before = pool([run(10, 12), run(14, 16)]);
+  assert.deepEqual([before.cells[0].metrics[0].p50, before.cells[0].metrics[0].over_rounds.p50], [13, [10, 16]]);
+  assert.match(compare(before, run(8, 11)), /\| no \|/, "faster than one box, not than the other");
+  assert.match(compare(before, run(6, 7)), /\| yes \|/);
+  assert.throws(() => pool([run(1, 2), run(1, 2, { commit: "1111111" })]), /different code/);
+  assert.throws(() => pool([run(1, 2), run(1, 2, { scale: "quick" })]), /different machines/);
 });

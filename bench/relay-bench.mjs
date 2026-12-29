@@ -5,10 +5,10 @@
 //
 //   node bench/relay-bench.mjs [--relays=cf,rust] [--rtts=0,80,250] [--only=connect,interactive,bulk,hop]
 //                              [--quick] [--rounds=5] [--rate-mbps=0] [--out=bench/results] [--run-id=<name>]
-//   node bench/relay-bench.mjs --compare <before.json> <after.json>
+//   node bench/relay-bench.mjs --compare <before.json>[,<again.json>] <after.json>[,<again.json>]
 
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,7 +16,7 @@ import { parseArgs } from "node:util";
 
 import { Device } from "./lib/device.mjs";
 import { startLoad } from "./lib/load.mjs";
-import { combine, compare, markdown, metric } from "./lib/report.mjs";
+import { combine, compareFiles, markdown, metric } from "./lib/report.mjs";
 import { Stack } from "./lib/stack.mjs";
 import { mbps, round, summary } from "./lib/stats.mjs";
 
@@ -172,9 +172,7 @@ async function main() {
     },
   });
   if (a.compare) {
-    const [before, after] = positionals.map((f) => JSON.parse(readFileSync(f, "utf8")));
-    if (!after) throw new Error("--compare takes two reports: before.json after.json");
-    console.log(compare(before, after));
+    console.log(compareFiles(positionals));
     return;
   }
   const k = { ...(a.quick ? QUICK : FULL) };
