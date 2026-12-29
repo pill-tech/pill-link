@@ -1,0 +1,80 @@
+// The parts of the harness that decide a number: the distance the proxy adds, percentiles, and the comparison.
+
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import net from "node:net";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { benchIp } from "../lib/device.mjs";
+import { Link } from "../lib/proxy.mjs";
+import { compare, metric } from "../lib/report.mjs";
+import { mbps, summary } from "../lib/stats.mjs";
+
+test("a link delays every chunk by its one-way delay, in order, after the connection is up", () => {
+  const link = new Link({ delayMs: 40, opensAt: 1160 });
+  assert.equal(link.due(1000, 10), 1200, "the first waits for the TCP and TLS handshakes");
+  assert.equal(link.due(1010, 10), 1200);
+  assert.equal(link.due(2000, 10), 2040);
+});
+
+test("a link at a rate sends one chunk after another", () => {
+  const link = new Link({ rateMbps: 8 });
+  assert.equal(link.due(0, 1_000_000), 1000);
+  assert.equal(link.due(0, 1_000_000), 2000);
+});
+
+test("through the proxy, a connection's first round trip takes 1 + handshakeRtts of the leg, the next one 1", async () => {
+  const echo = net.createServer((s) => s.pipe(s)).listen(0, "127.0.0.1");
+  await once(echo, "listening");
+  const legs = [{ name: "leg", target: `127.0.0.1:${echo.address().port}`, rttMs: 60, handshakeRtts: 2 }];
+  const proxy = spawn(process.execPath, [fileURLToPath(new URL("../lib/proxy.mjs", import.meta.url)), JSON.stringify(legs)], { stdio: ["pipe", "pipe", "inherit"] });
+  try {
+    const [line] = await once(proxy.stdout, "data");
+    const socket = net.connect(JSON.parse(line).leg, "127.0.0.1");
+    await once(socket, "connect");
+    const trip = async () => {
+      const t0 = performance.now();
+      socket.write("x");
+      await once(socket, "data");
+      return performance.now() - t0;
+    };
+    const first = await trip();
+    const next = await trip();
+    // Never early; late by however busy the machine is.
+    assert.ok(first >= 175 && first < 400, `first ${first}`);
+    assert.ok(next >= 58 && next < 160, `next ${next}`);
+    socket.destroy();
+  } finally {
+    proxy.stdin.end();
+    echo.close();
+  }
+});
+
+test("percentiles and speeds", () => {
+  const s = summary(Array.from({ length: 101 }, (_, i) => 100 - i));
+  assert.deepEqual(s, { n: 101, p50: 50, p95: 95, p99: 99, min: 0, max: 100 });
+  assert.equal(summary([]).p50, null);
+  assert.equal(mbps(10_000_000, 1000), 10);
+});
+
+test("every device has an address of its own", () => {
+  assert.equal(new Set(Array.from({ length: 70_000 }, (_, i) => benchIp(i))).size, 70_000);
+});
+
+test("a comparison says how many times better, whichever way better is", () => {
+  const run = (ms, speed) => ({
+    commit: "0123456789",
+    scale: "full",
+    host: { cpu: "x", cpus: 4 },
+    cells: [{ relay: "cf", rtt_ms: 80, metrics: [metric("a", "ms", "lower", { p50: ms, p99: ms * 2 }), metric("b", "MB/s", "higher", { p50: speed, p99: speed })] }],
+  });
+  const text = compare(run(100, 10), run(50, 30));
+  assert.match(text, /`cf 80 ms a` p50 \| ms \| 100 \| 50 \| 2\.00×/);
+  assert.match(text, /`cf 80 ms a` p99 \| ms \| 200 \| 100 \| 2\.00×/);
+  assert.match(text, /`cf 80 ms b` p50 \| MB\/s \| 10 \| 30 \| 3\.00×/);
+  assert.doesNotMatch(text, /`cf 80 ms b` p99/, "a fast tail says nothing of a speed");
+  assert.doesNotMatch(text, /different machines/);
+  assert.match(compare({ ...run(1, 1), scale: "quick" }, run(1, 1)), /different machines/);
+});
