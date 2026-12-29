@@ -5,7 +5,7 @@ relay's own hop. It runs both relays, the Cloudflare one (`cf/`, in workerd) and
 (`crates/server`), with the production hub client (`crates/client`) behind them. Everything stays on this machine.
 
 ```bash
-bench/run.sh                                  # build everything, then the full run (about 15 minutes)
+bench/run.sh                                  # build everything, then the full run (about 35 minutes)
 bench/run.sh --quick                          # the same paths with few samples: does it work, not how fast
 node bench/relay-bench.mjs --relays=cf --rtts=80 --only=interactive
 node bench/relay-bench.mjs --compare bench/results/<before>.json bench/results/<after>.json
@@ -14,6 +14,10 @@ node bench/relay-bench.mjs --compare bench/results/<before>.json bench/results/<
 It needs Linux or macOS with Rust, Node 24 and npm. A run writes `results/<date>-<commit>.json` (`bench@1`) and the
 same as Markdown. Compare runs from the same kind of machine with nothing else on it: `--compare` says so when they are
 not.
+
+A full run goes over everything in five rounds. Each percentile is the middle one of the rounds' own, so a moment when
+the machine was busy with something else moves one round and not the result. The ranges are the lowest and highest
+round, and `--compare` calls a change real only when the two runs' ranges do not overlap.
 
 ## What is measured
 
