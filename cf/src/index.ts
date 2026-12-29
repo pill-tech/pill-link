@@ -135,7 +135,7 @@ import {
   withSecurityHeaders,
 } from "./http.ts";
 import { type Env, HubRelay } from "./hub_relay.ts";
-import { askHub, hubConnected, placedIn, regionalStub } from "./locate.ts";
+import { askHub, askOnce, hubConnected, locateHub, placedIn, regionalStub } from "./locate.ts";
 import {
   declaredLength,
   isMcpRoute,
@@ -454,23 +454,20 @@ async function mcp(request: Request, env: WorkerEnv, url: URL): Promise<Response
     if (address) inner.set("CF-Connecting-IP", address);
     const envelope = encodeCardEnvelope(head, body.opening);
     const rest = body.total - body.opening.length;
-    const make = () => {
-      // `duplex` is Node's (cf/test): its fetch asks for it with a streamed body. Workers ignore it.
-      const init: RequestInit & { duplex: "half" } = {
-        method: "POST",
-        headers: inner,
-        body: rest > 0 ? mcpForwardBody(envelope, pieces, rest) : envelope,
-        duplex: "half",
-      };
+    const hint = requestedRegion(url);
+    // `duplex` is Node's (cf/test): its fetch asks for it with a streamed body. Workers ignore it.
+    const make = (sent: BodyInit) => {
+      const init: RequestInit & { duplex: "half" } = { method: "POST", headers: inner, body: sent, duplex: "half" };
       return new Request(`https://do${MCP_PREFIX}${target.hubId}`, init);
     };
-    const hint = requestedRegion(url);
-    // A body streamed on can be sent once only: where the hub is, is settled first (and remembered for the call).
-    if (rest > 0 && !(await hubConnected(env, target.hubId, hint))) {
+    if (rest === 0) return await askHub(env, target.hubId, hint, () => make(envelope));
+    // A body streamed on can be sent once only: where the hub is, is settled first, and nobody else is asked.
+    const at = await locateHub(env, target.hubId, hint);
+    if (!at.connected) {
       pieces.cancel();
       return mcpOffline(route);
     }
-    return await askHub(env, target.hubId, rest > 0 ? null : hint, make);
+    return await askOnce(env, target.hubId, at.region, make(mcpForwardBody(envelope, pieces, rest)));
   } catch {
     // The caller left partway, or the hub's object could not answer: a script still gets CORS with it.
     return mcpError(route, 503, "relay unavailable");
@@ -529,7 +526,7 @@ async function route(request: Request, env: WorkerEnv, ctx: ExecutionContext): P
     // report a CORS error instead of the outage.
     try {
       const make = () => new Request(`https://do/v1/hub/${hubId}/status`);
-      const answer = await askHub(env, hubId, requestedRegion(url), make, { repeatable: true });
+      const answer = await askHub(env, hubId, requestedRegion(url), make, { repeatable: true, named: true });
       if (!answer.ok) throw new Error(`status ${answer.status}`);
       const body = (await answer.json()) as { online?: unknown };
       const region = answer.headers.get(REGION_HEADER);
@@ -569,7 +566,7 @@ async function route(request: Request, env: WorkerEnv, ctx: ExecutionContext): P
     if (!isUpgrade(request)) return text("expected a WebSocket upgrade\n", 426);
     if (!(await allowed(env.TUNNEL_LIMITER, request))) return text("too many tunnels opened from this address", 429);
     const forward = withEdgeCountry(request, metricsEnabled(env));
-    return askHub(env, hubId, requestedRegion(url), () => new Request(forward), { repeatable: true });
+    return askHub(env, hubId, requestedRegion(url), () => new Request(forward), { repeatable: true, named: true });
   }
 
   // No /metrics here: Cloudflare's own analytics cover the relay, and the

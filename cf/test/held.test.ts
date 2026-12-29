@@ -93,7 +93,7 @@ function setup(t: TestContext, n: number) {
   });
   const devices = Array.from(
     { length: n },
-    (_, i) => new FakeSocket(["dev", `s:${i + 1}`], { r: "dev", s: "open", id: i + 1, cr: 0, ow: 0, dr: 0, ip: "ip", at: now }),
+    (_, i) => new FakeSocket(["dev", `s:${i + 1}`], { r: "dev", s: "open", id: i + 1, cr: 0, ow: 0, dr: 0, w: OPEN_WINDOW, ip: "ip", at: now }),
   );
   const sockets = [hub, ...devices];
   const ctx = {

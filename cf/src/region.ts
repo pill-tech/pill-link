@@ -15,8 +15,9 @@ export type Region = (typeof REGIONS)[number];
 export const DEFAULT_REGION: Region = "enam";
 
 /**
- * To a client: the region that answered it, on tunnel upgrades and status, card, download and MCP answers from a
- * connected hub (a coarse, non-secret code; `?r=` takes it back). Inside the relay: the region the Worker picked for a
+ * To a hub or its devices: the region the hub is in, on hub and tunnel upgrades and its status (a coarse, non-secret
+ * code; `?r=` takes it back). Never on a card, a download or an MCP answer: whoever is handed a link is told nothing of
+ * where the hub is. Inside the relay: the region the Worker picked for a
  * connecting hub, always set by the Worker and never the caller's own.
  */
 export const REGION_HEADER = "X-Pill-Relay-Region";
@@ -46,7 +47,7 @@ export interface EdgeLocation {
   longitude?: unknown;
 }
 
-/** West of this longitude (about Denver), North America is `wnam`. */
+/** West of this longitude (the middle of the Great Plains), North America is `wnam`. */
 const WNAM_LONGITUDE = -100;
 
 // Countries whose networks are nearer another region than their continent's. By latency, not by politics.

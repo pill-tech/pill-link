@@ -22,6 +22,15 @@ export function regionalStub(env: Env, region: Region, hubId: string): DurableOb
   return env.HUB_RELAY.get(env.HUB_RELAY.idFromName(`${region}:${hubId}`), { locationHint: region });
 }
 
+/** The name Cloudflare gave that object: a hash, so a hub's id is not kept with it ({@link objectStub} takes it back). */
+export function regionalObject(env: Env, region: Region, hubId: string): string {
+  return env.HUB_RELAY.idFromName(`${region}:${hubId}`).toString();
+}
+
+export function objectStub(env: Env, object: string): DurableObjectStub<HubRelay> {
+  return env.HUB_RELAY.get(env.HUB_RELAY.idFromString(object));
+}
+
 /** The hub's directory, and the object that held its connection before regions. */
 export function canonicalStub(env: Env, hubId: string, hint?: Region): DurableObjectStub<HubRelay> {
   return env.HUB_RELAY.get(env.HUB_RELAY.idFromName(hubId), hint && { locationHint: hint });
@@ -55,7 +64,7 @@ function discard(answer: Response | null): void {
   }
 }
 
-/** `answer` as the caller gets it: without the relay's own header, and naming the region of the hub that answered. */
+/** `answer` as the caller gets it: without the relay's own header, and naming `region` when the hub answered from there. */
 function forCaller(answer: Response, region: Region | null): Response {
   const online = !answer.headers.has(OFFLINE_HEADER);
   const out =
@@ -72,60 +81,70 @@ export function placedIn(answer: Response, region: Region): Response {
   return forCaller(answer, region);
 }
 
-/**
- * Asks a hub's object, wherever the hub is, and answers what it said: the first object with the hub connected, else
- * the last that had none. `make` builds the request anew for each object asked. `repeatable`: asking again is harmless
- * (a tunnel, a status), so a guessed object that fails to answer is passed over too. Otherwise its failure is the
- * caller's at once: what it was asked may have reached the hub already.
- */
-export async function askHub(
-  env: Env,
-  hubId: string,
-  hint: Region | null,
-  make: () => Request,
-  options: { repeatable?: boolean } = {},
-): Promise<Response> {
+/** What an object answered, as it did, and its region (null: the canonical object). */
+interface Found {
+  answer: Response;
+  region: Region | null;
+}
+
+/** Keeps what `found` says of where the hub is. Whether it is there. */
+function learn(hubId: string, found: Found): boolean {
+  const here = !found.answer.headers.has(OFFLINE_HEADER);
+  if (found.region) {
+    if (here) knownRegions.set(hubId, found.region);
+    else knownRegions.drop(hubId, found.region);
+  }
+  return here;
+}
+
+/** What {@link askHub} may do for a request. */
+export interface AskOptions {
+  /** Asking again is harmless (a tunnel, a status): a guessed object that fails to answer is passed over too. */
+  repeatable?: boolean;
+  /** The caller is told the region of the hub that answered ({@link REGION_HEADER}). */
+  named?: boolean;
+}
+
+/** {@link askHub}'s search, and where it ended. */
+async function find(env: Env, hubId: string, hint: Region | null, make: () => Request, repeatable: boolean): Promise<Found> {
   const asked = new Set<Region | null>();
   const failed = new Map<Region | null, unknown>();
-  const last: { offline: { answer: Response; region: Region | null } | null } = { offline: null };
+  const last: { offline: Found | null } = { offline: null };
 
   /** The hub's answer from the object in `region` (null: the canonical one), or null: it is not there. */
-  const ask = async (region: Region | null): Promise<Response | null> => {
+  const ask = async (region: Region | null): Promise<Found | null> => {
     asked.add(region);
     let answer: Response;
     try {
       answer = await (region ? regionalStub(env, region, hubId) : canonicalStub(env, hubId)).fetch(make());
     } catch (error) {
-      if (!options.repeatable) throw error;
+      if (!repeatable) throw error;
       failed.set(region, error);
       return null;
     }
     if (last.offline) discard(last.offline.answer);
     last.offline = null;
-    if (!answer.headers.has(OFFLINE_HEADER)) {
-      if (region) knownRegions.set(hubId, region);
-      return forCaller(answer, region);
-    }
-    if (region) knownRegions.drop(hubId, region);
-    last.offline = { answer, region };
+    const found = { answer, region };
+    if (learn(hubId, found)) return found;
+    last.offline = found;
     return null;
   };
 
   try {
     if (hint) {
-      const answer = await ask(hint);
-      if (answer) return answer;
+      const found = await ask(hint);
+      if (found) return found;
     }
     const known = knownRegions.get(hubId);
     if (known && !asked.has(known)) {
-      const answer = await ask(known);
-      if (answer) return answer;
+      const found = await ask(known);
+      if (found) return found;
     }
     // The directory decides: what the object it names said, or failed to say, is the answer.
     const recorded = await recordedRegion(env, hubId);
     if (!asked.has(recorded)) {
-      const answer = await ask(recorded);
-      if (answer) return answer;
+      const found = await ask(recorded);
+      if (found) return found;
     }
     if (failed.has(recorded)) throw failed.get(recorded);
   } catch (error) {
@@ -133,12 +152,43 @@ export async function askHub(
     throw error;
   }
   if (!last.offline) throw new Error("no object answered");
-  return forCaller(last.offline.answer, last.offline.region);
+  return last.offline;
+}
+
+/**
+ * Asks a hub's object, wherever the hub is, and answers what it said: the first object with the hub connected, else
+ * the last that had none. `make` builds the request anew for each object asked. Unless it is `repeatable`, an object
+ * that fails to answer is the caller's failure at once: what it was asked may have reached the hub already.
+ */
+export async function askHub(
+  env: Env,
+  hubId: string,
+  hint: Region | null,
+  make: () => Request,
+  options: AskOptions = {},
+): Promise<Response> {
+  const { answer, region } = await find(env, hubId, hint, make, options.repeatable === true);
+  return forCaller(answer, options.named ? region : null);
+}
+
+/** Whether the hub is connected to this relay now, and in which region (null: its canonical object). */
+export async function locateHub(env: Env, hubId: string, hint: Region | null): Promise<{ connected: boolean; region: Region | null }> {
+  const { answer, region } = await find(env, hubId, hint, () => new Request(`https://do/v1/hub/${hubId}/connected`), true);
+  if (!answer.ok) throw new Error(`status ${answer.status}`);
+  return { connected: ((await answer.json()) as { connected?: unknown }).connected === true, region };
+}
+
+/**
+ * Hands `request` to the object {@link locateHub} found, and to no other: its body streams from the caller and can be
+ * read once only. A hub that has left since is offline for it.
+ */
+export async function askOnce(env: Env, hubId: string, region: Region | null, request: Request): Promise<Response> {
+  const answer = await (region ? regionalStub(env, region, hubId) : canonicalStub(env, hubId)).fetch(request);
+  learn(hubId, { answer, region });
+  return forCaller(answer, null);
 }
 
 /** Whether the hub is connected to this relay now, anywhere. Throws when its objects cannot say. */
 export async function hubConnected(env: Env, hubId: string, hint: Region | null): Promise<boolean> {
-  const answer = await askHub(env, hubId, hint, () => new Request(`https://do/v1/hub/${hubId}/connected`), { repeatable: true });
-  if (!answer.ok) throw new Error(`status ${answer.status}`);
-  return ((await answer.json()) as { connected?: unknown }).connected === true;
+  return (await locateHub(env, hubId, hint)).connected;
 }

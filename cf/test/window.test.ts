@@ -318,6 +318,27 @@ async function openTunnels(t: TestContext, n: number) {
   return { ...s, windows, sum: () => windows.reduce((a, b) => a + b, 0) };
 }
 
+test("strangers' tunnels, a handshake answered on each, never keep a real device's window under 8 MiB", async (t) => {
+  const s = setup(t, 7);
+  // Six tunnels anyone could open hold all the growth there is, and keep it fresh with small answers.
+  for (let round = 0; round < 3; round++) {
+    for (let id = 2; id <= 7; id++) await s.fromHub(id, 200);
+    s.tick(STREAM_IDLE_MS / 2);
+  }
+  for (let i = 0; i < OPEN_WINDOW / 4 / FRAG; i++) await s.fromHub(1, FRAG);
+  s.flush();
+  assert.equal(s.att(s.devices[0]!).w, MAX_STREAM_WINDOW);
+  const grown = s.devices.map((d) => s.att(d).w! - BASE_WINDOW).reduce((a, b) => a + b, 0);
+  assert.ok(grown <= WINDOW_GROWTH, `${grown}`);
+  // One that carried a real transfer keeps its own.
+  const u = (id: number) => s.att(s.devices[id - 1]!).w;
+  for (let i = 0; i < OPEN_WINDOW / 4 / FRAG; i++) await s.fromHub(2, FRAG);
+  await s.fromHub(3, FRAG);
+  s.flush();
+  assert.equal(u(1), MAX_STREAM_WINDOW);
+  assert.equal(u(2), MAX_STREAM_WINDOW);
+});
+
 test("tunnels open with 4 MiB while the hub's budgets have room, never under 2 MiB, and never past what may be held in all", async (t) => {
   const node = globalThis.Response;
   try {

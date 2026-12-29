@@ -108,7 +108,7 @@ function setup(t: TestContext) {
   const hub = new FakeSocket(["hub"], {
     r: "hub", s: "authed", id: "hub", o: "http://relay.test", ip: "ip", ch: "", at: now, sp: true, ns: 2, hd: now, pr: 0,
   });
-  const device = new FakeSocket(["dev", "s:1"], { r: "dev", s: "open", id: 1, cr: WINDOW, ow: 0, dr: 0 });
+  const device = new FakeSocket(["dev", "s:1"], { r: "dev", s: "open", id: 1, cr: WINDOW, ow: 0, dr: 0, w: OPEN_WINDOW });
   const sockets = [hub, device];
   const ctx = {
     getWebSockets: (tag: string) => sockets.filter((ws) => ws.tags.includes(tag)),
