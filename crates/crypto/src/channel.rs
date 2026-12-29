@@ -402,6 +402,12 @@ impl MessageOpener {
                 }
                 Ok(Some(Event::Close(String::from_utf8_lossy(&data).into_owned())))
             }
+            // No sender makes one. It adds nothing to the message, so
+            // `max_message` would never stop a peer sending them forever.
+            KIND_MORE if data.is_empty() => {
+                self.closed = true;
+                Err(CryptoError::BadKind)
+            }
             _ => {
                 if self.partial.len() + data.len() > self.max_message {
                     self.closed = true;
@@ -614,6 +620,29 @@ mod tests {
             }
             assert_eq!(events, vec![Event::Message(message)]);
         }
+    }
+
+    #[test]
+    fn an_empty_fragment_before_the_last_is_refused() {
+        // First in a message, and in the middle of one.
+        for before in [&[][..], &[&b"part"[..]][..]] {
+            let (mut x, y) = pair();
+            let mut opener = MessageOpener::new(y.split().1, 100_000);
+            for data in before {
+                assert_eq!(opener.push(&x.seal(KIND_MORE, data).unwrap()), Ok(None));
+            }
+            let empty = x.seal(KIND_MORE, b"").unwrap();
+            assert_eq!(opener.push(&empty), Err(CryptoError::BadKind));
+            // The stream is over, even for a frame that would open.
+            let next = x.seal(KIND_FINAL, b"rest").unwrap();
+            assert_eq!(opener.push(&next), Err(CryptoError::Closed));
+        }
+        // An empty last fragment still ends a message.
+        let (mut x, y) = pair();
+        let mut opener = MessageOpener::new(y.split().1, 100_000);
+        assert_eq!(opener.push(&x.seal(KIND_MORE, b"part").unwrap()), Ok(None));
+        let last = x.seal(KIND_FINAL, b"").unwrap();
+        assert_eq!(opener.push(&last), Ok(Some(Event::Message(b"part".to_vec()))));
     }
 
     #[test]

@@ -131,8 +131,9 @@ pub enum CryptoError {
     /// A frame failed to open: altered, dropped, reordered or replayed.
     #[error("frame failed authentication")]
     Decrypt,
-    /// A frame that opens but holds an unknown kind or nothing at all.
-    #[error("frame has an unknown kind")]
+    /// A frame that opens but holds an unknown kind or nothing at all, or a
+    /// fragment with no data that is not a message's last.
+    #[error("frame has an unknown kind or nothing in it")]
     BadKind,
     /// A frame after the session failed or closed.
     #[error("the session is closed")]

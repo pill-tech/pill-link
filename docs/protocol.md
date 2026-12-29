@@ -397,7 +397,9 @@ kills that direction for good.
 `data` is at most 16 KiB (`MAX_FRAGMENT`), so a sealed frame is at most
 16,401 bytes, well under any relay's `max_frame`. Longer messages are split
 into `MORE` fragments and a `FINAL`; receivers cap reassembly (16 MiB by
-default). A stream whose transport ends without a `CLOSE` was **cut**, and
+default). A `MORE` always has data: an empty one would add nothing towards
+that cap, so a sender never makes one and a hub fails the stream over it. A
+`FINAL` may be empty. A stream whose transport ends without a `CLOSE` was **cut**, and
 the receiver reports it as an error, never as a clean end. A sender stops at
 2^64 − 1 frames.
 
