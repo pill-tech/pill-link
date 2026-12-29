@@ -315,8 +315,10 @@ The header is the relay's to send: one in a request counts for nothing.
 **The fast path: `?r=<region>`.** A caller that knows the region names it
 (`/v1/tunnel/<hub_id>?r=weur`), and the relay goes straight there with no
 lookup. The status, cards, downloads, MCP and push requests take it too.
-Without it the relay looks the region up, unless it did so in the last
-minute.
+Without it the relay goes where it last found the hub. That memory is each
+Worker isolate's own, and every request that finds the hub renews it, with
+or without `?r=`: it is forgotten once unused for 60 s. An isolate that has
+not found the hub in the last minute asks the hub's directory.
 
 **A stale region still works.** `?r=` is a hint, never an instruction. When
 the hub is not in that region, the relay looks where it last saw the hub,
@@ -329,19 +331,21 @@ exactly one of the nine codes is treated as absent, never an error. A hub
 that is connected nowhere is offline as ever (4004, `{"online":false}`),
 and no region is named.
 
-A caller should keep a region only as long as it is useful: replace it when
-an answer names another, and leave `?r=` out now and then, so that the
-relay's own record decides.
+A caller should replace the region it keeps when an answer names another.
+Leaving `?r=` out does not by itself have the region looked up again: the
+directory is asked only by an isolate that has not found the hub in the last
+minute, so under steady traffic the region remembered goes on being used for
+as long as the hub is found there.
 
 **What it tells, and to whom.** A region is a coarse, non-secret code for a
 part of the world, not an address or a city, and no key, token or content
 goes with it. Anyone who knows a `hub_id` can ask for its status, and so
-learn its region. Whoever is only handed a link does not: card, download
-and MCP answers never carry the header. It weakens nothing the relay cannot
-see: the relay knows where a hub dials from anyway, the region is not part
-of any signature or key, and a relay that lies about it can at most delay
-or refuse a connection. What the relay stores of it is in the
-[threat model](#threat-model).
+learn its region. That includes anyone handed a card, download or MCP link,
+which contains the id. Those answers do not carry the header themselves. A
+region weakens nothing the relay cannot see: the relay knows where a hub
+dials from anyway, the region is not part of any signature or key, and a
+relay that lies about it can at most delay or refuse a connection. What the
+relay stores of it is in the [threat model](#threat-model).
 
 ## End-to-end encryption
 

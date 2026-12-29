@@ -23,7 +23,7 @@ directory: it keeps which region that is, for callers that do not name it (docs/
 | --- | --- |
 | `src/index.ts` | the Worker: routing, `/healthz`, `/pair`, `/secret` (to `PILL_LINK_SECRETS_URL`, else `PILL_LINK_APP_URL/secret`), status, security headers, optional per-address rate limits |
 | `src/hub_relay.ts` | `HubRelay`: auth, takeover, frames, flow control, hibernation |
-| `src/region.ts` | the nine region codes, which one a request comes from, `?r=`, and what an isolate remembers of where hubs are (4,096 hubs, 60 s each) |
+| `src/region.ts` | the nine region codes, which one a request comes from, `?r=`, and what an isolate remembers of where hubs are (4,096 hubs, each until 60 s unused: every request that finds the hub renews it) |
 | `src/locate.ts` | which object a request for a hub goes to: the region the caller names, the one remembered, then the directory's |
 | `src/auth.ts` | hub ids, origins, strict Ed25519 auth (checked against `web/test/vectors.json`) |
 | `src/frame.ts` | the binary frame codec, byte for byte as `crates/protocol/src/frame.rs` |
