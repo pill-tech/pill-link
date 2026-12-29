@@ -2,15 +2,17 @@
 
 use std::time::Duration;
 
+use bytes::Bytes;
+use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use pill_link_crypto::{DEFAULT_MAX_MESSAGE, Initiator, MAX_SEALED};
 use pill_link_protocol::{HubKey, close};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 use crate::stream::SecureStream;
 use crate::transport::{DeviceOut, DeviceTx, FrameRx, FrameTx, Incoming, Leave};
@@ -27,11 +29,16 @@ pub(crate) const CLOSE_DEADLINE: Duration = Duration::from_secs(5);
 /// had the socket's lock just then.
 const AT_ONCE_TRIES: usize = 3;
 
+/// How often a frame is tried again once what was in its way has left. Pongs
+/// can take the room again in between, but only if the peer reads all there
+/// was each time; a frame that never fits must not be tried for good.
+const FULL_TRIES: usize = 16;
+
 /// A WebSocket that takes messages up to `largest`, and holds two of them at
 /// most of what its peer has not read. Without that bound every ping read
 /// while a write is stuck adds a pong to it, for as long as the peer pings.
 /// tungstenite then keeps only the latest pong, and refuses a frame that does
-/// not fit.
+/// not fit until the rest has left ([`send_frame`]).
 pub(crate) fn socket_config(largest: usize) -> WebSocketConfig {
     WebSocketConfig::default()
         .max_message_size(Some(largest))
@@ -131,7 +138,8 @@ pub async fn connect_device_url(
 /// socket closed). `peer` names the other end in a close reason. The socket
 /// is let go once both ends given here are dropped, and, whatever the peer
 /// does or is still held here, [`CLOSE_DEADLINE`] after the sending end was
-/// closed or dropped if the close has not left by then.
+/// closed or dropped if the close has not left by then, or after sending
+/// failed.
 pub(crate) fn pump<S>(ws: WebSocketStream<S>, peer: &'static str) -> (DeviceTx, mpsc::Receiver<Incoming>)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -144,31 +152,32 @@ where
     // One beside each half of the socket, dropped after it.
     let (writing, socket) = watch::channel(());
     let reading = writing.clone();
-    let (cut, was_cut) = oneshot::channel::<()>();
+    let (mut cut, was_cut) = oneshot::channel::<&'static str>();
 
+    // Whether all of it left, the close too.
     let writer = async move {
-        loop {
+        let close = loop {
             match out_rx.recv().await {
                 Some(DeviceOut::Frame(bytes)) => {
-                    if sink.send(Message::Binary(bytes)).await.is_err() {
-                        return;
+                    if !send_frame(&mut sink, bytes).await {
+                        return false;
                     }
                 }
                 Some(DeviceOut::Close(code, reason)) => {
-                    let frame = CloseFrame {
+                    break Some(CloseFrame {
                         code: CloseCode::from(close::sendable(code)),
                         reason: reason.into(),
-                    };
-                    let _ = sink.send(Message::Close(Some(frame))).await;
-                    break;
+                    });
                 }
-                None => {
-                    let _ = sink.send(Message::Close(None)).await;
-                    break;
-                }
+                None => break None,
             }
-        }
-        let _ = sink.close().await;
+        };
+        // Room first: a close that finds none is lost, and is not taken again.
+        let _ = sink.flush().await;
+        let sent = sink.send(Message::Close(close)).await.is_ok();
+        // Whatever became of it, this sends what is still held, such as the
+        // answer to the peer's own close.
+        sink.close().await.is_ok() && sent
     };
     // Any await in the writer can be stuck on a peer that does not read: a
     // frame, the close, or the pongs the socket flushes before either. So the
@@ -192,17 +201,29 @@ where
     tokio::spawn(async move {
         // The writer first: let go of at once, it still sends what the
         // socket takes without waiting.
-        let overdue = tokio::select! {
+        let all_left = tokio::select! {
             biased;
-            () = writer => false,
-            () = overdue => true,
+            all_left = writer => Some(all_left),
+            () = overdue => None,
         };
-        // The reader has the other half. It is told only now: a close that
-        // left in time leaves it reading what the peer still says.
-        if overdue {
-            let _ = cut.send(());
-        }
         drop(writing);
+        // The reader has the other half. A close that left in time leaves it
+        // reading what the peer still says.
+        match all_left {
+            Some(true) => {}
+            Some(false) => {
+                // Sending fails as a peer goes, too: what it said last, and
+                // why it closed, may be unread yet, and gets this long.
+                tokio::select! {
+                    () = cut.closed() => {}
+                    () = tokio::time::sleep(CLOSE_DEADLINE) => {}
+                }
+                let _ = cut.send("connection lost");
+            }
+            None => {
+                let _ = cut.send("close timed out");
+            }
+        }
     });
 
     let reader = {
@@ -251,22 +272,23 @@ where
         }
     };
     let was_cut = async move {
-        // An error is the writer done in time.
-        if was_cut.await.is_err() {
-            std::future::pending::<()>().await;
+        match was_cut.await {
+            Ok(why) => why,
+            // The writer done in time.
+            Err(_) => std::future::pending().await,
         }
     };
     // The reader stops as soon as nothing takes what it reads (the stream
-    // dropped, or a handshake given up), and when the writer was cut off: else
-    // a peer that never sends nor closes would keep its half of the socket,
-    // and so the socket, open.
+    // dropped, or a handshake given up), and when the writer was cut off or
+    // failed: else a peer that never sends nor closes would keep its half of
+    // the socket, and so the socket, open.
     tokio::spawn(async move {
         let end = tokio::select! {
             biased;
             () = in_tx.closed() => None,
-            () = was_cut => Some(Incoming::Closed {
+            why = was_cut => Some(Incoming::Closed {
                 code: 1006,
-                reason: "close timed out".into(),
+                reason: why.into(),
             }),
             end = reader => end,
         };
@@ -278,6 +300,26 @@ where
     });
 
     (DeviceTx::new(out_tx, leave_tx, socket), in_rx)
+}
+
+/// Sends a sealed frame; whether it left. The pongs read into the socket while
+/// nothing was sent may leave it no room, and it says so rather than wait: they
+/// go first then, for as long as the peer takes to read them.
+async fn send_frame<S>(sink: &mut SplitSink<WebSocketStream<S>, Message>, frame: Bytes) -> bool
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut message = Message::Binary(frame);
+    for _ in 0..FULL_TRIES {
+        match sink.send(message).await {
+            Err(WsError::WriteBufferFull(unsent)) => message = *unsent,
+            sent => return sent.is_ok(),
+        }
+        if sink.flush().await.is_err() {
+            return false;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -472,6 +514,127 @@ mod tests {
             "{} bytes were held",
             held.len()
         );
+    }
+
+    /// A [`small_socket`] whose peer has sent more pings than there is room to
+    /// answer and read no pong, while nothing was being sent.
+    async fn full_socket() -> (DeviceTx, mpsc::Receiver<Incoming>, DuplexStream) {
+        let (out_tx, in_rx, mut theirs) = small_socket().await;
+        let mut ping = vec![0x89, 0x80 | 125, 0, 0, 0, 0];
+        ping.resize(6 + 125, b'p');
+        theirs
+            .write_all(&ping.repeat(2 * 2 * LARGEST / ping.len()))
+            .await
+            .unwrap();
+        // All of them read.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        (out_tx, in_rx, theirs)
+    }
+
+    /// A close that finds the socket full of pongs waits for room like any
+    /// other, and the deadline ends the receiving half with it.
+    #[tokio::test(start_paused = true)]
+    async fn a_close_behind_a_full_buffer_still_ends_the_receiver_by_the_deadline() {
+        let identity = pill_link_crypto::HubIdentity::generate();
+        let initiator = Initiator::new(identity.hub_key());
+        let (session, _) = pill_link_crypto::respond(&identity, &initiator.hello()).unwrap();
+        let (out_tx, in_rx, mut theirs) = full_socket().await;
+        let stream = SecureStream::new(session, FrameTx::Device(out_tx), FrameRx::Device(in_rx), 1024);
+        let (sender, mut receiver) = stream.split();
+        let started = Instant::now();
+        sender.close("bye").await.unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(600), receiver.recv())
+            .await
+            .expect("the receiver was left waiting");
+        let after = started.elapsed();
+        assert!(
+            after >= CLOSE_DEADLINE && after < CLOSE_DEADLINE + Duration::from_secs(1),
+            "ended after {after:?}"
+        );
+        match end {
+            // Not "connection lost": the writer was still trying.
+            Err(ClientError::Closed { code: 1006, reason }) => assert_eq!(reason, "close timed out"),
+            other => panic!("{other:?}"),
+        }
+        assert!(theirs.write_all(b"x").await.is_err(), "the peer sees it gone");
+    }
+
+    /// The pongs in the way of a frame, or of a close, only delay it: a peer
+    /// that starts to read gets them, then all of it.
+    #[tokio::test(start_paused = true)]
+    async fn a_full_buffer_drains_to_a_peer_that_reads_again() {
+        for closes in [false, true] {
+            let (out_tx, _in_rx, theirs) = full_socket().await;
+            if closes {
+                out_tx.close(close::PROTOCOL, "handshake failed").await;
+            } else {
+                // As large as they come: it needs the pongs gone.
+                out_tx.send(vec![7; LARGEST].into()).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let mut peer = WebSocketStream::from_raw_socket(theirs, Role::Client, None).await;
+            let mut pongs = 0;
+            let got = loop {
+                match tokio::time::timeout(Duration::from_secs(1), peer.next()).await {
+                    Ok(Some(Ok(Message::Pong(_)))) => pongs += 1,
+                    got => break got,
+                }
+            };
+            // The socket was full, or this tests nothing.
+            assert!(pongs * 127 > 2 * LARGEST - 127, "{pongs} pongs");
+            match got {
+                Ok(Some(Ok(Message::Binary(frame)))) if !closes => assert_eq!(frame, vec![7; LARGEST]),
+                Ok(Some(Ok(Message::Close(Some(frame))))) if closes => {
+                    assert_eq!(u16::from(frame.code), close::PROTOCOL);
+                    assert_eq!(frame.reason.as_str(), "handshake failed");
+                }
+                other => panic!("closes {closes}: {other:?}"),
+            }
+        }
+    }
+
+    /// A writer that failed, here on a frame too large to ever fit, does not
+    /// leave the receiving half waiting on a peer that says nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_writer_that_fails_ends_the_receiver_too() {
+        let (out_tx, mut in_rx, _theirs) = small_socket().await;
+        out_tx.send(vec![7; 3 * LARGEST].into()).await.unwrap();
+        let started = Instant::now();
+        let end = tokio::time::timeout(Duration::from_secs(600), in_rx.recv())
+            .await
+            .expect("the receiver was left waiting");
+        assert!(started.elapsed() < CLOSE_DEADLINE + Duration::from_secs(1));
+        match end {
+            Some(Incoming::Closed { code: 1006, reason }) => assert_eq!(reason, "connection lost"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Sending to a peer that has gone fails at once, with its last messages
+    /// and its reason still to be read: they are.
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_left_is_heard_out_after_sending_fails() {
+        let (out_tx, mut in_rx, mut theirs) = small_socket().await;
+        // More than the receiver holds waiting, so the reader waits on it.
+        let mut said = [0x82, 0x80 | 1, 0, 0, 0, 0, b'f'].repeat(100);
+        said.extend([0x88, 0x80 | 12, 0, 0, 0, 0]);
+        said.extend(4001u16.to_be_bytes());
+        said.extend(b"not paired");
+        theirs.write_all(&said).await.unwrap();
+        drop(theirs);
+        out_tx.send(vec![7; 16].into()).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(out_tx.send(vec![7; 16].into()).await.is_err(), "sending has not failed");
+        for i in 0..100 {
+            match in_rx.recv().await {
+                Some(Incoming::Frame(frame)) => assert_eq!(frame, &b"f"[..]),
+                other => panic!("message {i}: {other:?}"),
+            }
+        }
+        match in_rx.recv().await {
+            Some(Incoming::Closed { code: 4001, reason }) => assert_eq!(reason, "not paired"),
+            other => panic!("{other:?}"),
+        }
     }
 
     /// The sending half closed behind a full queue, with the receiving half
