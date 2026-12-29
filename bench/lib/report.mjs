@@ -1,5 +1,7 @@
-// A run's report as Markdown, and two runs side by side. The same file in pill-link/bench/lib and
+// Rounds put together, a run's report as Markdown, and two runs side by side. The same file in pill-link/bench/lib and
 // pill/pill/bench/pill-link/lib: change both.
+
+import { percentile, round } from "./stats.mjs";
 
 /**
  * One measured thing: `id`, `unit`, which way is better, its numbers (`stats.summary`), and what explains them. `p50`
@@ -7,7 +9,45 @@
  */
 export const metric = (id, unit, better, numbers, extra) => ({ id, unit, better, ...numbers, ...(extra ? { extra } : {}) });
 
-const num = (x) => (typeof x === "number" ? x.toLocaleString("en-US", { maximumFractionDigits: 3 }) : "–");
+const isNumber = (x) => typeof x === "number";
+const middle = (xs) => round(percentile(xs.filter(isNumber), 50), 3);
+
+/** The middle of each number in `extras`, however deep; anything else as the first says it. */
+function middleOf(extras) {
+  return Object.fromEntries(
+    Object.entries(extras[0]).map(([key, v]) => {
+      const all = extras.map((e) => e[key]);
+      if (isNumber(v)) return [key, middle(all)];
+      return [key, v !== null && typeof v === "object" ? middleOf(all) : v];
+    }),
+  );
+}
+
+/**
+ * The same metrics measured in several rounds, as one: each percentile is the middle one of the rounds' own, so a
+ * moment when the machine was busy with something else moves one round and not the result. `over_rounds` holds the
+ * lowest and highest round, which is how far apart two runs of the same code can be.
+ */
+export function combine(rounds) {
+  return rounds[0].map((first, i) => {
+    const all = rounds.map((r) => r[i]);
+    if (all.some((m) => m.id !== first.id)) throw new Error(`the rounds measured different things: ${all.map((m) => m.id)}`);
+    const out = { ...first, n: all.reduce((a, m) => a + m.n, 0), over_rounds: {} };
+    for (const p of ["p50", "p95", "p99"]) {
+      const each = all.map((m) => m[p]).filter(isNumber);
+      if (!each.length) continue;
+      out[p] = middle(each);
+      out.over_rounds[p] = [Math.min(...each), Math.max(...each)];
+    }
+    if (isNumber(first.min)) out.min = Math.min(...all.map((m) => m.min));
+    if (isNumber(first.max)) out.max = Math.max(...all.map((m) => m.max));
+    if (first.extra) out.extra = middleOf(all.map((m) => m.extra));
+    return out;
+  });
+}
+
+const num = (x) => (isNumber(x) ? x.toLocaleString("en-US", { maximumFractionDigits: 3 }) : "–");
+const range = (r) => (r ? `${num(r[0])} – ${num(r[1])}` : "–");
 const RELAY = { cf: "Cloudflare relay (workerd)", rust: "Self-hosted relay (Rust)", direct: "No relay" };
 
 function table(head, rows) {
@@ -30,6 +70,7 @@ export function markdown(report) {
     `Commit \`${report.commit ?? "unknown"}\`${report.pill_link_commit ? ` · pill-link \`${report.pill_link_commit}\`` : ""} · ${report.started} · ${report.scale} · ${host.cpus} × ${host.cpu} · ${host.memory_gib} GiB · node ${host.node}`,
     "",
     "RTT is device to hub and back, half on each leg. What each number means: [README](../README.md).",
+    ...(report.rounds > 1 ? ["", `Each number is the middle one of ${report.rounds} rounds; a range is the lowest and highest round.`] : []),
   ];
   for (const relay of new Set(report.cells.map((c) => c.relay))) {
     out.push("", `## ${RELAY[relay] ?? relay}`);
@@ -37,8 +78,8 @@ export function markdown(report) {
       const rows = report.cells
         .filter((c) => c.relay === relay && c.rtt_ms === rtt)
         .flatMap((c) => c.metrics)
-        .map((m) => [`\`${m.id}\``, m.unit, num(m.p50), num(m.p95), num(m.p99), num(m.n), notes(m.extra)]);
-      out.push("", `### ${rtt} ms`, "", table(["Metric", "Unit", "p50", "p95", "p99", "n", "Notes"], rows));
+        .map((m) => [`\`${m.id}\``, m.unit, num(m.p50), range(m.over_rounds?.p50), num(m.p95), num(m.p99), range(m.over_rounds?.p99), num(m.n), notes(m.extra)]);
+      out.push("", `### ${rtt} ms`, "", table(["Metric", "Unit", "p50", "p50 range", "p95", "p99", "p99 range", "n", "Notes"], rows));
     }
   }
   return `${out.join("\n")}\n`;
@@ -46,7 +87,13 @@ export function markdown(report) {
 
 const numbers = (report) => new Map(report.cells.flatMap((c) => c.metrics.map((m) => [`${c.relay} ${c.rtt_ms} ms ${m.id}`, m])));
 
-/** `after` against `before`, metric by metric: how many times better (above 1) or worse each is. */
+/** Whether no round of one run is among the other's: null where either has no rounds to say so. */
+function apart(then, now, p) {
+  const [a, b] = [then.over_rounds?.[p], now.over_rounds?.[p]];
+  return a && b ? a[1] < b[0] || b[1] < a[0] : null;
+}
+
+/** `after` against `before`, metric by metric: how many times better (above 1) or worse each is, and if that is more than noise. */
 export function compare(before, after) {
   const was = numbers(before);
   const rows = [];
@@ -56,11 +103,11 @@ export function compare(before, after) {
     for (const p of ["p50", "p99"]) {
       if (typeof then[p] !== "number" || typeof now[p] !== "number" || (p === "p99" && now.better === "higher")) continue;
       const times = now.better === "lower" ? then[p] / now[p] : now[p] / then[p];
-      rows.push([`\`${id}\` ${p}`, now.unit, num(then[p]), num(now[p]), then[p] > 0 && now[p] > 0 ? `${times.toFixed(2)}×` : "–"]);
+      rows.push([`\`${id}\` ${p}`, now.unit, num(then[p]), num(now[p]), then[p] > 0 && now[p] > 0 ? `${times.toFixed(2)}×` : "–", { true: "yes", false: "no" }[apart(then, now, p)] ?? "–"]);
     }
   }
   const alike = before.host.cpu === after.host.cpu && before.host.cpus === after.host.cpus && before.scale === after.scale;
-  const head = `\`${before.commit?.slice(0, 7)}\` → \`${after.commit?.slice(0, 7)}\`. Above 1× is better.`;
+  const head = `\`${before.commit?.slice(0, 7)}\` → \`${after.commit?.slice(0, 7)}\`. Above 1× is better. A change is real when the two runs' rounds do not overlap.`;
   const warn = alike ? [] : ["", "The two ran on different machines or scales: compare ratios within a run, not these numbers."];
-  return `${[head, ...warn, "", table(["Metric", "Unit", "Before", "After", "Better by"], rows)].join("\n")}\n`;
+  return `${[head, ...warn, "", table(["Metric", "Unit", "Before", "After", "Better by", "Real"], rows)].join("\n")}\n`;
 }

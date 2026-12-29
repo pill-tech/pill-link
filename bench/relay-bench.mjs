@@ -4,7 +4,7 @@
 // the production hub client (crates/client) behind them. README.md says how to run it and what the numbers mean.
 //
 //   node bench/relay-bench.mjs [--relays=cf,rust] [--rtts=0,80,250] [--only=connect,interactive,bulk,hop]
-//                              [--quick] [--rate-mbps=0] [--out=bench/results] [--run-id=<name>]
+//                              [--quick] [--rounds=5] [--rate-mbps=0] [--out=bench/results] [--run-id=<name>]
 //   node bench/relay-bench.mjs --compare <before.json> <after.json>
 
 import { execFileSync } from "node:child_process";
@@ -16,7 +16,7 @@ import { parseArgs } from "node:util";
 
 import { Device } from "./lib/device.mjs";
 import { startLoad } from "./lib/load.mjs";
-import { compare, markdown, metric } from "./lib/report.mjs";
+import { combine, compare, markdown, metric } from "./lib/report.mjs";
 import { Stack } from "./lib/stack.mjs";
 import { mbps, round, summary } from "./lib/stats.mjs";
 
@@ -26,8 +26,8 @@ const BULK = 10 * MIB;
 const PING_BYTES = 256;
 const SCENARIOS = ["connect", "interactive", "bulk", "hop"];
 
-const FULL = { cold: 10, coldQuietMs: 25_000, warm: 30, pings: 600, pingEveryMs: 10, bulkRuns: 7, hopPings: 1500, hopEveryMs: 4, floodMs: 5_000, tunnels: [1, 10, 50] };
-const QUICK = { cold: 2, coldQuietMs: 1_000, warm: 4, pings: 60, pingEveryMs: 10, bulkRuns: 2, hopPings: 100, hopEveryMs: 4, floodMs: 500, tunnels: [1, 50] };
+const FULL = { rounds: 5, cold: 5, coldQuietMs: 25_000, warm: 20, pings: 600, pingEveryMs: 10, bulkRuns: 7, hopPings: 1500, hopEveryMs: 4, floodMs: 3_000, tunnels: [1, 10, 50] };
+const QUICK = { rounds: 2, cold: 2, coldQuietMs: 1_000, warm: 4, pings: 60, pingEveryMs: 10, bulkRuns: 2, hopPings: 100, hopEveryMs: 4, floodMs: 500, tunnels: [1, 50] };
 /** Messages on their way at once in the flood, over all tunnels together: what changes is how many tunnels carry them. */
 const FLOOD_DEPTH = 64;
 
@@ -164,6 +164,7 @@ async function main() {
       rtts: { type: "string", default: "0,80,250" },
       only: { type: "string", default: SCENARIOS.join(",") },
       quick: { type: "boolean", default: false },
+      rounds: { type: "string" },
       "rate-mbps": { type: "string", default: "0" },
       out: { type: "string", default: join(ROOT, "bench/results") },
       "run-id": { type: "string" },
@@ -176,13 +177,15 @@ async function main() {
     console.log(compare(before, after));
     return;
   }
-  const k = a.quick ? QUICK : FULL;
+  const k = { ...(a.quick ? QUICK : FULL) };
+  if (a.rounds) k.rounds = Number(a.rounds);
   const relays = list(a.relays);
   const rtts = list(a.rtts).map(Number);
   const only = list(a.only);
   const rateMbps = Number(a["rate-mbps"]);
   if (relays.some((r) => r !== "cf" && r !== "rust")) throw new Error(`--relays takes cf and rust: ${a.relays}`);
   if ([...rtts, rateMbps].some((n) => !(n >= 0))) throw new Error("--rtts and --rate-mbps take numbers of 0 or more");
+  if (!(Number.isInteger(k.rounds) && k.rounds >= 1)) throw new Error("--rounds takes a whole number of 1 or more");
   if (only.some((s) => !SCENARIOS.includes(s))) throw new Error(`--only takes ${SCENARIOS.join(", ")}: ${a.only}`);
   const bins = { relay: join(ROOT, "target/release/pill-link"), hub: join(ROOT, "bench/hub/target/release/pill-link-bench-hub") };
   for (const [what, path] of [...Object.entries(bins), ["wrangler", join(ROOT, "cf/node_modules/wrangler")]]) {
@@ -199,27 +202,27 @@ async function main() {
     scale: a.quick ? "quick" : "full",
     host: { cpu: os.cpus()[0]?.model, cpus: os.cpus().length, memory_gib: round(os.totalmem() / 2 ** 30, 1), kernel: os.release(), node: process.version },
     network: { rtt_ms: "device to hub and back, half on each leg", handshake_rtts: 2, rate_mbps: rateMbps || null },
+    rounds: k.rounds,
     settings: k,
     cells: [],
   };
-  for (const relay of relays) {
-    for (const rttMs of rtts) {
-      for (const scenario of only) {
-        // The hop is what the relay itself costs: distance would only hide it.
-        if (scenario === "hop" && rttMs !== 0) continue;
-        say(`${relay} ${rttMs} ms ${scenario}`);
-        const stack = await Stack.start({ relay, rttMs, rateMbps, hubs: scenario === "connect" ? k.cold + 1 : 1, direct: scenario === "hop", bins });
-        try {
-          report.cells.push({ relay, rtt_ms: rttMs, scenario, metrics: await RUN[scenario](stack, k) });
-        } catch (e) {
-          console.error(stack.logs());
-          throw e;
-        } finally {
-          await stack.stop();
-        }
+  // The hop is what the relay itself costs: distance would only hide it.
+  const cells = relays.flatMap((relay) => rtts.flatMap((rttMs) => only.filter((s) => s !== "hop" || rttMs === 0).map((scenario) => ({ relay, rttMs, scenario, rounds: [] }))));
+  for (let i = 1; i <= k.rounds; i++) {
+    for (const { relay, rttMs, scenario, rounds } of cells) {
+      say(`round ${i} of ${k.rounds}: ${relay} ${rttMs} ms ${scenario}`);
+      const stack = await Stack.start({ relay, rttMs, rateMbps, hubs: scenario === "connect" ? k.cold + 1 : 1, direct: scenario === "hop", bins });
+      try {
+        rounds.push(await RUN[scenario](stack, k));
+      } catch (e) {
+        console.error(stack.logs());
+        throw e;
+      } finally {
+        await stack.stop();
       }
     }
   }
+  report.cells = cells.map(({ relay, rttMs, scenario, rounds }) => ({ relay, rtt_ms: rttMs, scenario, metrics: combine(rounds) }));
   report.took_s = round((Date.now() - started) / 1000, 0);
   mkdirSync(a.out, { recursive: true });
   const base = join(a.out, a["run-id"] ?? `${started.toISOString().slice(0, 10)}-${(report.commit ?? "unknown").slice(0, 7)}`);

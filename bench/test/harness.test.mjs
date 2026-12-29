@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 
 import { benchIp } from "../lib/device.mjs";
 import { Link } from "../lib/proxy.mjs";
-import { compare, metric } from "../lib/report.mjs";
+import { combine, compare, metric } from "../lib/report.mjs";
 import { mbps, summary } from "../lib/stats.mjs";
 
 test("a link delays every chunk by its one-way delay, in order, after the connection is up", () => {
@@ -77,4 +77,18 @@ test("a comparison says how many times better, whichever way better is", () => {
   assert.doesNotMatch(text, /`cf 80 ms b` p99/, "a fast tail says nothing of a speed");
   assert.doesNotMatch(text, /different machines/);
   assert.match(compare({ ...run(1, 1), scale: "quick" }, run(1, 1)), /different machines/);
+});
+
+test("rounds become their middle one, and say how far apart they were", () => {
+  const taken = (p50, p99, rate) => [metric("m", "ms", "lower", { n: 10, p50, p95: p50, p99, min: 1, max: p99 }, { rate, note: "n", rtt: { p50 } })];
+  const [m] = combine([taken(10, 20, 3), taken(11, 900, 1), taken(12, 22, 2)]);
+  assert.deepEqual([m.n, m.p50, m.p99, m.min, m.max], [30, 11, 22, 1, 900]);
+  assert.deepEqual(m.over_rounds, { p50: [10, 12], p95: [10, 12], p99: [20, 900] });
+  assert.deepEqual(m.extra, { rate: 2, note: "n", rtt: { p50: 11 } });
+});
+
+test("a change within the rounds' own range is not called real", () => {
+  const run = (lo, hi) => ({ commit: "0000000", scale: "full", host: { cpu: "x", cpus: 1 }, cells: [{ relay: "cf", rtt_ms: 0, metrics: [{ id: "m", unit: "ms", better: "lower", p50: (lo + hi) / 2, over_rounds: { p50: [lo, hi] } }] }] });
+  assert.match(compare(run(10, 14), run(12, 15)), /\| no \|/);
+  assert.match(compare(run(10, 14), run(5, 7)), /2\.00× \| yes \|/);
 });
