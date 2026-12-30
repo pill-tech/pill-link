@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,8 +17,10 @@ use pill_link_crypto::{Initiator, MIN_FRAGMENT};
 use pill_link_protocol::upgrade::{CARRIED_PROTOCOL, CARRIES_HEADER, carry};
 use pill_link_protocol::{Frame, close, unix_ms};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{Error, Message};
 
@@ -190,7 +193,7 @@ async fn a_relay_that_carries_no_hello_is_dialed_without() {
                     .split("\r\n")
                     .filter(|line| !line.to_ascii_lowercase().starts_with("sec-websocket-protocol"))
                     .collect();
-                let mut relay = tokio::net::TcpStream::connect(to).await.unwrap();
+                let mut relay = TcpStream::connect(to).await.unwrap();
                 relay.write_all(kept.join("\r\n").as_bytes()).await.unwrap();
                 let _ = tokio::io::copy_bidirectional(&mut device, &mut relay).await;
             });
@@ -249,4 +252,69 @@ async fn the_status_says_a_hello_may_be_carried() {
         head.contains(&format!("access-control-expose-headers: {CARRIES_HEADER}")),
         "{head}"
     );
+}
+
+/// A proxy to `to` that holds every byte for `each_way`, however many follow
+/// it. Dialing it takes no time: only what is said after counts.
+async fn far(to: SocketAddr, each_way: Duration) -> SocketAddr {
+    async fn carry_late(mut from: OwnedReadHalf, mut to: OwnedWriteHalf, each_way: Duration) {
+        let (tx, mut rx) = mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+        tokio::spawn(async move {
+            while let Some((due, bytes)) = rx.recv().await {
+                tokio::time::sleep_until(due).await;
+                if to.write_all(&bytes).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let mut buf = vec![0; 16 * 1024];
+        while let Ok(n @ 1..) = from.read(&mut buf).await {
+            if tx.send((Instant::now() + each_way, buf[..n].to_vec())).is_err() {
+                return;
+            }
+        }
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((device, _)) = listener.accept().await {
+            let relay = TcpStream::connect(to).await.unwrap();
+            let ((from_device, to_device), (from_relay, to_relay)) = (device.into_split(), relay.into_split());
+            tokio::spawn(carry_late(from_device, to_relay, each_way));
+            tokio::spawn(carry_late(from_relay, to_device, each_way));
+        }
+    });
+    at
+}
+
+/// From dialing the relay to the hub's answer to the device's first message:
+/// three round trips, two with the message in the hello, and one with that
+/// hello in the upgrade too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_step_saves_a_round_trip() {
+    let relay = relay(config()).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let _heard = hub(&relay.url(), &identity, Some(guard())).await;
+    let trip = Duration::from_millis(300);
+    let url = tunnel_url(
+        &format!("http://{}", far(relay.addr(), trip / 2).await),
+        &identity.hub_id(),
+    )
+    .unwrap();
+    let mut trips = Vec::new();
+    for (early, carry_hello) in [(false, false), (true, false), (true, true)] {
+        let said: &[&[u8]] = if early { &[b"hello"] } else { &[] };
+        let started = Instant::now();
+        let mut device = connect_device_url(&url, &identity.hub_key(), options(said, carry_hello))
+            .await
+            .unwrap();
+        if !early {
+            device.send(b"hello").await.unwrap();
+        }
+        assert_eq!(device.recv().await.unwrap().unwrap(), b"hello");
+        trips.push(started.elapsed().as_secs_f64() / trip.as_secs_f64());
+    }
+    println!("round trips to the first answer: {trips:.2?}");
+    let whole: Vec<u32> = trips.iter().map(|t| t.floor() as u32).collect();
+    assert_eq!(whole, [3, 2, 1], "{trips:?}");
 }
