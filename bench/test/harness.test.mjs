@@ -8,8 +8,9 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { benchIp } from "../lib/device.mjs";
+import { openLoop } from "../lib/open-loop.mjs";
 import { Link } from "../lib/proxy.mjs";
-import { combine, compare, metric, pool } from "../lib/report.mjs";
+import { combine, compare, markdown, metric, pool } from "../lib/report.mjs";
 import { mbps, summary } from "../lib/stats.mjs";
 
 test("a link delays every chunk by its one-way delay, in order, after the connection is up", () => {
@@ -52,6 +53,26 @@ test("through the proxy, a connection's first round trip takes 1 + handshakeRtts
   }
 });
 
+test("one ask that fails while others are still sent fails the loop, once all were asked, and not the process", async () => {
+  const unhandled = [];
+  const note = (e) => unhandled.push(e);
+  process.on("unhandledRejection", note);
+  try {
+    let asked = 0;
+    const ask = async (i) => {
+      asked++;
+      if (i === 1) throw new Error("the relay closed a device");
+      return i;
+    };
+    await assert.rejects(openLoop(ask, 6, 10), /the relay closed a device/);
+    assert.equal(asked, 6);
+    assert.deepEqual(unhandled, []);
+    assert.deepEqual(await openLoop(async (i) => i, 3, 1), [0, 1, 2]);
+  } finally {
+    process.off("unhandledRejection", note);
+  }
+});
+
 test("percentiles and speeds", () => {
   const s = summary(Array.from({ length: 101 }, (_, i) => 100 - i));
   assert.deepEqual(s, { n: 101, p50: 50, p95: 95, p99: 99, min: 0, max: 100 });
@@ -88,13 +109,16 @@ test("rounds become their middle one, and say how far apart they were", () => {
 });
 
 test("a change within the rounds' own range is not called real", () => {
-  const run = (lo, hi) => ({ commit: "0000000", scale: "full", host: { cpu: "x", cpus: 1 }, cells: [{ relay: "cf", rtt_ms: 0, metrics: [{ id: "m", unit: "ms", better: "lower", p50: (lo + hi) / 2, over_rounds: { p50: [lo, hi] } }] }] });
+  const run = (lo, hi, more) => ({ commit: "0000000", scale: "full", rounds: 3, host: { cpu: "x", cpus: 1 }, cells: [{ relay: "cf", rtt_ms: 0, metrics: [{ id: "m", unit: "ms", better: "lower", p50: (lo + hi) / 2, over_rounds: { p50: [lo, hi] } }] }], ...more });
   assert.match(compare(run(10, 14), run(12, 15)), /\| no \|/);
   assert.match(compare(run(10, 14), run(5, 7)), /2\.00× \| yes \|/);
+  const once = compare(run(10, 14), run(9.99, 9.99, { rounds: 1 }));
+  assert.match(once, /\| – \|\n/, "one round has no range of its own");
+  assert.match(once, /One round on a side/);
 });
 
 test("runs on several boxes are one side, as wide as all their rounds", () => {
-  const run = (lo, hi, more) => ({ commit: "0000000", scale: "full", host: { cpu: "x", cpus: 1 }, cells: [{ relay: "cf", rtt_ms: 0, metrics: [{ id: "m", unit: "ms", better: "lower", p50: (lo + hi) / 2, over_rounds: { p50: [lo, hi] } }] }], ...more });
+  const run = (lo, hi, more) => ({ commit: "0000000", scale: "full", rounds: 3, host: { cpu: "x", cpus: 1 }, cells: [{ relay: "cf", rtt_ms: 0, metrics: [{ id: "m", unit: "ms", better: "lower", p50: (lo + hi) / 2, over_rounds: { p50: [lo, hi] } }] }], ...more });
   const before = pool([run(10, 12), run(14, 16)]);
   assert.deepEqual([before.cells[0].metrics[0].p50, before.cells[0].metrics[0].over_rounds.p50], [13, [10, 16]]);
   assert.match(compare(before, run(8, 11)), /\| no \|/, "faster than one box, not than the other");
@@ -102,4 +126,27 @@ test("runs on several boxes are one side, as wide as all their rounds", () => {
   assert.throws(() => pool([run(1, 2), run(1, 2, { commit: "1111111" })]), /different code/);
   assert.throws(() => pool([run(1, 2, { pill_link_commit: "2222222" }), run(1, 2, { pill_link_commit: "3333333" })]), /different code/, "the same hub behind another relay");
   assert.throws(() => pool([run(1, 2), run(1, 2, { scale: "quick" })]), /different machines/);
+  assert.throws(() => pool([run(1, 2), run(1, 2, { cells: [] })]), /measured different things/);
+  assert.throws(() => pool([run(1, 2), run(1, 2, { network: { rate_mbps: 50 } })]), /--rate-mbps/);
+  assert.throws(() => pool([run(1, 2, { suite: "a" }), run(1, 2, { suite: "b" })]), /not runs of one benchmark: a, b/);
+  assert.match(compare(pool([run(4, 4, { rounds: 1 }), run(5, 5, { rounds: 1 })]), run(1, 2)), /\| yes \|/, "two runs of one round are two rounds");
+});
+
+test("a comparison says what it cannot compare", () => {
+  const run = (ids, more) => ({ suite: "a", commit: "0000000", scale: "full", rounds: 3, host: { cpu: "x", cpus: 1 }, cells: [{ relay: "cf", rtt_ms: 0, metrics: ids.map((id) => ({ id, unit: "ms", better: "lower", p50: 1 })) }], ...more });
+  const text = compare(run(["kept", "gone"]), run(["kept", "new"]));
+  assert.match(text, /Only in before: `cf 0 ms gone`\./);
+  assert.match(text, /Only in after: `cf 0 ms new`\./);
+  assert.doesNotMatch(compare(run(["kept"]), run(["kept"])), /Only in|different --/);
+  assert.match(compare(run(["kept"], { network: { html_delay_ms: 0 } }), run(["kept"], { network: { html_delay_ms: 200 } })), /different --html-delay-ms \(0 and 200\)/);
+  assert.match(compare(run(["kept"], { network: { rate_mbps: null } }), run(["kept"], { network: { rate_mbps: 50 } })), /different --rate-mbps \(0 and 50\)/);
+  assert.throws(() => compare(run(["kept"]), run(["kept"], { suite: "b" })), /not runs of one benchmark: a, b/);
+});
+
+test("the self-hosted relay is named by the copy it is built from, not by the Cloudflare relay's commit", () => {
+  const run = (more) => ({ title: "T", commit: "1111111aa", started: "", scale: "full", rounds: 1, host: { cpu: "x", cpus: 1 }, cells: [], ...more });
+  const both = { pill_link_commit: "2222222bb", vendored_pill_link: "3333333/444444444444" };
+  assert.match(markdown(run(both)), /Cloudflare relay: pill-link `2222222bb` · hub and self-hosted relay: vendor\/pill-link `3333333\/444444444444`/);
+  assert.match(compare(run({ pill_link_commit: "2222222bb" }), run(both)), /^1111111 \(Cloudflare relay: pill-link 2222222; hub and self-hosted relay: vendor\/pill-link of 1111111\) → 1111111 \(.*vendor\/pill-link 3333333\/444444444444\)\./);
+  assert.match(compare(run(), run()), /^1111111 → 1111111\./, "a relay's own run is its own commit");
 });

@@ -25,7 +25,10 @@ function freePort() {
   });
 }
 
-/** A child process whose stdout is JSON lines, and which ends when its stdin does (or by SIGTERM). */
+/**
+ * A child process whose stdout is JSON lines. Only `stop()` is sure to end it: the harness's own processes and the bench
+ * hub also end when their stdin does, but the self-hosted relay does not read its own, and outlives a harness that dies.
+ */
 class Child {
   constructor(name, command, args, env = {}) {
     this.name = name;

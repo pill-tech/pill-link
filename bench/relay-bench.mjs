@@ -16,6 +16,7 @@ import { parseArgs } from "node:util";
 
 import { Device } from "./lib/device.mjs";
 import { startLoad } from "./lib/load.mjs";
+import { openLoop } from "./lib/open-loop.mjs";
 import { combine, compareFiles, markdown, metric } from "./lib/report.mjs";
 import { Stack } from "./lib/stack.mjs";
 import { mbps, round, summary } from "./lib/stats.mjs";
@@ -34,20 +35,8 @@ const FLOOD_DEPTH = 64;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const say = (words) => console.error(`${new Date().toISOString().slice(11, 19)} ${words}`);
 
-/**
- * `count` pings, one every `everyMs` whether or not the last came back (a stalled relay is then seen by every ping it
- * holds up, not by one), taking the devices in turn.
- */
-async function pingEvery(devices, count, everyMs) {
-  const rtts = [];
-  const t0 = performance.now();
-  for (let i = 0; i < count; i++) {
-    const wait = t0 + i * everyMs - performance.now();
-    if (wait > 0) await sleep(wait);
-    rtts.push(devices[i % devices.length].ping(PING_BYTES));
-  }
-  return Promise.all(rtts);
-}
+/** `count` pings, one every `everyMs`, taking the devices in turn. */
+const pingEvery = (devices, count, everyMs) => openLoop((i) => devices[i % devices.length].ping(PING_BYTES), count, everyMs);
 
 /** One dial, its handshake and one message there and back. */
 async function connectOnce(target) {
@@ -64,6 +53,8 @@ async function connect(stack, k) {
   await sleep(k.coldQuietMs);
   const cold = [];
   for (let i = 0; i < k.cold; i++) cold.push(await connectOnce(stack.target(i)));
+  // That last hub has been quiet as long as the cold ones: one dial, untimed, so every warm one finds it warm.
+  await connectOnce(stack.target(k.cold));
   const warm = [];
   for (let i = 0; i < k.warm; i++) warm.push(await connectOnce(stack.target(k.cold)));
   const out = [];
