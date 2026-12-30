@@ -46,7 +46,10 @@ The relay is treated as **hostile**. Even if it is compromised, it cannot:
 - read anything a hub and a screen say to each other;
 - change, drop, replay or reorder a message without detection;
 - pose as your hub, register as your `hub_id`, or route a screen to another hub unnoticed;
-- open old recorded traffic later, because every stream has its own ephemeral keys.
+- open old recorded traffic later, because every stream has its own ephemeral keys. The first
+  message of a reconnect may go out sealed to a key the hub keeps in memory alone and wipes within a
+  day ([early data](docs/protocol.md#version-3-plk3-early-data)): the relay cannot open that either, and
+  the hub's long-term key never does.
 
 What it can do: refuse or delay service, and see metadata. That means which hub ids are online,
 when screens connect, from which addresses, and how much data moves. The self-hosted relay stores

@@ -18,7 +18,7 @@ function hello(magic: string, length: number): Uint8Array {
 const offer = (version: number, bytes: Uint8Array) => `pill-link, plk${version}.${base64urlEncode(bytes)}`;
 
 test("a hello is read back, in either order", () => {
-  for (const [version, length] of [[2, 41], [3, 66], [3, MAX_CARRIED_HELLO]] as const) {
+  for (const [version, length] of [[2, 41], [3, 74], [3, MAX_CARRIED_HELLO]] as const) {
     const bytes = hello(`PLK${version}`, length);
     assert.deepEqual(read(offer(version, bytes)), bytes);
     assert.deepEqual(read(offer(version, bytes).split(", ").reverse().join(",")), bytes);

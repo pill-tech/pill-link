@@ -9,7 +9,7 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::channel::{Session, Suite, open_early, seal_early, with_stack_wiped};
-use crate::early::{self, EarlyGuard, MAX_EARLY};
+use crate::early::{self, EARLY_KEY_ID_LEN, EarlyKey, EarlyKeys, MAX_EARLY, Moment};
 use crate::identity::HubIdentity;
 use crate::{
     CryptoError, HELLO_LEN, HELLO_V2_LEN, HELLO_V3_LEN, MAGIC, MAGIC_V2, MAGIC_V3, MAX_FRAGMENT_V2, MIN_FRAGMENT,
@@ -86,7 +86,7 @@ pub(crate) fn transcript_v3(hub_key: &HubKey, hello: &[u8], hub: &[u8; 32], frag
         .into()
 }
 
-fn agree(secret: &StaticSecret, peer: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
+pub(crate) fn agree(secret: &StaticSecret, peer: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
     let shared = secret.diffie_hellman(&PublicKey::from(*peer));
     if !shared.was_contributory() {
         return Err(CryptoError::WeakKey);
@@ -95,12 +95,14 @@ fn agree(secret: &StaticSecret, peer: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, 
 }
 
 /// The key early data is sealed with: from the device's ephemeral key and
-/// the hub's long-term one (`es`), bound to the hello ahead of it (`head`).
-/// Used for one frame only, as `head` holds a fresh ephemeral key.
-pub(crate) fn early_key(hub_key: &HubKey, head: &[u8], es: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+/// the hub's short-lived one, `to` (`es`), bound to the hub and to the hello
+/// ahead of it (`head`). Used for one frame only, as `head` holds a fresh
+/// ephemeral key.
+pub(crate) fn early_key(hub_key: &HubKey, to: &[u8; 32], head: &[u8], es: &[u8; 32]) -> Zeroizing<[u8; 32]> {
     let salt: [u8; 32] = Sha256::new()
         .chain_update(EARLY_CONTEXT_V3)
         .chain_update(hub_key.as_bytes())
+        .chain_update(to)
         .chain_update(head)
         .finalize()
         .into();
@@ -111,13 +113,20 @@ pub(crate) fn early_key(hub_key: &HubKey, head: &[u8], es: &[u8; 32]) -> Zeroizi
     key
 }
 
-/// Version 3's session keys: from both exchanges, so they are as secret as
-/// the ephemeral one (`ee`) alone makes them.
-pub(crate) fn derive_v3(th: &[u8; 32], ee: &[u8; 32], es: &[u8; 32]) -> Keys {
+/// Version 3's session keys: from the ephemeral exchange (`ee`), and the early
+/// one (`es`) too when the hub read what it sealed. They are as secret as `ee`
+/// alone makes them, either way.
+pub(crate) fn derive_v3(th: &[u8; 32], ee: &[u8; 32], es: Option<&[u8; 32]>) -> Keys {
     let mut ikm = Zeroizing::new([0; 64]);
     ikm[..32].copy_from_slice(ee);
-    ikm[32..].copy_from_slice(es);
-    expand(&Hkdf::<Sha256>::new(Some(th), ikm.as_ref()), LABELS_V3)
+    let len = match es {
+        Some(es) => {
+            ikm[32..].copy_from_slice(es);
+            64
+        }
+        None => 32,
+    };
+    expand(&Hkdf::<Sha256>::new(Some(th), &ikm[..len]), LABELS_V3)
 }
 
 pub(crate) fn derive(th: &[u8; 32], secret: &StaticSecret, peer: &[u8; 32]) -> Result<Keys, CryptoError> {
@@ -163,7 +172,7 @@ pub struct Initiator {
 struct Early {
     /// The whole hello, as sent.
     hello: Vec<u8>,
-    /// The secret shared with the hub's long-term key.
+    /// The secret shared with the hub's short-lived key.
     es: Zeroizing<[u8; 32]>,
 }
 
@@ -195,18 +204,26 @@ impl Initiator {
     }
 
     /// Starts a version 3 handshake: version 2's, with `messages` said in the
-    /// hello itself, sealed to the hub's long-term key. `now_ms` is this
-    /// device's clock (Unix time, in milliseconds).
+    /// hello itself, sealed to `to`, a key this hub handed out on an earlier
+    /// stream ([`EarlyKeys::current`]). `now_ms` is this device's clock (Unix
+    /// time, in milliseconds).
     ///
     /// The hub reads them before it has answered, so they are weaker than
-    /// what follows: a relay can send them again (the hub takes them once,
-    /// [`EarlyGuard`]), and they have no forward secrecy. Say nothing in them
-    /// that must not happen twice. A hub may decline to read them
-    /// ([`Session::early_taken`]): they are then to be sent again. One that
+    /// what follows: whoever carries them can send them again (the hub reads
+    /// them once), and until the hub wipes `to`, a day after it made it, they
+    /// are only as secret as that key. Say nothing in them that must not happen
+    /// twice. A hub may decline to read them ([`Session::early_taken`]), as
+    /// when it no longer has the key: they are then to be sent again. One that
     /// knows no version 3 refuses the hello, as in [`Initiator::new_v2`].
-    pub fn new_v3(expected: HubKey, max_fragment: usize, now_ms: u64, messages: &[&[u8]]) -> Result<Self, CryptoError> {
+    pub fn new_v3(
+        expected: HubKey,
+        max_fragment: usize,
+        now_ms: u64,
+        to: &EarlyKey,
+        messages: &[&[u8]],
+    ) -> Result<Self, CryptoError> {
         let init = Self::new_v2(expected, max_fragment);
-        with_stack_wiped(|| init.with_early(now_ms, messages))
+        with_stack_wiped(|| init.with_early(now_ms, to, messages))
     }
 
     /// [`Initiator::new_v3`] with a given ephemeral secret. Only for tests.
@@ -216,13 +233,14 @@ impl Initiator {
         secret: [u8; 32],
         max_fragment: usize,
         now_ms: u64,
+        to: &EarlyKey,
         messages: &[&[u8]],
     ) -> Result<Self, CryptoError> {
         let init = Self::from_secret_v2(expected, secret, max_fragment);
-        with_stack_wiped(|| init.with_early(now_ms, messages))
+        with_stack_wiped(|| init.with_early(now_ms, to, messages))
     }
 
-    fn with_early(mut self, now_ms: u64, messages: &[&[u8]]) -> Result<Self, CryptoError> {
+    fn with_early(mut self, now_ms: u64, to: &EarlyKey, messages: &[&[u8]]) -> Result<Self, CryptoError> {
         let packed = early::pack(messages)?;
         let offer = self.offer.unwrap_or(MIN_FRAGMENT as u32);
         let mut hello = Vec::with_capacity(HELLO_V3_LEN + packed.len() + TAG_LEN);
@@ -231,8 +249,9 @@ impl Initiator {
         hello.extend_from_slice(&self.public);
         hello.extend_from_slice(&offer.to_be_bytes());
         hello.extend_from_slice(&now_ms.to_be_bytes());
-        let es = agree(&self.secret, &self.expected.verifying_key().to_montgomery().to_bytes())?;
-        let key = early_key(&self.expected, &hello, &es);
+        hello.extend_from_slice(&to.id);
+        let es = agree(&self.secret, &to.key)?;
+        let key = early_key(&self.expected, &to.key, &hello, &es);
         let sealed = seal_early(&key, &hello, &packed)?;
         hello.extend_from_slice(&sealed);
         self.early = Some(Box::new(Early { hello, es }));
@@ -357,7 +376,7 @@ impl Initiator {
             return Err(CryptoError::Malformed);
         }
         let ee = agree(&self.secret, &hub_public)?;
-        let keys = derive_v3(&th, &ee, &early.es);
+        let keys = derive_v3(&th, &ee, taken.then_some(&*early.es));
         let suite = Suite::V2 {
             fragment: fragment as usize,
         };
@@ -377,47 +396,37 @@ pub struct Responded {
     pub early: Vec<Vec<u8>>,
 }
 
-/// [`respond_limited`], also reading what a version 3 hello says early when
-/// `guard` lets it: once, and near `now_ms`, the hub's clock (Unix time, in
-/// milliseconds). What it does not let through is not read, and the device
-/// is told so.
+/// [`respond_limited`], also reading what a version 3 hello says early, when
+/// it was sealed to one of `keys` and they let it be read: once, and near the
+/// time it was made. What is not read costs nothing else: the handshake is
+/// done all the same, and the device is told to say it again.
 pub fn respond_early(
     identity: &HubIdentity,
     hello: &[u8],
     max_fragment: usize,
-    guard: &EarlyGuard,
-    now_ms: u64,
+    keys: &EarlyKeys,
 ) -> Result<Responded, CryptoError> {
     with_stack_wiped(|| {
-        respond_any(
-            identity,
-            hello,
-            StaticSecret::random_from_rng(OsRng),
-            max_fragment,
-            Some((guard, now_ms)),
-        )
+        let secret = StaticSecret::random_from_rng(OsRng);
+        respond_any(identity, hello, secret, max_fragment, Some((keys, Moment::now())))
     })
 }
 
-/// [`respond_early`] with a given ephemeral secret. Only for tests.
+/// [`respond_early`] with a given ephemeral secret, at `now_ms`. Only for
+/// tests.
 #[doc(hidden)]
 pub fn respond_early_with_secret(
     identity: &HubIdentity,
     hello: &[u8],
     secret: [u8; 32],
     max_fragment: usize,
-    guard: &EarlyGuard,
+    keys: &EarlyKeys,
     now_ms: u64,
 ) -> Result<Responded, CryptoError> {
     let secret = Zeroizing::new(secret);
     with_stack_wiped(|| {
-        respond_any(
-            identity,
-            hello,
-            StaticSecret::from(*secret),
-            max_fragment,
-            Some((guard, now_ms)),
-        )
+        let secret = StaticSecret::from(*secret);
+        respond_any(identity, hello, secret, max_fragment, Some((keys, Moment::at(now_ms))))
     })
 }
 
@@ -468,10 +477,10 @@ fn respond_any(
     hello: &[u8],
     secret: StaticSecret,
     max_fragment: usize,
-    guard: Option<(&EarlyGuard, u64)>,
+    keys: Option<(&EarlyKeys, Moment)>,
 ) -> Result<Responded, CryptoError> {
     if hello.starts_with(MAGIC_V3) {
-        return respond_v3(identity, hello, secret, max_fragment, guard);
+        return respond_v3(identity, hello, secret, max_fragment, keys);
     }
     let (session, reply) = if hello.len() == HELLO_V2_LEN && &hello[..4] == MAGIC_V2 {
         respond_v2(identity, hello, secret, max_fragment)?
@@ -499,7 +508,7 @@ fn respond_v3(
     hello: &[u8],
     secret: StaticSecret,
     max_fragment: usize,
-    guard: Option<(&EarlyGuard, u64)>,
+    keys: Option<(&EarlyKeys, Moment)>,
 ) -> Result<Responded, CryptoError> {
     let Some((head, sealed)) = hello.split_at_checked(HELLO_V3_LEN) else {
         return Err(CryptoError::Malformed);
@@ -510,26 +519,33 @@ fn respond_v3(
     let client_public: [u8; 32] = head[5..37].try_into().expect("length checked");
     let offer = u32::from_be_bytes(head[37..41].try_into().expect("length checked"));
     let ts = u64::from_be_bytes(head[41..49].try_into().expect("length checked"));
+    let (_, id) = head.split_at(HELLO_V3_LEN - EARLY_KEY_ID_LEN);
     let fragment = agreed_fragment(offer, max_fragment)?;
     let hub_key = identity.hub_key();
-    let es = agree(
-        &StaticSecret::from(identity.signing_key().to_scalar_bytes()),
-        &client_public,
-    )?;
-    // Opened whether or not it will be read, so that one that does not open
-    // fails the same with a guard or without, and before the guard remembers
-    // it: only someone who knows the hub's key can have it remember anything.
-    let packed = open_early(&early_key(&hub_key, head, &es), head, sealed)?;
-    let mut messages = early::unpack(&packed)?;
-    let taken = guard.is_some_and(|(guard, now_ms)| guard.admit(&client_public, ts, now_ms));
-    if !taken {
-        messages.iter_mut().for_each(Zeroize::zeroize);
-        messages.clear();
+    let mut said = Vec::new();
+    // Kept only when what it sealed was read: the device mixes it in then, and
+    // only then. A key that is gone is no reason to refuse the device.
+    let mut es = None;
+    if let Some((keys, now)) = keys
+        && let Some(agreed) = keys.agree(id, &client_public, now)
+    {
+        let (agreed, to) = agreed?;
+        // Opened before it is remembered: only someone the hub gave its key to
+        // can have it remember anything.
+        let packed = open_early(&early_key(&hub_key, &to, head, &agreed), head, sealed)?;
+        let mut messages = early::unpack(&packed)?;
+        if keys.admit(&client_public, ts, now) {
+            said = messages;
+            es = Some(agreed);
+        } else {
+            messages.iter_mut().for_each(Zeroize::zeroize);
+        }
     }
+    let taken = es.is_some();
     let public = PublicKey::from(&secret).to_bytes();
     let ee = agree(&secret, &client_public)?;
     let th = transcript_v3(&hub_key, hello, &public, fragment, taken);
-    let keys = derive_v3(&th, &ee, &es);
+    let keys = derive_v3(&th, &ee, es.as_deref());
     let sig = identity.signing_key().sign(&signed_message_v3(&th));
     let mut reply = Vec::with_capacity(REPLY_V3_LEN);
     reply.extend_from_slice(MAGIC_V3);
@@ -544,7 +560,7 @@ fn respond_v3(
     Ok(Responded {
         session: Session::with_suite(suite, &keys.h2c, &keys.c2h, keys.sid).with_early_taken(taken),
         reply,
-        early: messages,
+        early: said,
     })
 }
 
@@ -919,14 +935,23 @@ mod tests {
     }
 
     const NOW: u64 = 1_800_000_000_000;
+    const HOUR: u64 = 60 * 60 * 1000;
 
-    /// A guard past the time it refuses everything for, at [`NOW`].
-    fn guard() -> EarlyGuard {
-        EarlyGuard::new(NOW - 10 * crate::EARLY_WINDOW_MS)
+    /// Keys made at [`NOW`].
+    fn keys() -> EarlyKeys {
+        EarlyKeys::from_secret([1; 8], [0x44; 32], NOW)
     }
 
-    fn early_init(hub: &HubIdentity) -> Initiator {
-        Initiator::new_v3(hub.hub_key(), crate::MAX_FRAGMENT_V2, NOW, &[b"hello", b"open"]).unwrap()
+    fn early_init(hub: &HubIdentity, keys: &EarlyKeys) -> Initiator {
+        let to = keys.current();
+        Initiator::new_v3(hub.hub_key(), crate::MAX_FRAGMENT_V2, NOW, &to, &[b"hello", b"open"]).unwrap()
+    }
+
+    /// The hub's answer at `now`.
+    fn answer(hub: &HubIdentity, hello: &[u8], keys: &EarlyKeys, now: u64) -> Result<Responded, CryptoError> {
+        let mut secret = [0; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut secret);
+        respond_early_with_secret(hub, hello, secret, crate::MAX_FRAGMENT_V2, keys, now)
     }
 
     fn talks(device: &mut Session, hub: &mut Session) {
@@ -940,11 +965,14 @@ mod tests {
 
     #[test]
     fn v3_says_its_messages_in_the_hello() {
+        // By the real clock, as a hub and a device do.
         let hub = HubIdentity::generate();
-        let init = early_init(&hub);
+        let keys = EarlyKeys::new();
+        let now = pill_link_protocol::unix_ms();
+        let init = Initiator::new_v3(hub.hub_key(), 1 << 20, now, &keys.current(), &[b"hello", b"open"]).unwrap();
         let hello = init.hello();
         assert!(!hello.windows(5).any(|w| w == b"hello"));
-        let mut done = respond_early(&hub, &hello, 64 * 1024, &guard(), NOW).unwrap();
+        let mut done = respond_early(&hub, &hello, 64 * 1024, &keys).unwrap();
         assert_eq!(done.early, [b"hello".to_vec(), b"open".to_vec()]);
         let mut device = init.finish(&done.reply).unwrap();
         assert!(device.early_taken() && done.session.early_taken());
@@ -953,69 +981,126 @@ mod tests {
     }
 
     #[test]
-    fn v3_without_a_guard_or_past_it_is_a_handshake_all_the_same() {
+    fn a_key_the_hub_does_not_have_costs_the_early_data_alone() {
         let hub = HubIdentity::generate();
-        let init = early_init(&hub);
-        let (mut hub_session, reply) = respond_limited(&hub, &init.hello(), crate::MAX_FRAGMENT_V2).unwrap();
-        let mut device = init.finish(&reply).unwrap();
-        assert!(!device.early_taken());
-        talks(&mut device, &mut hub_session);
-        // Too old for the hub's clock.
-        let init = early_init(&hub);
-        let late = NOW + crate::EARLY_WINDOW_MS + 1;
-        let mut done = respond_early(&hub, &init.hello(), MIN_FRAGMENT, &guard(), late).unwrap();
+        // Another process of the same hub (one before it, or beside it); a key
+        // past its time; a hub that reads nothing early, as on `/e2e`.
+        let elsewhere = keys();
+        let stale = keys();
+        let other = EarlyKeys::from_secret([2; 8], [0x55; 32], NOW);
+        for (keys, now) in [(Some(&other), NOW), (Some(&stale), NOW + 24 * HOUR), (None, NOW)] {
+            let init = early_init(&hub, &elsewhere);
+            let mut done = match keys {
+                Some(keys) => answer(&hub, &init.hello(), keys, now).unwrap(),
+                None => {
+                    let (session, reply) = respond_limited(&hub, &init.hello(), 1 << 20).unwrap();
+                    Responded {
+                        session,
+                        reply,
+                        early: Vec::new(),
+                    }
+                }
+            };
+            assert!(done.early.is_empty());
+            let mut device = init.finish(&done.reply).unwrap();
+            assert!(!device.early_taken() && !done.session.early_taken());
+            talks(&mut device, &mut done.session);
+        }
+    }
+
+    #[test]
+    fn a_hello_sealed_before_a_turn_is_read_after_it_and_not_after_two() {
+        let hub = HubIdentity::generate();
+        let keys = keys();
+        let (one, two) = (early_init(&hub, &keys), early_init(&hub, &keys));
+        keys.turn_early();
+        assert_eq!(answer(&hub, &one.hello(), &keys, NOW).unwrap().early.len(), 2);
+        keys.turn_early();
+        let mut done = answer(&hub, &two.hello(), &keys, NOW).unwrap();
         assert!(done.early.is_empty());
+        talks(&mut two.finish(&done.reply).unwrap(), &mut done.session);
+    }
+
+    #[test]
+    fn a_session_outlives_the_key_its_early_data_was_sealed_to() {
+        let hub = HubIdentity::generate();
+        let keys = keys();
+        let init = early_init(&hub, &keys);
+        let mut done = answer(&hub, &init.hello(), &keys, NOW).unwrap();
         let mut device = init.finish(&done.reply).unwrap();
-        assert!(!device.early_taken());
+        assert!(device.early_taken());
+        for _ in 0..3 {
+            keys.turn_early();
+            talks(&mut device, &mut done.session);
+        }
+        drop(keys);
         talks(&mut device, &mut done.session);
+    }
+
+    #[test]
+    fn a_device_whose_clock_is_off_is_answered_and_not_read() {
+        let hub = HubIdentity::generate();
+        let keys = keys();
+        for now in [NOW + crate::EARLY_WINDOW_MS + 1, NOW + HOUR] {
+            let init = early_init(&hub, &keys);
+            let mut done = answer(&hub, &init.hello(), &keys, now).unwrap();
+            assert!(done.early.is_empty());
+            let mut device = init.finish(&done.reply).unwrap();
+            assert!(!device.early_taken());
+            talks(&mut device, &mut done.session);
+        }
     }
 
     #[test]
     fn a_replayed_v3_hello_is_read_once() {
         let hub = HubIdentity::generate();
-        let guard = guard();
-        let hello = early_init(&hub).hello();
-        assert_eq!(
-            respond_early(&hub, &hello, MIN_FRAGMENT, &guard, NOW)
-                .unwrap()
-                .early
-                .len(),
-            2
-        );
+        let keys = keys();
+        let hello = early_init(&hub, &keys).hello();
+        assert_eq!(answer(&hub, &hello, &keys, NOW).unwrap().early.len(), 2);
         for _ in 0..3 {
-            let again = respond_early(&hub, &hello, MIN_FRAGMENT, &guard, NOW + 1).unwrap();
+            let again = answer(&hub, &hello, &keys, NOW + 1).unwrap();
             assert!(again.early.is_empty());
             assert!(!again.session.early_taken());
+            // The key it was sealed to having become the one before changes nothing.
+            keys.turn_early();
         }
     }
 
     #[test]
-    fn a_v3_hello_changed_anywhere_is_refused_and_remembered_nowhere() {
+    fn a_v3_hello_changed_anywhere_is_never_read_nor_taken_for_the_devices() {
         let hub = HubIdentity::generate();
-        let guard = guard();
-        let hello = early_init(&hub).hello();
+        let keys = keys();
+        let init = early_init(&hub, &keys);
+        let hello = init.hello();
+        let id = HELLO_V3_LEN - EARLY_KEY_ID_LEN..HELLO_V3_LEN;
         for i in 0..hello.len() {
             let mut changed = hello.clone();
             changed[i] ^= 0x01;
-            assert!(
-                respond_early(&hub, &changed, MIN_FRAGMENT, &guard, NOW).is_err(),
-                "byte {i}"
-            );
-            assert!(respond_limited(&hub, &changed, MIN_FRAGMENT).is_err(), "byte {i}");
+            let init = Initiator {
+                secret: init.secret.clone(),
+                public: init.public,
+                expected: init.expected,
+                offer: init.offer,
+                early: Some(Box::new(Early {
+                    hello: hello.clone(),
+                    es: init.early.as_ref().unwrap().es.clone(),
+                })),
+            };
+            match answer(&hub, &changed, &keys, NOW) {
+                // It names a key the hub does not have, so nobody can tell but the device.
+                Ok(done) => {
+                    assert!(id.contains(&i), "byte {i}");
+                    assert!(done.early.is_empty());
+                    assert_eq!(init.finish(&done.reply).err(), Some(CryptoError::BadSignature));
+                }
+                Err(_) => assert!(!id.contains(&i), "byte {i}"),
+            }
         }
         for len in 0..hello.len() {
-            assert!(
-                respond_early(&hub, &hello[..len], MIN_FRAGMENT, &guard, NOW).is_err(),
-                "{len}"
-            );
+            assert!(answer(&hub, &hello[..len], &keys, NOW).is_err(), "{len}");
         }
-        assert_eq!(
-            respond_early(&hub, &hello, MIN_FRAGMENT, &guard, NOW)
-                .unwrap()
-                .early
-                .len(),
-            2
-        );
+        // And the hub remembers none of them.
+        assert_eq!(answer(&hub, &hello, &keys, NOW).unwrap().early.len(), 2);
     }
 
     #[test]
@@ -1023,27 +1108,34 @@ mod tests {
         // Byte 41 says whether the early data was read: a relay that could
         // change it could have it lost, or said twice.
         let hub = HubIdentity::generate();
+        let keys = keys();
         for i in 0..REPLY_V3_LEN {
-            let init = early_init(&hub);
-            let mut reply = respond_early(&hub, &init.hello(), MIN_FRAGMENT, &guard(), NOW)
-                .unwrap()
-                .reply;
+            let init = early_init(&hub, &keys);
+            let mut reply = answer(&hub, &init.hello(), &keys, NOW).unwrap().reply;
             reply[i] ^= 0x01;
             assert!(init.finish(&reply).is_err(), "byte {i}");
         }
     }
 
     #[test]
-    fn only_the_hub_reads_a_v3_hello() {
+    fn only_the_hub_reads_a_v3_hello_or_answers_it() {
         let hub = HubIdentity::generate();
         let other = HubIdentity::generate();
-        let init = early_init(&hub);
+        // Another key under the same id opens nothing.
+        let init = early_init(&hub, &keys());
+        let wrong = EarlyKeys::from_secret([1; 8], [0x55; 32], NOW);
         assert_eq!(
-            respond_early(&other, &init.hello(), MIN_FRAGMENT, &guard(), NOW).err(),
+            answer(&hub, &init.hello(), &wrong, NOW).err(),
             Some(CryptoError::Decrypt)
         );
-        // Nor does another's answer pass for the hub's.
-        let reply = respond_early(&other, &early_init(&other).hello(), MIN_FRAGMENT, &guard(), NOW)
+        // Nor another hub, had it the very same key.
+        assert_eq!(
+            answer(&other, &init.hello(), &keys(), NOW).err(),
+            Some(CryptoError::Decrypt)
+        );
+        // Nor does its answer pass for the hub's.
+        let keys = keys();
+        let reply = answer(&other, &early_init(&other, &keys).hello(), &keys, NOW)
             .unwrap()
             .reply;
         assert_eq!(init.finish(&reply).err(), Some(CryptoError::BadSignature));
@@ -1054,12 +1146,13 @@ mod tests {
         // A relay that turns the hello into an earlier one gets an answer the
         // device does not take: it would not know its early data was lost.
         let hub = HubIdentity::generate();
-        let init = early_init(&hub);
+        let keys = keys();
+        let init = early_init(&hub, &keys);
         let mut as_v2 = init.hello()[..HELLO_V2_LEN].to_vec();
         as_v2[..4].copy_from_slice(MAGIC_V2);
         let (_, reply) = respond_limited(&hub, &as_v2, MIN_FRAGMENT).unwrap();
         assert_eq!(init.finish(&reply).err(), Some(CryptoError::Malformed));
-        let init = early_init(&hub);
+        let init = early_init(&hub, &keys);
         let mut as_v1 = init.hello()[..HELLO_LEN].to_vec();
         as_v1[..4].copy_from_slice(MAGIC);
         let (_, reply) = respond(&hub, &as_v1).unwrap();
@@ -1067,9 +1160,23 @@ mod tests {
     }
 
     #[test]
+    fn earlier_versions_are_answered_as_ever_by_a_hub_that_reads_early_data() {
+        let hub = HubIdentity::generate();
+        let keys = keys();
+        for init in [
+            Initiator::new(hub.hub_key()),
+            Initiator::new_v2(hub.hub_key(), crate::MAX_FRAGMENT_V2),
+        ] {
+            let mut done = answer(&hub, &init.hello(), &keys, NOW).unwrap();
+            assert!(done.early.is_empty() && !done.session.early_taken());
+            talks(&mut init.finish(&done.reply).unwrap(), &mut done.session);
+        }
+    }
+
+    #[test]
     fn a_hub_without_v3_refuses_its_hello() {
         let hub = HubIdentity::generate();
-        let hello = early_init(&hub).hello();
+        let hello = early_init(&hub, &keys()).hello();
         assert_eq!(
             respond_inner(&hub, &hello, StaticSecret::random_from_rng(OsRng)).err(),
             Some(CryptoError::Malformed)
@@ -1078,48 +1185,78 @@ mod tests {
     }
 
     #[test]
-    fn a_v3_hello_with_a_low_order_key_is_refused() {
+    fn low_order_keys_are_refused_on_both_sides() {
         let hub = HubIdentity::generate();
-        let mut hello = early_init(&hub).hello();
+        let keys = keys();
+        let mut hello = early_init(&hub, &keys).hello();
         hello[5..37].fill(0);
+        for keys in [&keys, &EarlyKeys::new()] {
+            assert_eq!(answer(&hub, &hello, keys, NOW).err(), Some(CryptoError::WeakKey));
+        }
+        let to = EarlyKey {
+            key: [0; 32],
+            ..keys.current()
+        };
         assert_eq!(
-            respond_early(&hub, &hello, MIN_FRAGMENT, &guard(), NOW).err(),
+            Initiator::new_v3(hub.hub_key(), MIN_FRAGMENT, NOW, &to, &[b"x"]).err(),
             Some(CryptoError::WeakKey)
         );
     }
 
     #[test]
-    fn the_hubs_two_keys_are_one() {
-        // The device reaches the X25519 key from the public Ed25519 one, the
-        // hub from its secret: they must be the two halves of one pair.
-        for _ in 0..32 {
-            let hub = HubIdentity::generate();
-            let secret = StaticSecret::from(hub.signing_key().to_scalar_bytes());
-            assert_eq!(
-                PublicKey::from(&secret).to_bytes(),
-                hub.hub_key().verifying_key().to_montgomery().to_bytes()
-            );
+    fn a_thief_of_the_hubs_long_term_key_reads_none_of_a_recording() {
+        // Not what was said early, nor what followed, whether it was read or
+        // not: each takes a secret that was only ever in memory.
+        let hub = HubIdentity::from_secret_bytes(&[9; 32]);
+        for taken in [true, false] {
+            let keys = keys();
+            let to = keys.current();
+            let init = Initiator::from_secret_v3(hub.hub_key(), [7; 32], MIN_FRAGMENT, NOW, &to, &[b"x"]).unwrap();
+            let hello = init.hello();
+            let now = if taken { NOW } else { NOW + HOUR };
+            let done = respond_early_with_secret(&hub, &hello, [8; 32], MIN_FRAGMENT, &keys, now).unwrap();
+            let mut device = init.finish(&done.reply).unwrap();
+            assert_eq!(device.early_taken(), taken);
+            let client: [u8; 32] = hello[5..37].try_into().unwrap();
+            let e_h: [u8; 32] = done.reply[5..37].try_into().unwrap();
+            let stolen = StaticSecret::from(hub.signing_key().to_scalar_bytes());
+            let guesses = [client, e_h, to.key].map(|public| agree(&stolen, &public).unwrap());
+            let (head, early) = hello.split_at(HELLO_V3_LEN);
+            let th = transcript_v3(&hub.hub_key(), &hello, &e_h, MIN_FRAGMENT as u32, taken);
+            let sealed = device.seal(KIND_FINAL, b"later").unwrap();
+            for ee in &guesses {
+                assert!(open_early(&early_key(&hub.hub_key(), &to.key, head, ee), head, early).is_err());
+                for es in guesses.iter().map(|es| Some(&**es)).chain([None]) {
+                    let keys = derive_v3(&th, ee, es);
+                    let suite = Suite::V2 { fragment: MIN_FRAGMENT };
+                    assert!(
+                        Session::with_suite(suite, &keys.h2c, &keys.c2h, keys.sid)
+                            .open(&sealed)
+                            .is_err()
+                    );
+                }
+            }
         }
     }
 
     #[test]
-    fn v3_session_keys_need_the_ephemeral_secret() {
-        // What a thief of the hub's long-term key can work out from a
-        // recording opens the early data, and none of what followed.
-        let hub = HubIdentity::from_secret_bytes(&[9; 32]);
-        let init = Initiator::from_secret_v3(hub.hub_key(), [7; 32], MIN_FRAGMENT, NOW, &[b"x"]).unwrap();
+    fn a_thief_of_an_early_key_reads_early_data_and_nothing_after() {
+        let hub = HubIdentity::generate();
+        let keys = keys();
+        let to = keys.current();
+        let init = Initiator::from_secret_v3(hub.hub_key(), [7; 32], MIN_FRAGMENT, NOW, &to, &[b"x"]).unwrap();
         let hello = init.hello();
-        let done = respond_early_with_secret(&hub, &hello, [8; 32], MIN_FRAGMENT, &guard(), NOW).unwrap();
+        let done = respond_early_with_secret(&hub, &hello, [8; 32], MIN_FRAGMENT, &keys, NOW).unwrap();
         let mut device = init.finish(&done.reply).unwrap();
-        let client: [u8; 32] = hello[5..37].try_into().unwrap();
+        let stolen = StaticSecret::from([0x44; 32]);
+        let (head, early) = hello.split_at(HELLO_V3_LEN);
+        let es = agree(&stolen, head[5..37].try_into().unwrap()).unwrap();
+        assert!(open_early(&early_key(&hub.hub_key(), &to.key, head, &es), head, early).is_ok());
         let e_h: [u8; 32] = done.reply[5..37].try_into().unwrap();
-        let stolen = StaticSecret::from(hub.signing_key().to_scalar_bytes());
-        let es = agree(&stolen, &client).unwrap();
         let th = transcript_v3(&hub.hub_key(), &hello, &e_h, MIN_FRAGMENT as u32, true);
         let sealed = device.seal(KIND_FINAL, b"later").unwrap();
-        for guess in [&es, &agree(&stolen, &e_h).unwrap()] {
-            let keys = derive_v3(&th, guess, &es);
-            assert_ne!(keys.sid, device.session_id());
+        for ee in [&es, &agree(&stolen, &e_h).unwrap()] {
+            let keys = derive_v3(&th, ee, Some(&es));
             let suite = Suite::V2 { fragment: MIN_FRAGMENT };
             assert!(
                 Session::with_suite(suite, &keys.h2c, &keys.c2h, keys.sid)
@@ -1132,10 +1269,11 @@ mod tests {
     #[test]
     fn too_much_early_data_is_not_sent() {
         let hub = HubIdentity::generate();
-        let make = |len: usize| Initiator::new_v3(hub.hub_key(), MIN_FRAGMENT, NOW, &[&vec![1; len]]);
+        let to = keys().current();
+        let make = |len: usize| Initiator::new_v3(hub.hub_key(), MIN_FRAGMENT, NOW, &to, &[&vec![1; len]]);
         let most = MAX_EARLY - TAG_LEN - 4;
         assert_eq!(make(most).unwrap().hello().len(), HELLO_V3_LEN + MAX_EARLY);
         assert_eq!(make(most + 1).err(), Some(CryptoError::TooLarge));
-        assert!(Initiator::new_v3(hub.hub_key(), MIN_FRAGMENT, NOW, &[]).is_err());
+        assert!(Initiator::new_v3(hub.hub_key(), MIN_FRAGMENT, NOW, &to, &[]).is_err());
     }
 }

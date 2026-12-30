@@ -10,7 +10,7 @@ use std::time::Duration;
 use common::*;
 use futures_util::StreamExt;
 use pill_link_client::{
-    ClientError, DeviceOptions, EarlyGuard, HubConnection, HubIdentity, HubOptions, connect_device_url,
+    ClientError, DeviceOptions, EarlyKeys, HubConnection, HubIdentity, HubOptions, connect_device_url,
     connect_device_with, tunnel_url,
 };
 use pill_link_crypto::{Initiator, MIN_FRAGMENT};
@@ -24,9 +24,9 @@ use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{Error, Message};
 
-/// Older than the time a new guard refuses everything for.
-fn guard() -> Arc<EarlyGuard> {
-    Arc::new(EarlyGuard::new(unix_ms() - 600_000))
+/// A new process's keys.
+fn keys() -> Arc<EarlyKeys> {
+    Arc::new(EarlyKeys::new())
 }
 
 /// What one stream gave the hub: said early, then said on the stream.
@@ -37,7 +37,7 @@ type Heard = (Vec<Vec<u8>>, Vec<Vec<u8>>);
 async fn hub(
     relay: &str,
     identity: &Arc<HubIdentity>,
-    early: Option<Arc<EarlyGuard>>,
+    early: Option<Arc<EarlyKeys>>,
 ) -> mpsc::UnboundedReceiver<Heard> {
     let options = HubOptions {
         early,
@@ -70,9 +70,11 @@ async fn hub(
     heard
 }
 
-fn options(early: &[&[u8]], carry_hello: bool) -> DeviceOptions {
+/// Says `early` in the hello, sealed to the key `keys` hand out now.
+fn options(keys: &EarlyKeys, early: &[&[u8]], carry_hello: bool) -> DeviceOptions {
     DeviceOptions {
         early: early.iter().map(|m| m.to_vec()).collect(),
+        early_key: Some(keys.current()),
         carry_hello,
         ..DeviceOptions::default()
     }
@@ -83,8 +85,9 @@ async fn what_is_said_early_reaches_the_hub_once_and_first() {
     let relay = relay(config()).await;
     let identity = Arc::new(HubIdentity::generate());
     for (takes, carry_hello) in [(true, true), (true, false), (false, true), (false, false)] {
-        let mut heard = hub(&relay.url(), &identity, takes.then(guard)).await;
-        let options = options(&[b"hello", b"open"], carry_hello);
+        let keys = keys();
+        let mut heard = hub(&relay.url(), &identity, takes.then(|| keys.clone())).await;
+        let options = options(&keys, &[b"hello", b"open"], carry_hello);
         let mut device = connect_device_with(&relay.url(), &identity.hub_key(), options)
             .await
             .unwrap();
@@ -137,7 +140,7 @@ async fn a_carried_hello_follows_its_open_at_once() {
 async fn an_offline_hub_is_said_to_a_carried_hello_too() {
     let relay = relay(config()).await;
     let identity = HubIdentity::generate();
-    match connect_device_with(&relay.url(), &identity.hub_key(), options(&[b"hello"], true)).await {
+    match connect_device_with(&relay.url(), &identity.hub_key(), options(&keys(), &[b"hello"], true)).await {
         Err(ClientError::Closed { code, .. }) => assert_eq!(code, close::HUB_OFFLINE),
         other => panic!("{:?}", other.err()),
     }
@@ -200,9 +203,10 @@ async fn a_relay_that_carries_no_hello_is_dialed_without() {
         }
     });
     let identity = Arc::new(HubIdentity::generate());
-    let mut heard = hub(&relay.url(), &identity, Some(guard())).await;
+    let keys = keys();
+    let mut heard = hub(&relay.url(), &identity, Some(keys.clone())).await;
     let url = tunnel_url(&format!("http://{older}"), &identity.hub_id()).unwrap();
-    let mut device = connect_device_url(&url, &identity.hub_key(), options(&[b"hello"], true))
+    let mut device = connect_device_url(&url, &identity.hub_key(), options(&keys, &[b"hello"], true))
         .await
         .unwrap();
     assert_eq!(device.recv().await.unwrap().unwrap(), b"hello");
@@ -217,8 +221,16 @@ async fn a_relay_that_carries_no_hello_is_dialed_without() {
 async fn a_replayed_hello_is_not_read_again() {
     let relay = relay(config()).await;
     let identity = Arc::new(HubIdentity::generate());
-    let mut heard = hub(&relay.url(), &identity, Some(guard())).await;
-    let init = Initiator::new_v3(identity.hub_key(), MIN_FRAGMENT, unix_ms(), &[b"hello"]).unwrap();
+    let keys = keys();
+    let mut heard = hub(&relay.url(), &identity, Some(keys.clone())).await;
+    let init = Initiator::new_v3(
+        identity.hub_key(),
+        MIN_FRAGMENT,
+        unix_ms(),
+        &keys.current(),
+        &[b"hello"],
+    )
+    .unwrap();
     let hello = init.hello();
     let mut request = tunnel_url(&relay.url(), &identity.hub_id())
         .unwrap()
@@ -294,7 +306,8 @@ async fn far(to: SocketAddr, each_way: Duration) -> SocketAddr {
 async fn each_step_saves_a_round_trip() {
     let relay = relay(config()).await;
     let identity = Arc::new(HubIdentity::generate());
-    let _heard = hub(&relay.url(), &identity, Some(guard())).await;
+    let keys = keys();
+    let _heard = hub(&relay.url(), &identity, Some(keys.clone())).await;
     let trip = Duration::from_millis(300);
     let url = tunnel_url(
         &format!("http://{}", far(relay.addr(), trip / 2).await),
@@ -305,7 +318,7 @@ async fn each_step_saves_a_round_trip() {
     for (early, carry_hello) in [(false, false), (true, false), (true, true)] {
         let said: &[&[u8]] = if early { &[b"hello"] } else { &[] };
         let started = Instant::now();
-        let mut device = connect_device_url(&url, &identity.hub_key(), options(said, carry_hello))
+        let mut device = connect_device_url(&url, &identity.hub_key(), options(&keys, said, carry_hello))
             .await
             .unwrap();
         if !early {
@@ -317,4 +330,90 @@ async fn each_step_saves_a_round_trip() {
     println!("round trips to the first answer: {trips:.2?}");
     let whole: Vec<u32> = trips.iter().map(|t| t.floor() as u32).collect();
     assert_eq!(whole, [3, 2, 1], "{trips:?}");
+}
+
+/// Keys that turn, or a hub that starts again without them, end no stream and
+/// refuse no device: one that says something to a key that is gone says it once
+/// more, and is heard once.
+#[tokio::test]
+async fn keys_that_go_end_nothing_and_refuse_nobody() {
+    let relay = relay(config()).await;
+    let identity = Arc::new(HubIdentity::generate());
+    let first = keys();
+    let mut heard = hub(&relay.url(), &identity, Some(first.clone())).await;
+    let old = options(&first, &[b"hello"], true);
+    let hub_key = identity.hub_key();
+    let dial = async |options: &DeviceOptions| {
+        connect_device_with(&relay.url(), &hub_key, options.clone())
+            .await
+            .unwrap()
+    };
+
+    let mut live = dial(&old).await;
+    assert!(live.early_taken());
+    assert_eq!(live.recv().await.unwrap().unwrap(), b"hello");
+    // The key before is still good; then it is not.
+    for taken in [true, false] {
+        first.turn_early();
+        let mut device = dial(&old).await;
+        assert_eq!(device.early_taken(), taken);
+        assert_eq!(device.recv().await.unwrap().unwrap(), b"hello");
+        device.send(b"more").await.unwrap();
+        assert_eq!(device.recv().await.unwrap().unwrap(), b"more");
+        device.close("").await.unwrap();
+        let (early, later) = heard.recv().await.unwrap();
+        assert_eq!([early, later].concat(), [&b"hello"[..], b"more"]);
+        // The stream that was open all along, on a key since wiped.
+        live.send(b"still here").await.unwrap();
+        assert_eq!(live.recv().await.unwrap().unwrap(), b"still here");
+    }
+    // The hub's process starts again: other keys, the same identity.
+    let _heard = hub(&relay.url(), &identity, Some(keys())).await;
+    let mut device = dial(&old).await;
+    assert!(!device.early_taken());
+    assert_eq!(device.recv().await.unwrap().unwrap(), b"hello");
+}
+
+/// A relay (or a proxy before it) that names the hello's own subprotocol says
+/// nothing of having passed it on: the device sends it.
+#[tokio::test]
+async fn only_the_relays_word_counts_as_carried() {
+    let relay = relay(config()).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = listener.local_addr().unwrap();
+    let to = relay.addr();
+    tokio::spawn(async move {
+        while let Ok((mut device, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let asked = read_head(&mut device).await;
+                let (offer, kept): (Vec<&str>, Vec<&str>) = asked
+                    .split("\r\n")
+                    .partition(|l| l.to_ascii_lowercase().starts_with("sec-websocket-protocol:"));
+                let name = offer[0].split_once(", ").unwrap().1;
+                let mut relay = TcpStream::connect(to).await.unwrap();
+                relay.write_all(kept.join("\r\n").as_bytes()).await.unwrap();
+                let answer = read_head(&mut relay).await;
+                let answer = answer.replacen("\r\n", &format!("\r\nsec-websocket-protocol: {name}\r\n"), 1);
+                device.write_all(answer.as_bytes()).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut device, &mut relay).await;
+            });
+        }
+    });
+    let identity = Arc::new(HubIdentity::generate());
+    let keys = keys();
+    let _heard = hub(&relay.url(), &identity, Some(keys.clone())).await;
+    let url = tunnel_url(&format!("http://{proxy}"), &identity.hub_id()).unwrap();
+    let mut device = connect_device_url(&url, &identity.hub_key(), options(&keys, &[b"hello"], true))
+        .await
+        .unwrap();
+    assert_eq!(device.recv().await.unwrap().unwrap(), b"hello");
+}
+
+/// An HTTP head, to its blank line.
+async fn read_head(socket: &mut TcpStream) -> String {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(socket.read_u8().await.unwrap());
+    }
+    String::from_utf8(head).unwrap()
 }

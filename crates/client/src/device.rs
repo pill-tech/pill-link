@@ -5,8 +5,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
-use pill_link_crypto::{DEFAULT_MAX_MESSAGE, Initiator, MAX_SEALED, MIN_FRAGMENT};
-use pill_link_protocol::upgrade::carry;
+use pill_link_crypto::{DEFAULT_MAX_MESSAGE, EarlyKey, Initiator, MAX_SEALED, MIN_FRAGMENT};
+use pill_link_protocol::upgrade::{CARRIED_PROTOCOL, carry};
 use pill_link_protocol::{HubKey, close, unix_ms};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -60,19 +60,22 @@ pub struct DeviceOptions {
     pub handshake_timeout: Duration,
     /// The largest message taken from the hub.
     pub max_message: usize,
-    /// Messages to say in the hello itself, so that the hub's first answer
-    /// comes with its handshake. For a hub known to speak version 3 of the
-    /// handshake: an older one refuses the hello. They reach the hub once,
-    /// ahead of all that is sent on the stream; one that does not read them
-    /// there is sent them again. They have no forward secrecy, and a relay may
-    /// play them again: say nothing here that must not happen twice.
+    /// Messages to say first. With `early_key` they go in the hello itself, so
+    /// that the hub's first answer comes with its handshake; without, they are
+    /// sent once the handshake is done. Either way they reach the hub once,
+    /// ahead of all that is sent on the stream: one that does not read them in
+    /// the hello is sent them again. Whoever carries the hello may play it
+    /// again: say nothing here that must not happen twice.
     pub early: Vec<Vec<u8>>,
+    /// The key the hub handed out for early messages, on an earlier stream to
+    /// this very hub ([`EarlyKeys::current`](crate::EarlyKeys::current)).
+    pub early_key: Option<EarlyKey>,
     /// This device's clock when it dials (Unix time, in milliseconds), which a
     /// hub holds `early` to. `None`: the system's.
     pub now_ms: Option<u64>,
     /// Sends the hello in the WebSocket upgrade, a round trip sooner. A relay
     /// that does not take it there is dialed again without. Not for a version
-    /// 1 hello (no `early`), which is never carried.
+    /// 1 hello (nothing said early), which is never carried.
     pub carry_hello: bool,
 }
 
@@ -82,6 +85,7 @@ impl Default for DeviceOptions {
             handshake_timeout: Duration::from_secs(15),
             max_message: DEFAULT_MAX_MESSAGE,
             early: Vec::new(),
+            early_key: None,
             now_ms: None,
             carry_hello: false,
         }
@@ -112,11 +116,13 @@ pub async fn connect_device_url(
     options: DeviceOptions,
 ) -> Result<SecureStream, ClientError> {
     tls_init();
-    let initiator = if options.early.is_empty() {
-        Initiator::new(*hub_key)
-    } else {
-        let early: Vec<&[u8]> = options.early.iter().map(Vec::as_slice).collect();
-        Initiator::new_v3(*hub_key, MIN_FRAGMENT, options.now_ms.unwrap_or_else(unix_ms), &early)?
+    let initiator = match &options.early_key {
+        Some(to) if !options.early.is_empty() => {
+            let early: Vec<&[u8]> = options.early.iter().map(Vec::as_slice).collect();
+            let now = options.now_ms.unwrap_or_else(unix_ms);
+            Initiator::new_v3(*hub_key, MIN_FRAGMENT, now, to, &early)?
+        }
+        _ => Initiator::new(*hub_key),
     };
     let hello = initiator.hello();
     let offer = options.carry_hello.then(|| carry(&hello)).flatten();
@@ -171,7 +177,11 @@ async fn open(url: &str, offer: Option<String>) -> Result<(WebSocketStream<Maybe
         let mut request = url.into_client_request()?;
         request.headers_mut().insert(SEC_WEBSOCKET_PROTOCOL, offer);
         match tokio_tungstenite::connect_async_with_config(request, config, true).await {
-            Ok((ws, _)) => return Ok((ws, true)),
+            // It names the one that says so, or the hello was not passed on.
+            Ok((ws, answer)) => {
+                let named = answer.headers().get(SEC_WEBSOCKET_PROTOCOL);
+                return Ok((ws, named.is_some_and(|name| name == CARRIED_PROTOCOL)));
+            }
             // A relay that knows nothing of it answers the upgrade and names
             // no subprotocol.
             Err(WsError::Protocol(ProtocolError::SecWebSocketSubProtocolError(_))) => {}

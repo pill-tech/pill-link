@@ -23,7 +23,7 @@ pub const CARRIES_HEADER: &str = "x-pill-relay-hello";
 
 /// The largest hello carried: a version 3 one with all its early data
 /// (`pill-link-crypto`).
-pub const MAX_CARRIED_HELLO: usize = 49 + 4096;
+pub const MAX_CARRIED_HELLO: usize = 57 + 4096;
 
 /// What an upgrade's `Sec-WebSocket-Protocol` carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,7 +93,7 @@ mod tests {
     fn a_hello_is_read_back() {
         for hello in [
             hello(b"PLK2", 41),
-            hello(b"PLK3", 49 + 17),
+            hello(b"PLK3", 57 + 17),
             hello(b"PLK3", MAX_CARRIED_HELLO),
         ] {
             let value = carry(&hello).unwrap();

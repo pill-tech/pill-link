@@ -1,18 +1,27 @@
 //! What a device says in its first flight, before the hub has answered
-//! (version 3's early data), and the hub's guard against a replayed one.
+//! (version 3's early data), and the keys a hub reads it with.
 //!
-//! Early data is sealed to the hub's long-term key alone, so it has two
-//! weaknesses no other frame has: whoever holds a recording can send it again,
-//! and whoever later steals the hub's key can read it. [`EarlyGuard`] answers
-//! the first; the second is why only a hello and reads belong in it.
+//! Early data goes out before the hub has made an ephemeral key for the
+//! stream, so it is sealed to one the hub made earlier and handed out:
+//! [`EarlyKeys`]. That key lives in the memory of one process for a day at
+//! most, and is wiped after. From then on a recording of early data is closed
+//! to everyone, whoever holds the hub's long-term key too.
+//!
+//! What is left is that whoever holds a recording can send it again while the
+//! key lives. The keys remember each hello they read, and read none twice.
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
+use rand_core::{OsRng, RngCore};
+use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
 use crate::CryptoError;
+use crate::channel::with_stack_wiped;
+use crate::handshake::agree;
 
 /// The most early data a hello carries, sealed: it must fit an HTTP header
 /// (`docs/protocol.md`, "The hello in the upgrade") and a first flight.
@@ -21,83 +30,247 @@ pub const MAX_EARLY: usize = 4096;
 pub const MAX_EARLY_MESSAGES: usize = 16;
 /// How far a hello's time may be from the hub's clock, either way.
 pub const EARLY_WINDOW_MS: u64 = 60_000;
-/// The most early hellos remembered at once. Each is an accepted one, so
-/// only holders of the hub's key can fill it.
+/// Length of an [`EarlyKey`]'s id.
+pub const EARLY_KEY_ID_LEN: usize = 8;
+/// How long a hub hands one key out for. It reads what was sealed to it for as
+/// long again, so a device has between once and twice this to come back in.
+pub const EARLY_KEY_TURN: Duration = Duration::from_secs(12 * 60 * 60);
+/// How long a key lives, from when it is made to when it is wiped.
+const EARLY_KEY_LIFE: Duration = Duration::from_secs(2 * EARLY_KEY_TURN.as_secs());
+/// The most early hellos remembered at once. Each is one that was read, so
+/// only someone the hub gave a key to can fill it.
 const MAX_REMEMBERED: usize = 16_384;
 
-/// Which early hellos a hub has taken, so that none is taken twice. One for
-/// a hub's key, shared by every connection that takes early data, and kept
-/// for as long as the process runs.
-///
-/// It refuses whatever it cannot vouch for: a hello too far from the hub's
-/// clock, one that may have been taken by a process before this one, and any
-/// at all once it is full. A refused one costs a round trip, never the
-/// connection: the device says the same again once the handshake is done.
-///
-/// Two processes with one hub key do not share it. While both run (an
-/// upgrade), a relay could have each take the same hello once.
-pub struct EarlyGuard {
-    /// The hub's clock when this was made.
-    since: u64,
-    max: usize,
-    seen: Mutex<Seen>,
+/// The public half of a hub's key for early data, as the hub hands it to a
+/// device: inside a stream, so the device knows it for the hub's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EarlyKey {
+    /// Which key it is: random, and said in the clear in a hello.
+    pub id: [u8; EARLY_KEY_ID_LEN],
+    /// The X25519 public key.
+    pub key: [u8; 32],
+    /// How long the hub will still read what is sealed to it, in milliseconds.
+    pub ttl_ms: u64,
 }
 
-struct Seen {
+/// A hub's short-lived keys for early data, and which hellos it has read with
+/// them. One for a hub's key, shared by every connection that takes early
+/// data, for as long as the process runs.
+///
+/// The secrets are only ever here, in memory: nothing writes them down or
+/// hands them out. There are two at most, the one handed out now and the one
+/// before it, and each is wiped a day after it was made, or with this. That
+/// takes someone to look: call [`turn`](Self::turn) every so often, or a hub
+/// nobody connects to keeps a key past its time.
+///
+/// No stream depends on them once its handshake is done, so a key that goes
+/// ends nothing. A hello sealed to one that is gone, or that another process
+/// made, is answered as any other. What it said early is not read, and the
+/// device says it again.
+///
+/// A hello is read once: by the process that made the key, while it lives,
+/// near the time it was made, and never again. When there is no room to
+/// remember one more, none is read.
+pub struct EarlyKeys {
+    max: usize,
+    state: Mutex<State>,
+}
+
+struct State {
+    current: Held,
+    previous: Option<Held>,
     /// The latest time the hub's clock has said. It never goes back, or a
-    /// hello forgotten as too old could be taken again.
+    /// hello forgotten as too old could be read again.
     now: u64,
-    /// The time and key of each hello taken, oldest first.
+    /// The time and key of each hello read, oldest first.
     taken: BTreeSet<(u64, [u8; 32])>,
 }
 
-impl EarlyGuard {
-    /// A guard that starts at `now_ms` (Unix time, in milliseconds).
-    pub fn new(now_ms: u64) -> Self {
-        Self::with_room(now_ms, MAX_REMEMBERED)
+struct Held {
+    id: [u8; EARLY_KEY_ID_LEN],
+    /// Boxed, so moving it leaves no copy behind. Wiped when dropped.
+    secret: Box<StaticSecret>,
+    public: [u8; 32],
+    made: Moment,
+}
+
+/// A time by both clocks. The one that never goes back may stand still while a
+/// machine sleeps, and the other may be set back: a key's age is whichever says
+/// more, so neither keeps one past its time.
+#[derive(Clone, Copy)]
+pub(crate) struct Moment {
+    /// Unix time, in milliseconds.
+    pub wall: u64,
+    pub steady: Instant,
+}
+
+impl Moment {
+    pub(crate) fn now() -> Self {
+        Self::at(pill_link_protocol::unix_ms())
     }
 
-    fn with_room(now_ms: u64, max: usize) -> Self {
+    pub(crate) fn at(wall: u64) -> Self {
         Self {
-            since: now_ms,
+            wall,
+            steady: Instant::now(),
+        }
+    }
+
+    fn since(self, earlier: Moment) -> Duration {
+        let wall = Duration::from_millis(self.wall.saturating_sub(earlier.wall));
+        wall.max(self.steady.saturating_duration_since(earlier.steady))
+    }
+}
+
+impl Held {
+    fn new(made: Moment) -> Self {
+        let mut id = [0; EARLY_KEY_ID_LEN];
+        OsRng.fill_bytes(&mut id);
+        with_stack_wiped(|| Self::with_secret(id, StaticSecret::random_from_rng(OsRng), made))
+    }
+
+    fn with_secret(id: [u8; EARLY_KEY_ID_LEN], secret: StaticSecret, made: Moment) -> Self {
+        let public = PublicKey::from(&secret).to_bytes();
+        Self {
+            id,
+            secret: Box::new(secret),
+            public,
+            made,
+        }
+    }
+}
+
+impl State {
+    /// Makes a new key once the current one was handed out long enough, and
+    /// wipes whichever is past its time.
+    fn turn(&mut self, now: Moment) {
+        if now.since(self.current.made) >= EARLY_KEY_TURN {
+            self.replace(now);
+        }
+        if self
+            .previous
+            .as_ref()
+            .is_some_and(|p| now.since(p.made) >= EARLY_KEY_LIFE)
+        {
+            self.previous = None;
+        }
+    }
+
+    fn replace(&mut self, now: Moment) {
+        self.previous = Some(std::mem::replace(&mut self.current, Held::new(now)));
+    }
+}
+
+impl EarlyKeys {
+    /// Keys of a process that starts now.
+    pub fn new() -> Self {
+        Self::with(Held::new(Moment::now()), MAX_REMEMBERED)
+    }
+
+    /// Keys whose first is given, made at `now_ms`. Only for tests.
+    #[doc(hidden)]
+    pub fn from_secret(id: [u8; EARLY_KEY_ID_LEN], secret: [u8; 32], now_ms: u64) -> Self {
+        let secret = Zeroizing::new(secret);
+        let held = with_stack_wiped(|| Held::with_secret(id, StaticSecret::from(*secret), Moment::at(now_ms)));
+        Self::with(held, MAX_REMEMBERED)
+    }
+
+    fn with(current: Held, max: usize) -> Self {
+        Self {
             max,
-            seen: Mutex::new(Seen {
-                now: now_ms,
+            state: Mutex::new(State {
+                now: current.made.wall,
+                current,
+                previous: None,
                 taken: BTreeSet::new(),
             }),
         }
     }
 
-    /// Whether the early hello made at `ts` with the ephemeral key `key` may
-    /// be taken, at `now_ms`. True once for each.
-    pub(crate) fn admit(&self, key: &[u8; 32], ts: u64, now_ms: u64) -> bool {
-        // A process before this one took hellos up to a window ahead of its
-        // clock, and what it took is not known here.
-        if ts <= self.since.saturating_add(EARLY_WINDOW_MS) {
-            return false;
+    /// Nothing under the lock panics halfway through a change.
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The key to hand to a device now, over a stream the hub proved itself on.
+    pub fn current(&self) -> EarlyKey {
+        self.current_at(Moment::now())
+    }
+
+    fn current_at(&self, now: Moment) -> EarlyKey {
+        let mut state = self.state();
+        state.turn(now);
+        let Held { id, public, made, .. } = state.current;
+        let ttl = EARLY_KEY_LIFE.saturating_sub(now.since(made));
+        EarlyKey {
+            id,
+            key: public,
+            ttl_ms: u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX),
         }
-        let Ok(mut seen) = self.seen.lock() else { return false };
-        seen.now = seen.now.max(now_ms);
-        let now = seen.now;
+    }
+
+    /// Wipes what is past its time, and makes the next key when it is due. Any
+    /// use of the keys does so too.
+    pub fn turn(&self) {
+        self.state().turn(Moment::now());
+    }
+
+    /// Makes the next key now, due or not. Only for tests.
+    #[doc(hidden)]
+    pub fn turn_early(&self) {
+        let mut state = self.state();
+        // By the clock of the key before, which may be a test's own.
+        let made = Moment::at(state.current.made.wall);
+        state.replace(made);
+    }
+
+    /// What the key `id` and a device's ephemeral key agree on, and the key's
+    /// public half; `None` when there is no such key here, or no more.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn agree(
+        &self,
+        id: &[u8],
+        device: &[u8; 32],
+        now: Moment,
+    ) -> Option<Result<(Zeroizing<[u8; 32]>, [u8; 32]), CryptoError>> {
+        let mut state = self.state();
+        state.turn(now);
+        let State { current, previous, .. } = &*state;
+        let held = std::iter::once(current).chain(previous).find(|held| held.id == id)?;
+        Some(agree(&held.secret, device).map(|es| (es, held.public)))
+    }
+
+    /// Whether the hello made at `ts` with the ephemeral key `key` may be
+    /// read. True once for each.
+    pub(crate) fn admit(&self, key: &[u8; 32], ts: u64, now: Moment) -> bool {
+        let mut state = self.state();
+        state.now = state.now.max(now.wall);
+        let now = state.now;
         if ts.abs_diff(now) > EARLY_WINDOW_MS {
             return false;
         }
-        while let Some(&oldest) = seen.taken.first() {
+        while let Some(&oldest) = state.taken.first() {
             if oldest.0.saturating_add(EARLY_WINDOW_MS) >= now {
                 break;
             }
-            seen.taken.remove(&oldest);
+            state.taken.remove(&oldest);
         }
-        if seen.taken.len() >= self.max {
+        if state.taken.len() >= self.max {
             return false;
         }
-        seen.taken.insert((ts, *key))
+        state.taken.insert((ts, *key))
     }
 }
 
-impl fmt::Debug for EarlyGuard {
+impl Default for EarlyKeys {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for EarlyKeys {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("EarlyGuard").finish_non_exhaustive()
+        f.debug_struct("EarlyKeys").finish_non_exhaustive()
     }
 }
 
@@ -139,75 +312,66 @@ mod tests {
     use super::*;
 
     const T0: u64 = 1_800_000_000_000;
-    /// Past the time a new guard refuses everything for.
-    const T1: u64 = T0 + 10 * EARLY_WINDOW_MS;
+
+    fn keys(max: usize) -> EarlyKeys {
+        EarlyKeys::with(Held::new(Moment::at(T0)), max)
+    }
 
     #[test]
-    fn a_hello_is_taken_once() {
-        let guard = EarlyGuard::new(T0);
-        assert!(guard.admit(&[1; 32], T1, T1));
+    fn a_hello_is_read_once() {
+        let keys = keys(8);
+        assert!(keys.admit(&[1; 32], T0, Moment::at(T0)));
         for later in [0, 1, EARLY_WINDOW_MS, EARLY_WINDOW_MS + 1, 10 * EARLY_WINDOW_MS] {
-            assert!(!guard.admit(&[1; 32], T1, T1 + later), "{later} ms later");
+            assert!(!keys.admit(&[1; 32], T0, Moment::at(T0 + later)), "{later} ms later");
         }
-        assert!(guard.admit(&[2; 32], T1 + 10 * EARLY_WINDOW_MS, T1 + 10 * EARLY_WINDOW_MS));
+        let later = T0 + 10 * EARLY_WINDOW_MS;
+        assert!(keys.admit(&[2; 32], later, Moment::at(later)));
     }
 
     #[test]
     fn a_hello_far_from_the_hubs_clock_is_refused() {
-        let guard = EarlyGuard::new(T0);
-        assert!(guard.admit(&[1; 32], T1 - EARLY_WINDOW_MS, T1));
-        assert!(guard.admit(&[2; 32], T1 + EARLY_WINDOW_MS, T1));
-        assert!(!guard.admit(&[3; 32], T1 - EARLY_WINDOW_MS - 1, T1));
-        assert!(!guard.admit(&[4; 32], T1 + EARLY_WINDOW_MS + 1, T1));
-        assert!(!guard.admit(&[5; 32], 0, T1));
-        assert!(!guard.admit(&[6; 32], u64::MAX, T1));
-    }
-
-    #[test]
-    fn what_a_process_before_took_is_refused_by_the_next() {
-        // Taken from a device whose clock is a whole window ahead, just before the restart.
-        let before = EarlyGuard::new(T0);
-        assert!(before.admit(&[1; 32], T1 + EARLY_WINDOW_MS, T1));
-        let after = EarlyGuard::new(T1);
-        for later in [0, 1, EARLY_WINDOW_MS, 2 * EARLY_WINDOW_MS] {
-            assert!(!after.admit(&[1; 32], T1 + EARLY_WINDOW_MS, T1 + later));
+        let keys = keys(8);
+        let now = Moment::at(T0);
+        assert!(keys.admit(&[1; 32], T0 - EARLY_WINDOW_MS, now));
+        assert!(keys.admit(&[2; 32], T0 + EARLY_WINDOW_MS, now));
+        for ts in [T0 - EARLY_WINDOW_MS - 1, T0 + EARLY_WINDOW_MS + 1, 0, u64::MAX] {
+            assert!(!keys.admit(&[3; 32], ts, now), "{ts}");
         }
-        let now = T1 + EARLY_WINDOW_MS + 1;
-        assert!(after.admit(&[2; 32], now, now));
     }
 
     #[test]
-    fn a_clock_set_back_lets_nothing_be_taken_again() {
-        let guard = EarlyGuard::new(T0);
-        assert!(guard.admit(&[1; 32], T1, T1));
+    fn a_clock_set_back_lets_nothing_be_read_again() {
+        let keys = keys(8);
+        assert!(keys.admit(&[1; 32], T0, Moment::at(T0)));
         // Long enough for it to be forgotten.
-        let later = T1 + 3 * EARLY_WINDOW_MS;
-        assert!(guard.admit(&[2; 32], later, later));
-        assert!(!guard.admit(&[1; 32], T1, T1));
+        let later = T0 + 3 * EARLY_WINDOW_MS;
+        assert!(keys.admit(&[2; 32], later, Moment::at(later)));
+        assert!(!keys.admit(&[1; 32], T0, Moment::at(T0)));
         // Right again once the clock has caught up.
-        assert!(guard.admit(&[3; 32], later + 1, later + 1));
+        assert!(keys.admit(&[3; 32], later + 1, Moment::at(later + 1)));
     }
 
     #[test]
-    fn a_full_guard_refuses_rather_than_forgets() {
-        let guard = EarlyGuard::with_room(T0, 2);
-        assert!(guard.admit(&[1; 32], T1, T1));
-        assert!(guard.admit(&[2; 32], T1, T1));
-        assert!(!guard.admit(&[3; 32], T1, T1));
-        assert!(!guard.admit(&[1; 32], T1, T1));
-        let later = T1 + EARLY_WINDOW_MS + 1;
-        assert!(guard.admit(&[3; 32], later, later));
+    fn with_no_room_none_is_read_and_none_forgotten() {
+        let keys = keys(2);
+        let now = Moment::at(T0);
+        assert!(keys.admit(&[1; 32], T0, now));
+        assert!(keys.admit(&[2; 32], T0, now));
+        assert!(!keys.admit(&[3; 32], T0, now));
+        assert!(!keys.admit(&[1; 32], T0, now));
+        let later = T0 + EARLY_WINDOW_MS + 1;
+        assert!(keys.admit(&[3; 32], later, Moment::at(later)));
     }
 
     #[test]
-    fn one_of_many_at_once_takes_a_hello() {
-        let guard = EarlyGuard::new(T0);
+    fn one_of_many_at_once_reads_a_hello() {
+        let keys = keys(1000);
         let taken = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for _ in 0..8 {
                 scope.spawn(|| {
                     for key in 0..64u8 {
-                        if guard.admit(&[key; 32], T1, T1) {
+                        if keys.admit(&[key; 32], T0, Moment::at(T0)) {
                             taken.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
                     }
@@ -215,6 +379,58 @@ mod tests {
             }
         });
         assert_eq!(taken.into_inner(), 64);
+    }
+
+    /// `ms` after `from`, by the clocks said to move.
+    fn after(from: Moment, by: Duration, wall: bool, steady: bool) -> Moment {
+        Moment {
+            wall: from.wall + if wall { by.as_millis() as u64 } else { 0 },
+            steady: from.steady + if steady { by } else { Duration::ZERO },
+        }
+    }
+
+    #[test]
+    fn a_key_is_handed_out_for_one_turn_and_kept_for_two() {
+        // By both clocks; by the wall clock alone, as over a sleep; and by the
+        // steady one alone, the other set back.
+        for (wall, steady) in [(true, true), (true, false), (false, true)] {
+            let start = Moment::at(T0);
+            let keys = EarlyKeys::with(Held::new(start), 8);
+            let at = |by: Duration| after(start, by, wall, steady);
+            let ms = Duration::from_millis(1);
+            let device = PublicKey::from(&StaticSecret::from([5; 32])).to_bytes();
+            let knows = |id: &[u8; 8], now| keys.agree(id, &device, now).is_some();
+
+            let first = keys.current_at(start);
+            assert_eq!(first.ttl_ms, EARLY_KEY_LIFE.as_millis() as u64);
+            let late = keys.current_at(at(EARLY_KEY_TURN - ms));
+            assert_eq!((late.id, late.key), (first.id, first.key));
+            assert_eq!(late.ttl_ms, EARLY_KEY_TURN.as_millis() as u64 + 1);
+
+            let second = keys.current_at(at(EARLY_KEY_TURN));
+            assert_ne!((second.id, second.key), (first.id, first.key));
+            assert!(knows(&first.id, at(EARLY_KEY_LIFE - ms)) && knows(&second.id, at(EARLY_KEY_LIFE - ms)));
+            assert!(!knows(&first.id, at(EARLY_KEY_LIFE)), "wiped");
+            assert!(knows(&second.id, at(EARLY_KEY_LIFE)), "the one before the third");
+            assert!(!knows(&second.id, at(EARLY_KEY_TURN + EARLY_KEY_LIFE)));
+        }
+    }
+
+    #[test]
+    fn a_hub_nobody_came_to_for_days_keeps_no_old_key() {
+        let start = Moment::at(T0);
+        let keys = EarlyKeys::with(Held::new(start), 8);
+        let old = keys.current_at(start).id;
+        keys.state().turn(after(start, 3 * EARLY_KEY_LIFE, true, true));
+        let state = keys.state();
+        assert!(state.previous.is_none());
+        assert_ne!(state.current.id, old);
+    }
+
+    #[test]
+    fn what_is_shown_of_the_keys_is_nothing() {
+        let keys = EarlyKeys::from_secret([0xab; 8], [0x41; 32], T0);
+        assert_eq!(format!("{keys:?}"), "EarlyKeys { .. }");
     }
 
     #[test]

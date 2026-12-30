@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use pill_link_crypto::{
-    DEFAULT_MAX_MESSAGE, EarlyGuard, HubIdentity, MAX_FRAGMENT_V2, MAX_SEALED, MIN_FRAGMENT, respond_early,
+    DEFAULT_MAX_MESSAGE, EarlyKeys, HubIdentity, MAX_FRAGMENT_V2, MAX_SEALED, MIN_FRAGMENT, respond_early,
     respond_limited, sealed_len,
 };
 use pill_link_protocol::auth::decode_challenge;
@@ -152,13 +152,14 @@ pub struct HubOptions {
     /// Card (download, MCP) requests passed on but not yet accepted; more
     /// are turned away.
     pub card_backlog: usize,
-    /// Takes what a device says in its hello, before the hub has answered
-    /// ([`SecureStream::take_early`]), each hello once. One guard for the
+    /// Reads what a device says in its hello, before the hub has answered
+    /// ([`SecureStream::take_early`]), each hello once. One set of keys for the
     /// hub's key, made as the process starts and shared by every connection
-    /// that takes early data: a new one refuses all of it for its first
-    /// minute or two. `None` (the default): devices are told to say it again
-    /// once the handshake is done.
-    pub early: Option<Arc<EarlyGuard>>,
+    /// that takes early data. The hub hands [`EarlyKeys::current`] to a device
+    /// on a stream of its own, for its next one, and calls
+    /// [`EarlyKeys::turn`] every so often. `None` (the default): devices are
+    /// told to say it again once the handshake is done.
+    pub early: Option<Arc<EarlyKeys>>,
 }
 
 impl Default for HubOptions {
@@ -1220,7 +1221,7 @@ impl PendingStream {
             }
         };
         let answered = match &self.options.early {
-            Some(guard) => respond_early(&self.identity, &hello, self.max_fragment, guard, unix_ms())
+            Some(keys) => respond_early(&self.identity, &hello, self.max_fragment, keys)
                 .map(|done| (done.session, done.reply, done.early)),
             None => respond_limited(&self.identity, &hello, self.max_fragment)
                 .map(|(session, reply)| (session, reply, Vec::new())),

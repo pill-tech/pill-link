@@ -14,7 +14,7 @@ export const CARRIED_PROTOCOL = "pill-link";
 /** Says, on a hub's status and a tunnel's upgrade, that this relay takes carried hellos. */
 export const CARRIES_HEADER = "X-Pill-Relay-Hello";
 /** The largest hello carried: a version 3 one with all its early data. */
-export const MAX_CARRIED_HELLO = 49 + 4096;
+export const MAX_CARRIED_HELLO = 57 + 4096;
 
 const MOST_TEXT = Math.ceil((MAX_CARRIED_HELLO * 4) / 3);
 

@@ -283,7 +283,7 @@ first message, and the device must not send its hello again.
 
 - The name before the dot is `plk2` or `plk3`, the hello's own first four
   bytes in lower case. A version 1 hello is never carried. A hello is at most
-  4,145 bytes.
+  4,153 bytes.
 - `pill-link` in the answer means the hello was passed on, or that the tunnel
   is being refused and closed, as with 4004. With no subprotocol in the
   answer it was not: the device sends it as its first message.
@@ -479,21 +479,21 @@ relay announced frames that large: pill.link's, which holds 8 MiB a stream.
 ### Version 3 (`PLK3`): early data
 
 Version 3 is version 2 with the device's first messages inside its hello, so
-that the hub's answer to them comes with its reply:
+that the hub's answer to them comes with its reply. They are sealed to a
+short-lived key the hub handed the device on an earlier stream:
 
 ```text
 device → hub   HELLO = HEAD ‖ early
-               HEAD  = "PLK3" ‖ 0x01 ‖ e_c ‖ max_fragment (u32) ‖ ts (u64)          (49 bytes)
+               HEAD  = "PLK3" ‖ 0x01 ‖ e_c ‖ max_fragment (u32) ‖ ts (u64) ‖ id    (57 bytes)
 hub → device   REPLY = "PLK3" ‖ 0x02 ‖ e_h ‖ fragment (u32) ‖ taken (u8) ‖ sig     (106 bytes)
 ```
 
-- `H` is the hub's X25519 key: the Montgomery form of `hub_key`,
-  `u = (1 + y) / (1 − y)`. The hub's private half is the scalar its Ed25519
-  key already signs with.
-- `es = X25519(e_c, H)`, and `ee = X25519(e_c, e_h)`. An all-zero result of
+- `K` is the hub's **early key**, an X25519 public key, and `id` its name, 8
+  random bytes (["Early keys"](#early-keys), below).
+- `es = X25519(e_c, K)`, and `ee = X25519(e_c, e_h)`. An all-zero result of
   either is refused.
-- `k = HKDF(salt = SHA-256("pill-link/v3/e2e-early" ‖ hub_key ‖ HEAD), ikm = es,
-  info = "pill-link/v3 early", 32 bytes)`.
+- `k = HKDF(salt = SHA-256("pill-link/v3/e2e-early" ‖ hub_key ‖ K ‖ HEAD),
+  ikm = es, info = "pill-link/v3 early", 32 bytes)`.
 - `early = AES-256-GCM(k, nonce = 0, aad = HEAD, messages)`, at most 4,096
   bytes, where `messages` is 1 to 16 of `len (u32) ‖ message`. The zero nonce
   is safe because `HEAD` holds a fresh `e_c`: a device never seals two hellos
@@ -502,46 +502,78 @@ hub → device   REPLY = "PLK3" ‖ 0x02 ‖ e_h ‖ fragment (u32) ‖ taken (u
 - `taken` is 1 when the hub read the early messages, else 0. The device then
   sends the same messages again, first, as ordinary frames.
 - `th = SHA-256("pill-link/v3/e2e-transcript" ‖ hub_key ‖ SHA-256(HELLO) ‖ e_h ‖ fragment ‖ taken)`
-  and `sig` as before, with `pill-link/v3/e2e-signature`.
-- `c2h`, `h2c` and `session_id` come from `salt = th`, `ikm = ee ‖ es`, with
-  `pill-link/v3 …` labels. Frames are version 2's, their associated data
-  (`"PLK2"`) included.
+  and `sig` as before, with `pill-link/v3/e2e-signature`: the hub proves its
+  long-term key as in every version.
+- `c2h`, `h2c` and `session_id` come from `salt = th` and `ikm = ee ‖ es` when
+  `taken` is 1, or `ikm = ee` when it is 0, with `pill-link/v3 …` labels. Frames
+  are version 2's, their associated data (`"PLK2"`) included.
+
+**A hub never refuses a device over its early data's key.** When it does not
+have the key `id` names, it cannot open `early`, answers `taken = 0`, and the
+handshake is done without it. When it does have the key, `early` must open:
+one that does not was changed on its way, and is refused as malformed.
 
 To a version 3 hello only a version 3 reply is an answer. A hub that does not
 know it refuses it as malformed (4000, "handshake failed"), and the device
-opens another stream with a `PLK2` hello. A device should offer version 3 only
-to a hub known to take it. Pill's says so in its `welcome`.
+opens another stream with a `PLK2` hello. A device that has no key of the hub's
+says `PLK2` to begin with.
 
-**Early data is weaker than everything after it.**
+#### Early keys
 
-- *It can be played again.* The relay, or anyone who recorded it, can send the
-  same hello again. So a hub reads early data only when all of these hold, and
-  otherwise answers `taken = 0`:
-  - `ts` is within 60 s of the hub's clock, which for this never goes back;
-  - it has not read a hello with this `e_c` and `ts` before. It remembers each
-    one it read until `ts` is more than 60 s old, and refuses all early data
-    rather than forget one while its memory is full;
-  - `ts` is more than 60 s after the hub's process started: an earlier process
-    may have read it, and what that remembered is gone.
+A hub that takes early data makes a key as its process starts and a new one
+every 12 hours. It keeps the one before for 12 hours more, so it reads what was
+sealed to a key for 24 hours from when it made it, and then wipes the secret. By
+either of the machine's clocks: one that is set back, or that stands still while
+the machine sleeps, keeps no key longer.
 
-  Two processes that hold one hub key at once (an upgrade, for a moment) do not
-  share that memory, so a relay could have each read one hello once. **A hub
-  must therefore act on nothing in early data that may not happen twice**: Pill's
-  hub takes a hello and reads there, never a command, and closes the stream on
-  anything else. Whoever plays a hello again learns nothing from the answer,
-  which is sealed to a key only the device holds.
-- *It has no forward secrecy.* It is sealed to the hub's long-term key. Someone
-  who steals that key later can read the early data of streams they recorded,
-  a device's token in it included. What follows the handshake also needs `ee`,
-  and stays as secret as in version 2. A device that cannot accept this does
-  not send any.
+- **The secrets are only ever in the memory of that process.** They are written
+  nowhere and handed to nobody. A hub that starts again has new ones.
+- **The public half goes to a device inside a stream**, with its `id` and how
+  much longer the hub will read what is sealed to it. How is the hub's and the
+  device's own affair: Pill's hub says it in its `welcome` (`relay_early_key`).
+  A device must take it only from a stream on which this hub proved its
+  long-term key, and use it only for that hub. It should let it go when its time
+  is up by the device's own clock.
+- **A key that turns ends no stream.** No open stream depends on one, and none
+  is told of the next. A device whose key is gone spends one more round trip on
+  its next dial and learns the new one there.
+
+#### What early data is good for
+
+It is weaker than what follows the handshake, in two ways.
+
+- *It can be played again*, by the relay or anyone who recorded it, while the
+  key lives. So a hub reads early data only when `ts` is within 60 s of its
+  clock, which for this never goes back, and it has not read a hello with this
+  `e_c` and `ts` before. It remembers each one it read until `ts` is more than
+  60 s old, and reads none rather than forget one while its memory is full.
+  Otherwise it answers `taken = 0`.
+
+  Each hello is read once at most, by the one process that made its key. A hub
+  that started again does not have the key, whatever its clock says now, and nor
+  do two processes that hold one hub key for a moment (an upgrade) have each
+  other's. Only a copy of a running hub's memory (a snapshot of its machine,
+  started twice) could read one again. **A hub must still act on nothing in early
+  data that may not happen twice**: Pill's hub takes a hello and reads there,
+  never a command, and closes the stream on anything else. Whoever plays a hello
+  again learns nothing from the answer, which is sealed to a key only the device
+  holds.
+- *Its forward secrecy comes a day late.* Until the hub wipes `K`'s secret,
+  someone who takes it out of the running hub's memory can read early data
+  sealed to it, a device's token included. After that nobody can. **The hub's
+  long-term key opens none of it**, then or later, and neither key opens what
+  follows the handshake, which also needs `ee`.
+
+A device whose early data is refused again and again under one key should stop
+sending any until the hub hands it another: its clock is most likely wrong.
 
 ### What the relay sees
 
 The two ephemeral public keys, the signature, the `hub_id`, the fragment
-size a version 2 or 3 stream agreed, whether early data was read and the
-device's clock in a version 3 hello, and the sizes and timing of frames.
-Nothing else.
+size a version 2 or 3 stream agreed, in a version 3 hello the device's clock and
+the `id` of the early key it was given (one for all of a hub's devices at a
+time), whether early data was read, and the sizes and timing of frames. Nothing
+else.
 
 ## Cards (`/c/{hub_id}/{token}`)
 
@@ -1369,8 +1401,10 @@ network):**
   either ephemeral key, or routes the device to a different hub, fails the
   handshake.
 - *Forward secrecy*: ephemeral keys per stream. Stealing the hub's long-term
-  key later does not open recorded streams, but for what a
-  [version 3](#version-3-plk3-early-data) hello says early. It does let the thief pose as
+  key later does not open recorded streams, what a
+  [version 3](#version-3-plk3-early-data) hello says early included. That part
+  alone is open, for the day its [early key](#early-keys) lives, to someone who
+  takes that key out of the running hub's memory. It does let the thief pose as
   the hub from then on, so keep it like any server key.
 - *Hub registration*: only the holder of a hub's private key can register
   as that `hub_id`; challenges are single-use and time-bounded, and the

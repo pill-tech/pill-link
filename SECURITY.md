@@ -25,7 +25,11 @@ The relay is treated as **hostile**. A compromised relay, or whoever runs one, c
 - change, drop, replay or reorder a message without detection;
 - pose as a hub, register as its `hub_id`, or route a screen to another hub unnoticed (screens
   check the hub's key from their pairing link);
-- open recorded traffic later (every stream has its own ephemeral keys).
+- open recorded traffic later (every stream has its own ephemeral keys). What a device says early, in
+  its hello, is sealed to a short-lived key instead, which the hub holds in memory alone, hands out for
+  12 hours and wipes 12 hours later. Stealing the hub's long-term key opens none of it; reading the
+  memory of the running hub does, for that long
+  ([early keys](docs/protocol.md#early-keys)).
 
 It can refuse or delay service, and it sees metadata: which hub ids are online, when screens
 connect and from which addresses, and how much data moves. The full analysis is in
