@@ -125,6 +125,7 @@ test("runs on several boxes are one side, as wide as all their rounds", () => {
   assert.match(compare(before, run(6, 7)), /\| yes \|/);
   assert.throws(() => pool([run(1, 2), run(1, 2, { commit: "1111111" })]), /different code/);
   assert.throws(() => pool([run(1, 2, { pill_link_commit: "2222222" }), run(1, 2, { pill_link_commit: "3333333" })]), /different code/, "the same hub behind another relay");
+  assert.throws(() => pool([run(1, 2, { pill_link_commit: null, vendored_pill_link: "2222222/a" }), run(1, 2, { pill_link_commit: null, vendored_pill_link: "2222222/b" })]), /different code/, "another vendored copy, behind a relay nobody named");
   assert.throws(() => pool([run(1, 2), run(1, 2, { scale: "quick" })]), /different machines/);
   assert.throws(() => pool([run(1, 2), run(1, 2, { cells: [] })]), /measured different things/);
   assert.throws(() => pool([run(1, 2), run(1, 2, { network: { rate_mbps: 50 } })]), /--rate-mbps/);
@@ -148,5 +149,9 @@ test("the self-hosted relay is named by the copy it is built from, not by the Cl
   const both = { pill_link_commit: "2222222bb", vendored_pill_link: "3333333/444444444444" };
   assert.match(markdown(run(both)), /Cloudflare relay: pill-link `2222222bb` · hub and self-hosted relay: vendor\/pill-link `3333333\/444444444444`/);
   assert.match(compare(run({ pill_link_commit: "2222222bb" }), run(both)), /^1111111 \(Cloudflare relay: pill-link 2222222; hub and self-hosted relay: vendor\/pill-link of 1111111\) → 1111111 \(.*vendor\/pill-link 3333333\/444444444444\)\./);
+  const unnamed = { ...both, pill_link_commit: null };
+  assert.match(markdown(run(unnamed)), /Cloudflare relay: pill-link `unknown` · hub and self-hosted relay: vendor\/pill-link `3333333\/444444444444`/);
+  assert.match(compare(run(unnamed), run(both)), /^1111111 \(Cloudflare relay: pill-link unknown; hub and self-hosted relay: vendor\/pill-link 3333333\/444444444444\) → 1111111 \(Cloudflare relay: pill-link 2222222;/);
   assert.match(compare(run(), run()), /^1111111 → 1111111\./, "a relay's own run is its own commit");
+  assert.doesNotMatch(markdown(run()), /Cloudflare relay/);
 });

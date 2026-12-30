@@ -69,7 +69,7 @@ export function markdown(report) {
   const out = [
     `# ${report.title}`,
     "",
-    `Commit \`${report.commit ?? "unknown"}\`${report.pill_link_commit ? ` · Cloudflare relay: pill-link \`${report.pill_link_commit}\`` : ""}${vendor ? ` · hub and self-hosted relay: vendor/pill-link \`${vendor}\`` : ""} · ${report.started} · ${report.scale} · ${host.cpus} × ${host.cpu} · ${host.memory_gib} GiB · node ${host.node}`,
+    `Commit \`${report.commit ?? "unknown"}\`${report.pill_link_commit || vendor ? ` · Cloudflare relay: pill-link \`${report.pill_link_commit ?? "unknown"}\`` : ""}${vendor ? ` · hub and self-hosted relay: vendor/pill-link \`${vendor}\`` : ""} · ${report.started} · ${report.scale} · ${host.cpus} × ${host.cpu} · ${host.memory_gib} GiB · node ${host.node}`,
     "",
     "RTT is device to hub and back, half on each leg. What each number means: [README](../README.md).",
     ...(report.rounds > 1 ? ["", `Each number is the middle one of ${report.rounds} rounds; a range is the lowest and highest round.`] : []),
@@ -92,10 +92,11 @@ const numbers = (report) => new Map(report.cells.flatMap((c) => c.metrics.map((m
 const short = (commit) => (commit ?? "unknown").slice(0, 7);
 /**
  * The code a run measured: its commit, and where the relays are another repository's, theirs. The Cloudflare one is a
- * checkout's; the self-hosted one, and the hub's own end of either, are the copy in vendor/pill-link.
+ * checkout's, and unknown where that came without its .git and nobody said; the self-hosted one, and the hub's own end of
+ * either, are the copy in vendor/pill-link.
  */
 const code = (r) =>
-  r.pill_link_commit ? `${short(r.commit)} (Cloudflare relay: pill-link ${short(r.pill_link_commit)}; hub and self-hosted relay: vendor/pill-link ${r.vendored_pill_link ?? `of ${short(r.commit)}`})` : short(r.commit);
+  r.pill_link_commit || r.vendored_pill_link ? `${short(r.commit)} (Cloudflare relay: pill-link ${short(r.pill_link_commit)}; hub and self-hosted relay: vendor/pill-link ${r.vendored_pill_link ?? `of ${short(r.commit)}`})` : short(r.commit);
 /** What a run was told of the network, which its numbers follow and its metrics' names do not say. */
 const NETWORK = { html_delay_ms: "--html-delay-ms", rate_mbps: "--rate-mbps" };
 const unlike = (a, b) => Object.entries(NETWORK).filter(([key]) => (a.network?.[key] ?? 0) !== (b.network?.[key] ?? 0));

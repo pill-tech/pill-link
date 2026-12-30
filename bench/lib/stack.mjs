@@ -26,8 +26,9 @@ function freePort() {
 }
 
 /**
- * A child process whose stdout is JSON lines. Only `stop()` is sure to end it: the harness's own processes and the bench
- * hub also end when their stdin does, but the self-hosted relay does not read its own, and outlives a harness that dies.
+ * A child process whose stdout is JSON lines. Only `stop()` is sure to end it. When the harness dies without it, the
+ * proxy and workerd's host end with their stdin, and the bench hub, which does not read its own, once it loses its relay.
+ * The self-hosted relay does not read its own either and stays up, and with no proxy between (0 ms) so does its hub.
  */
 class Child {
   constructor(name, command, args, env = {}) {
