@@ -1,0 +1,26 @@
+# The benchmark's hub (../README.md). A workspace of its own, so nothing here is part of pill-link's build, lints,
+# lockfile or release; its dependencies are pinned by the Cargo.lock beside it, taken from pill-link's own.
+[workspace]
+
+[package]
+name = "pill-link-bench-hub"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[dependencies]
+pill-link-client = { path = "../../crates/client" }
+pill-link-crypto = { path = "../../crates/crypto" }
+bytes = "1.10"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+tokio = { version = "1.47", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+# As pill-link's own release build, but for the panic strategy: a bug here should say where it was.
+[profile.release]
+lto = "thin"
+codegen-units = 1
