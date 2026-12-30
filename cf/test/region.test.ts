@@ -1397,7 +1397,7 @@ test("status and cards go the same way; only the status names the region, where 
   const status = await w.ask(`/v1/hub/${id}/status?r=weur`);
   assert.deepEqual(await status.json(), { online: true });
   assert.equal(status.headers.get(REGION_HEADER), "me");
-  assert.equal(status.headers.get("access-control-expose-headers"), REGION_HEADER);
+  assert.equal(status.headers.get("access-control-expose-headers"), `X-Pill-Relay-Hello, ${REGION_HEADER}`);
   // A stale region is asked first: the hub still gets the card once, whole.
   const pending = w.ask(`/c/${id}/Q2FyZHNBcmVQdWJsaWNMaW5r/action?r=weur`, { method: "POST", body: "{}" });
   await settle();

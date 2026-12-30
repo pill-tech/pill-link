@@ -381,3 +381,48 @@ test("an IPv4-mapped IPv6 address shares its IPv4 address's 32", async (t) => {
   assert.deepEqual((await open("203.0.113.9")).closed, { code: LIMIT, reason: ADDRESS_FULL });
   assertOpen(await open("::ffff:203.0.113.10"), "the next IPv4 address");
 });
+
+// ------------------------------------------------------------ a hello carried in the upgrade (src/upgrade.ts)
+
+const HELLO = new Uint8Array(41).fill(9);
+HELLO.set(new TextEncoder().encode("PLK2"));
+const CARRY = `pill-link, plk2.${Buffer.from(HELLO).toString("base64url")}`;
+const tunnel = (offer?: string) =>
+  new Request("http://relay.test/v1/tunnel/hub", {
+    headers: { Upgrade: "websocket", "CF-Connecting-IP": "203.0.113.9", ...(offer ? { "Sec-WebSocket-Protocol": offer } : {}) },
+  });
+
+test("a carried hello goes to the hub with the stream's opening, and costs it credit as a message does", async (t) => {
+  const { relay, hub, sockets } = setup(t);
+  const answer = await relay.fetch(tunnel(CARRY));
+  assert.equal(answer.status, 101);
+  assert.equal(answer.headers.get("Sec-WebSocket-Protocol"), "pill-link");
+  assert.equal(answer.headers.get("X-Pill-Relay-Hello"), "1");
+  const [open, data, ...rest] = hub.frames();
+  assert.ok(open?.kind === "open" && data?.kind === "data");
+  assert.equal(data.stream, open.stream);
+  assert.deepEqual(new Uint8Array(data.payload), HELLO);
+  assert.equal(rest.length, 0);
+
+  // The same hello as another tunnel's first message costs the same.
+  const none = await relay.fetch(tunnel());
+  assert.equal(none.headers.get("Sec-WebSocket-Protocol"), null);
+  assert.equal(none.headers.get("X-Pill-Relay-Hello"), "1");
+  assert.deepEqual(hub.frames().slice(2).map((f) => f.kind), ["open"]);
+  await relay.webSocketMessage(sockets[2]!, HELLO.slice().buffer);
+  const credit = sockets.slice(1).map((ws) => (ws.deserializeAttachment() as { cr: number }).cr);
+  assert.equal(credit[0], credit[1]);
+  const later = hub.frames()[3];
+  assert.ok(later?.kind === "data");
+  assert.deepEqual(new Uint8Array(later.payload), HELLO);
+});
+
+test("a tunnel refused answers the subprotocol too, or a browser would never read why", async (t) => {
+  const { relay, hub, openMany } = setup(t, 2);
+  await openMany("203.0.113.9", 2);
+  const before = hub.frames().length;
+  const answer = await relay.fetch(tunnel(CARRY));
+  assert.deepEqual(lastServer?.closed, { code: LIMIT, reason: HUB_FULL });
+  assert.equal(answer.headers.get("Sec-WebSocket-Protocol"), "pill-link");
+  assert.equal(hub.frames().length, before, "its hello went nowhere");
+});

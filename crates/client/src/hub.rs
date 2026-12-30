@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use pill_link_crypto::{
-    DEFAULT_MAX_MESSAGE, HubIdentity, MAX_FRAGMENT_V2, MAX_SEALED, MIN_FRAGMENT, respond_limited, sealed_len,
+    DEFAULT_MAX_MESSAGE, EarlyGuard, HubIdentity, MAX_FRAGMENT_V2, MAX_SEALED, MIN_FRAGMENT, respond_early,
+    respond_limited, sealed_len,
 };
 use pill_link_protocol::auth::decode_challenge;
 use pill_link_protocol::card::{CARDS_QUERY, CardRequestHead};
@@ -151,6 +152,13 @@ pub struct HubOptions {
     /// Card (download, MCP) requests passed on but not yet accepted; more
     /// are turned away.
     pub card_backlog: usize,
+    /// Takes what a device says in its hello, before the hub has answered
+    /// ([`SecureStream::take_early`]), each hello once. One guard for the
+    /// hub's key, made as the process starts and shared by every connection
+    /// that takes early data: a new one refuses all of it for its first
+    /// minute or two. `None` (the default): devices are told to say it again
+    /// once the handshake is done.
+    pub early: Option<Arc<EarlyGuard>>,
 }
 
 impl Default for HubOptions {
@@ -170,6 +178,7 @@ impl Default for HubOptions {
             downloads: false,
             mcp: false,
             card_backlog: 64,
+            early: None,
         }
     }
 }
@@ -1210,7 +1219,13 @@ impl PendingStream {
                 });
             }
         };
-        let (session, reply) = match respond_limited(&self.identity, &hello, self.max_fragment) {
+        let answered = match &self.options.early {
+            Some(guard) => respond_early(&self.identity, &hello, self.max_fragment, guard, unix_ms())
+                .map(|done| (done.session, done.reply, done.early)),
+            None => respond_limited(&self.identity, &hello, self.max_fragment)
+                .map(|(session, reply)| (session, reply, Vec::new())),
+        };
+        let (session, reply, early) = match answered {
             Ok(done) => done,
             Err(err) => {
                 self.tx.close(close::PROTOCOL, "handshake failed").await;
@@ -1218,7 +1233,7 @@ impl PendingStream {
             }
         };
         self.tx.send(reply).await?;
-        Ok(SecureStream::new(session, self.tx, self.rx, self.options.max_message))
+        Ok(SecureStream::new(session, self.tx, self.rx, self.options.max_message).with_early(early))
     }
 
     /// Turns the stream away without answering.

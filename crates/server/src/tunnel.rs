@@ -9,12 +9,13 @@ use std::time::{Duration, Instant};
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use pill_link_protocol::frame::data_cost;
+use pill_link_protocol::upgrade::{CARRIED_PROTOCOL, CARRIES_HEADER, Carried, read_carried};
 use pill_link_protocol::{Frame, HubId, close};
 use tokio::sync::{Semaphore, mpsc, watch};
 
@@ -55,6 +56,13 @@ pub(crate) async fn tunnel(
         )
             .into_response();
     }
+    // A value that is not text is no subprotocol, nor a hello.
+    let offered = headers.get_all(header::SEC_WEBSOCKET_PROTOCOL);
+    let hello = match read_carried(offered.iter().map(|v| v.to_str().unwrap_or_default())) {
+        Carried::Nothing => None,
+        Carried::Hello(hello) => Some(Bytes::from(hello)),
+        Carried::Malformed => return (StatusCode::BAD_REQUEST, "bad hello").into_response(),
+    };
     if relay.shutting_down() {
         return (StatusCode::SERVICE_UNAVAILABLE, "shutting down").into_response();
     }
@@ -73,10 +81,17 @@ pub(crate) async fn tunnel(
     // (see `is_oversized`). So a device socket never buffers more than one
     // frame however many there are.
     let max = relay.config.max_frame as usize;
-    tune(ws, relay.config.max_frame as usize, 0)
+    let mut ws = tune(ws, relay.config.max_frame as usize, 0)
         .max_message_size(max)
-        .max_frame_size(max)
-        .on_upgrade(move |socket| run(relay, hub_id, ip, socket, ip_guard, tunnel_guard))
+        .max_frame_size(max);
+    if hello.is_some() {
+        ws = ws.protocols([CARRIED_PROTOCOL]);
+    }
+    let mut response = ws.on_upgrade(move |socket| run(relay, hub_id, ip, socket, hello, ip_guard, tunnel_guard));
+    response
+        .headers_mut()
+        .insert(CARRIES_HEADER, HeaderValue::from_static("1"));
+    response
 }
 
 fn close_message(code: u16, reason: &str) -> Message {
@@ -91,6 +106,7 @@ async fn run(
     hub_id: HubId,
     ip: IpAddr,
     socket: WebSocket,
+    hello: Option<Bytes>,
     _ip_guard: ConcurrencyGuard,
     _tunnel: TunnelGuard,
 ) {
@@ -159,7 +175,7 @@ async fn run(
         activity,
     };
     let ended = tokio::select! {
-        end = tunnel.read_loop(&mut stream) => Ok(end),
+        end = tunnel.read_loop(&mut stream, hello) => Ok(end),
         written = &mut writer => Err(written.unwrap_or(WriteEnd::Gone)),
     };
     match ended {
@@ -261,9 +277,16 @@ impl Tunnel<'_> {
         quiet > u64::try_from(self.relay.config.idle_timeout.as_millis()).unwrap_or(u64::MAX)
     }
 
-    async fn read_loop(&self, stream: &mut SplitStream<WebSocket>) -> ReadEnd {
+    /// `hello`: a first frame that came with the upgrade.
+    async fn read_loop(&self, stream: &mut SplitStream<WebSocket>, hello: Option<Bytes>) -> ReadEnd {
         let config = &self.relay.config;
         let mut shutdown = self.relay.shutdown_signal();
+        // Never over max_frame: no relay announces less than 17 KiB.
+        if let Some(hello) = hello
+            && !self.forward(hello, &mut shutdown).await
+        {
+            return ReadEnd::Closing;
+        }
         let mut idle_check = tokio::time::interval((config.idle_timeout / 4).max(Duration::from_millis(50)));
         idle_check.tick().await;
         let mut pings = PingBudget::new(PING_BURST, PING_EVERY);

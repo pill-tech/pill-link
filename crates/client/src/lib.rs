@@ -70,7 +70,7 @@ pub use push::{PUSH_TIMEOUT, PushReply, PushSigner, post_push, send_push};
 pub use stream::{SecureReceiver, SecureSender, SecureStream};
 pub use url::{hub_connect_url, tunnel_url};
 
-pub use pill_link_crypto::HubIdentity;
+pub use pill_link_crypto::{EarlyGuard, HubIdentity};
 pub use pill_link_protocol::card::{CARD_AUTH_HEADER, CARD_PRIVATE_HEADER, CardRequestHead, CardResponseHead};
 pub use pill_link_protocol::{
     HubId, HubKey, Limits, PushEnvironment, PushParams, PushPriority, PushProvider, PushSendRequest, PushSendResponse,

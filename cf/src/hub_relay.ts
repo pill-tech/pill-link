@@ -126,6 +126,7 @@ import {
   sendable,
 } from "./frame.ts";
 import { canonicalStub, objectStub, regionalObject } from "./locate.ts";
+import { carriedHello, CARRIED_PROTOCOL, CARRIES_HEADER } from "./upgrade.ts";
 import { isValidRegion, OFFLINE_HEADER, type Region, REGION_HEADER } from "./region.ts";
 import {
   COUNTRY_HEADER,
@@ -1125,7 +1126,13 @@ export class HubRelay extends DurableObject<Env> {
   }
 
   private async tunnel(request: Request): Promise<Response> {
+    const carried = carriedHello(request);
+    // The Worker refuses these: one here all the same is never taken for a tunnel with no hello.
+    if (carried === "malformed") return new Response("bad hello\n", { status: 400 });
     const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
+    // A browser that offered subprotocols fails the WebSocket unless one is answered, so a refusal answers it too: the
+    // device then reads why.
+    const headers: Record<string, string> = { [CARRIES_HEADER]: "1", ...(carried ? { "Sec-WebSocket-Protocol": CARRIED_PROTOCOL } : {}) };
     const refuse = (code: number, reason: string): Response => {
       // Accepted and closed at once, so browsers can read the reason. Not
       // hibernatable: such a socket lives for one close handshake, and the
@@ -1134,7 +1141,7 @@ export class HubRelay extends DurableObject<Env> {
       // Cloudflare's edge).
       server.accept();
       safeClose(server, code, reason);
-      return new Response(null, { status: 101, webSocket: client });
+      return new Response(null, { status: 101, webSocket: client, headers });
     };
     const hub = this.hub();
     if (!hub) return noHub(refuse(CODE.HUB_OFFLINE, "hub offline"));
@@ -1186,7 +1193,12 @@ export class HubRelay extends DurableObject<Env> {
     // A hub that went quiet may be gone without a close: ask it. The Ping goes now; the device's upgrade never waits
     // for the alarm behind it to reach storage.
     this.untilDone(this.probeIfQuiet(hub.ws, hubAtt));
-    return new Response(null, { status: 101, webSocket: client });
+    // Its hello came with the upgrade: on to the hub now, as the first message it would otherwise be a round trip later.
+    if (carried) {
+      this.onDeviceMessage(server, devAtt, carried.slice().buffer);
+      this.flushIfIdle();
+    }
+    return new Response(null, { status: 101, webSocket: client, headers });
   }
 
   /** The next free stream id, tunnels' and cards' alike, saved on the hub's attachment. */

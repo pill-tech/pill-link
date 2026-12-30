@@ -21,6 +21,7 @@
 //! - [`origin`]: a relay's canonical origin, which a hub's proof is bound to.
 //! - [`push`]: a hub's signed request to wake a device through APNs or FCM
 //!   (`POST /v1/push/send`), carrying only an end-to-end encrypted envelope.
+//! - [`upgrade`]: a device's hello carried in its tunnel's WebSocket upgrade.
 //!
 //! The end-to-end encryption that keeps the relay blind lives in
 //! `pill-link-crypto`; the relay only ever moves the opaque bytes it makes.
@@ -37,6 +38,7 @@ pub mod ids;
 pub mod mcp;
 pub mod origin;
 pub mod push;
+pub mod upgrade;
 
 pub use auth::{AuthError, AuthPolicy, Challenge, HubAuth};
 pub use control::{HubMessage, Limits, RelayMessage, WelcomeExtras};

@@ -247,12 +247,36 @@ impl Opener {
     }
 }
 
+/// Version 3's early data has a key of its own, used for one frame, so its
+/// nonce is zero. `head` is the hello ahead of it.
+pub(crate) fn seal_early(key: &[u8; 32], head: &[u8], packed: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    Cipher::new(EARLY_SUITE, key)
+        .encrypt(&nonce(0), packed, head)
+        .map_err(|_| CryptoError::TooLarge)
+}
+
+/// Opens what [`seal_early`] sealed.
+pub(crate) fn open_early(
+    key: &[u8; 32],
+    head: &[u8],
+    sealed: &[u8],
+) -> Result<zeroize::Zeroizing<Vec<u8>>, CryptoError> {
+    Cipher::new(EARLY_SUITE, key)
+        .decrypt(&nonce(0), sealed, head)
+        .map(zeroize::Zeroizing::new)
+        .map_err(|_| CryptoError::Decrypt)
+}
+
+/// Early data's cipher, version 2's. Its size is bounded by the handshake.
+const EARLY_SUITE: Suite = Suite::V2 { fragment: MAX_FRAGMENT };
+
 /// Both directions of an end-to-end session.
 pub struct Session {
     sealer: Sealer,
     opener: Opener,
     session_id: [u8; 16],
     suite: Suite,
+    early_taken: bool,
 }
 
 impl Session {
@@ -266,7 +290,20 @@ impl Session {
             opener: Opener::new(suite, recv_key),
             session_id,
             suite,
+            early_taken: false,
         }
+    }
+
+    pub(crate) fn with_early_taken(mut self, taken: bool) -> Self {
+        self.early_taken = taken;
+        self
+    }
+
+    /// Whether the hub read what the device's hello said early
+    /// ([`Initiator::new_v3`](crate::Initiator::new_v3)). If not, the device
+    /// has it to send again.
+    pub fn early_taken(&self) -> bool {
+        self.early_taken
     }
 
     /// The version this session speaks.

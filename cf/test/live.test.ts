@@ -882,3 +882,33 @@ test("an open tunnel survives a long quiet spell: data both ways and credit afte
   device.ws.close(1000);
   hub.ws.close(1000);
 });
+
+test("a hello carried in the upgrade reaches the hub with its stream, through workerd", live, async () => {
+  const keys = await newHubKeys();
+  const { hub } = await rawHub(relay, keys);
+  const hello = new Uint8Array(41).fill(7);
+  hello.set(new TextEncoder().encode("PLK2"));
+  const offer = ["pill-link", `plk2.${Buffer.from(hello).toString("base64url")}`];
+  const device = new WebSocket(`${wsBase(relay)}/v1/tunnel/${keys.hubId}`, offer);
+  await new Promise((resolve, reject) => {
+    device.addEventListener("open", resolve, { once: true });
+    device.addEventListener("error", () => reject(new Error("the upgrade failed")), { once: true });
+  });
+  assert.equal(device.protocol, "pill-link");
+  const open = await hub.nextFrame();
+  const data = await hub.nextFrame();
+  assert.ok(open?.kind === "open" && data?.kind === "data");
+  assert.equal(data.stream, open.stream);
+  assert.deepEqual(new Uint8Array(data.payload), hello);
+  device.close();
+
+  // With no hub there, why is read all the same.
+  const nobody = new WebSocket(`${wsBase(relay)}/v1/tunnel/${(await newHubKeys()).hubId}`, offer);
+  const closed = await new Promise<CloseEvent>((resolve) => nobody.addEventListener("close", resolve, { once: true }));
+  assert.equal(closed.code, 4004);
+  const status = await fetch(`${relay}/v1/hub/${keys.hubId}/status`);
+  assert.equal(status.headers.get("x-pill-relay-hello"), "1");
+  assert.match(status.headers.get("access-control-expose-headers") ?? "", /X-Pill-Relay-Hello/i);
+  await status.arrayBuffer();
+  hub.ws.close();
+});

@@ -11,6 +11,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use pill_link_protocol::HubId;
+use pill_link_protocol::upgrade::CARRIES_HEADER;
 use serde_json::json;
 use subtle::ConstantTimeEq;
 
@@ -78,6 +79,15 @@ pub(crate) async fn status(
     response
         .headers_mut()
         .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    // A browser reads no header of a WebSocket upgrade: here is where a web
+    // client learns that this relay takes a hello in one.
+    response
+        .headers_mut()
+        .insert(CARRIES_HEADER, HeaderValue::from_static("1"));
+    response.headers_mut().insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static(CARRIES_HEADER),
+    );
     no_store(response)
 }
 

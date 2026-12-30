@@ -5,14 +5,20 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
-use pill_link_crypto::{DEFAULT_MAX_MESSAGE, Initiator, MAX_SEALED};
-use pill_link_protocol::{HubKey, close};
+use pill_link_crypto::{DEFAULT_MAX_MESSAGE, Initiator, MAX_SEALED, MIN_FRAGMENT};
+use pill_link_protocol::upgrade::carry;
+use pill_link_protocol::{HubKey, close, unix_ms};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::error::ProtocolError;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::http::header::SEC_WEBSOCKET_PROTOCOL;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::stream::SecureStream;
 use crate::transport::{DeviceOut, DeviceTx, FrameRx, FrameTx, Incoming, Leave};
@@ -54,6 +60,20 @@ pub struct DeviceOptions {
     pub handshake_timeout: Duration,
     /// The largest message taken from the hub.
     pub max_message: usize,
+    /// Messages to say in the hello itself, so that the hub's first answer
+    /// comes with its handshake. For a hub known to speak version 3 of the
+    /// handshake: an older one refuses the hello. They reach the hub once,
+    /// ahead of all that is sent on the stream; one that does not read them
+    /// there is sent them again. They have no forward secrecy, and a relay may
+    /// play them again: say nothing here that must not happen twice.
+    pub early: Vec<Vec<u8>>,
+    /// This device's clock when it dials (Unix time, in milliseconds), which a
+    /// hub holds `early` to. `None`: the system's.
+    pub now_ms: Option<u64>,
+    /// Sends the hello in the WebSocket upgrade, a round trip sooner. A relay
+    /// that does not take it there is dialed again without. Not for a version
+    /// 1 hello (no `early`), which is never carried.
+    pub carry_hello: bool,
 }
 
 impl Default for DeviceOptions {
@@ -61,6 +81,9 @@ impl Default for DeviceOptions {
         Self {
             handshake_timeout: Duration::from_secs(15),
             max_message: DEFAULT_MAX_MESSAGE,
+            early: Vec::new(),
+            now_ms: None,
+            carry_hello: false,
         }
     }
 }
@@ -89,23 +112,24 @@ pub async fn connect_device_url(
     options: DeviceOptions,
 ) -> Result<SecureStream, ClientError> {
     tls_init();
-    let config = socket_config(MAX_SEALED + 1024);
-    let (ws, _) = tokio::time::timeout(
-        options.handshake_timeout,
-        tokio_tungstenite::connect_async_with_config(url, Some(config), true),
-    )
-    .await
-    .map_err(|_| ClientError::Timeout("connecting to the relay"))??;
-    let (out_tx, mut in_rx) = pump(ws, "the relay");
-
-    let initiator = Initiator::new(*hub_key);
-    out_tx
-        .send(initiator.hello().into())
+    let initiator = if options.early.is_empty() {
+        Initiator::new(*hub_key)
+    } else {
+        let early: Vec<&[u8]> = options.early.iter().map(Vec::as_slice).collect();
+        Initiator::new_v3(*hub_key, MIN_FRAGMENT, options.now_ms.unwrap_or_else(unix_ms), &early)?
+    };
+    let hello = initiator.hello();
+    let offer = options.carry_hello.then(|| carry(&hello)).flatten();
+    let (ws, carried) = tokio::time::timeout(options.handshake_timeout, open(url, offer))
         .await
-        .map_err(|_| ClientError::Closed {
+        .map_err(|_| ClientError::Timeout("connecting to the relay"))??;
+    let (out_tx, mut in_rx) = pump(ws, "the relay");
+    if !carried {
+        out_tx.send(hello.into()).await.map_err(|_| ClientError::Closed {
             code: 1006,
             reason: "connection lost".into(),
         })?;
+    }
     let reply = tokio::time::timeout(options.handshake_timeout, in_rx.recv())
         .await
         .map_err(|_| ClientError::Timeout("waiting for the hub's handshake"))?;
@@ -125,12 +149,37 @@ pub async fn connect_device_url(
             });
         }
     };
-    Ok(SecureStream::new(
+    let mut stream = SecureStream::new(
         session,
         FrameTx::Device(out_tx),
         FrameRx::Device(in_rx),
         options.max_message,
-    ))
+    );
+    if !stream.early_taken() {
+        for message in &options.early {
+            stream.send(message).await?;
+        }
+    }
+    Ok(stream)
+}
+
+/// Opens the WebSocket at `url`, `offer`ing its subprotocols if any are given,
+/// and says whether the relay took the hello in them.
+async fn open(url: &str, offer: Option<String>) -> Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, bool), WsError> {
+    let config = Some(socket_config(MAX_SEALED + 1024));
+    if let Some(offer) = offer.and_then(|offer| HeaderValue::from_str(&offer).ok()) {
+        let mut request = url.into_client_request()?;
+        request.headers_mut().insert(SEC_WEBSOCKET_PROTOCOL, offer);
+        match tokio_tungstenite::connect_async_with_config(request, config, true).await {
+            Ok((ws, _)) => return Ok((ws, true)),
+            // A relay that knows nothing of it answers the upgrade and names
+            // no subprotocol.
+            Err(WsError::Protocol(ProtocolError::SecWebSocketSubProtocolError(_))) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    let (ws, _) = tokio_tungstenite::connect_async_with_config(url, config, true).await?;
+    Ok((ws, false))
 }
 
 /// Moves sealed frames over a WebSocket, in two tasks: what is sent to

@@ -129,3 +129,15 @@ test("wrangler.toml binds PAIR_LIMITER at 60 a minute, in a namespace of its own
   assert.equal(new Set(namespaces).size, namespaces.length, `namespace ids are unique: ${namespaces.join(", ")}`);
   assert.ok(limiters.length >= 4);
 });
+
+test("a tunnel whose carried hello is not one is refused before anything is spent or asked", async () => {
+  const tunnels = limiter(true);
+  // No HUB_RELAY: asking a hub's object would throw.
+  const env = { PILL_LINK_PUBLIC_URL: "https://pill.link", TUNNEL_LIMITER: tunnels };
+  for (const offer of ["pill-link", "pill-link, plk2.!", "pill-link, chat"]) {
+    const headers = { Upgrade: "websocket", "Sec-WebSocket-Protocol": offer };
+    const answer = await worker.fetch(new Request(`https://pill.link/v1/tunnel/${HUB_ID}`, { headers }), env, ctx);
+    assert.equal(answer.status, 400, offer);
+  }
+  assert.deepEqual(tunnels.keys, []);
+});

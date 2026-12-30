@@ -13,6 +13,8 @@ pub struct SecureStream {
     sender: SecureSender,
     receiver: SecureReceiver,
     session_id: [u8; 16],
+    early: Vec<Vec<u8>>,
+    early_taken: bool,
 }
 
 /// The sending half of a [`SecureStream`].
@@ -32,10 +34,13 @@ pub struct SecureReceiver {
 impl SecureStream {
     pub(crate) fn new(session: Session, tx: FrameTx, rx: FrameRx, max_message: usize) -> Self {
         let session_id = session.session_id();
+        let early_taken = session.early_taken();
         let (sealer, opener) = session.split();
         let tx = std::sync::Arc::new(tx);
         Self {
             session_id,
+            early: Vec::new(),
+            early_taken,
             sender: SecureSender {
                 sealer: MessageSealer::new(sealer),
                 tx: tx.clone(),
@@ -47,6 +52,30 @@ impl SecureStream {
                 tx,
             },
         }
+    }
+
+    pub(crate) fn with_early(mut self, early: Vec<Vec<u8>>) -> Self {
+        self.early = early;
+        self
+    }
+
+    /// What the device said in its hello, before the hub had answered: ahead
+    /// of all [`recv`](Self::recv) gives, which never gives it. Only a hub
+    /// that takes early data ([`HubOptions::early`](crate::HubOptions::early))
+    /// has any.
+    ///
+    /// It is weaker than the rest of the stream: it has no forward secrecy,
+    /// and in rare cases it can reach a hub twice (two processes with one
+    /// key). Act on nothing in it that must happen once only. What is not
+    /// taken here is lost, though the device was told it was read.
+    pub fn take_early(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.early)
+    }
+
+    /// Whether the hub read what the device's hello said early. If not, the
+    /// device has sent it again on the stream.
+    pub fn early_taken(&self) -> bool {
+        self.early_taken
     }
 
     /// 16 bytes the two ends share and the relay does not know, different

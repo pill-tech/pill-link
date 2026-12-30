@@ -13,7 +13,8 @@ replay or forge a byte, and it cannot pose as the hub.
 This document is the full specification. `web/test/vectors.json` pins every
 byte of version 1: the Rust crates and the TypeScript client are both tested
 against it. `web/test/vectors-v2.json` pins version 2's handshake and frames
-the same way, for the Rust crates and a client that speaks version 2.
+the same way, for the Rust crates and a client that speaks version 2, and
+`web/test/vectors-v3.json` version 3's.
 
 - [Identity](#identity)
 - [Hub connection](#hub-connection-v1hubconnecthub_id)
@@ -265,6 +266,41 @@ the hub is connected and under its limits, the relay opens a stream to it
 - a text message from the device closes the tunnel with 1003, and an empty
   binary message with 4000.
 
+### The hello in the upgrade
+
+A device can send its [end-to-end hello](#end-to-end-encryption) with the
+WebSocket upgrade, so that the hub has it a round trip sooner:
+
+```text
+device → relay   Sec-WebSocket-Protocol: pill-link, plk2.<base64url of the hello>
+relay → device   Sec-WebSocket-Protocol: pill-link
+```
+
+The relay sends the hub `Open` and then the hello as the stream's first `Data`
+frame, charged as any other, and the hub cannot tell it from a hello that came
+as a message: no hub needs to know of this. The hub's reply is the device's
+first message, and the device must not send its hello again.
+
+- The name before the dot is `plk2` or `plk3`, the hello's own first four
+  bytes in lower case. A version 1 hello is never carried. A hello is at most
+  4,145 bytes.
+- `pill-link` in the answer means the hello was passed on, or that the tunnel
+  is being refused and closed, as with 4004. With no subprotocol in the
+  answer it was not: the device sends it as its first message.
+- An offer that names `pill-link` and is not exactly this is refused with HTTP
+  400. One that does not name it is ignored.
+
+**Only offer it to a relay that takes it.** Some browsers (Chromium) fail a
+WebSocket whose offered subprotocols go unanswered, so a relay from before this
+would be out of reach. A relay that takes hellos says `X-Pill-Relay-Hello: 1`
+on the upgrade's answer and on `GET /v1/hub/<hub_id>/status`, where a browser
+can read it. A device should give up on it again when dials that offer it keep
+failing, as the relay may have been rolled back.
+
+The relay learns nothing more this way: the hello is the same bytes it would
+have carried a moment later. It is in a header, never in the URL, because
+URLs end up in logs.
+
 **Hubs must time out unauthenticated tunnels.** Anyone who knows a
 `hub_id` can open streams to it, within the per-address and per-hub limits.
 A hub should close a stream whose device has not finished the end-to-end
@@ -440,11 +476,72 @@ hub's signed version 1 reply is taken (or it closes the stream as a
 version 1 hub would). It can never force anything weaker than version 1. Through a relay, a `fragment` past 16 KiB also tells the device the
 relay announced frames that large: pill.link's, which holds 8 MiB a stream.
 
+### Version 3 (`PLK3`): early data
+
+Version 3 is version 2 with the device's first messages inside its hello, so
+that the hub's answer to them comes with its reply:
+
+```text
+device → hub   HELLO = HEAD ‖ early
+               HEAD  = "PLK3" ‖ 0x01 ‖ e_c ‖ max_fragment (u32) ‖ ts (u64)          (49 bytes)
+hub → device   REPLY = "PLK3" ‖ 0x02 ‖ e_h ‖ fragment (u32) ‖ taken (u8) ‖ sig     (106 bytes)
+```
+
+- `H` is the hub's X25519 key: the Montgomery form of `hub_key`,
+  `u = (1 + y) / (1 − y)`. The hub's private half is the scalar its Ed25519
+  key already signs with.
+- `es = X25519(e_c, H)`, and `ee = X25519(e_c, e_h)`. An all-zero result of
+  either is refused.
+- `k = HKDF(salt = SHA-256("pill-link/v3/e2e-early" ‖ hub_key ‖ HEAD), ikm = es,
+  info = "pill-link/v3 early", 32 bytes)`.
+- `early = AES-256-GCM(k, nonce = 0, aad = HEAD, messages)`, at most 4,096
+  bytes, where `messages` is 1 to 16 of `len (u32) ‖ message`. The zero nonce
+  is safe because `HEAD` holds a fresh `e_c`: a device never seals two hellos
+  with one ephemeral key.
+- `ts` is the device's clock, in milliseconds since 1970.
+- `taken` is 1 when the hub read the early messages, else 0. The device then
+  sends the same messages again, first, as ordinary frames.
+- `th = SHA-256("pill-link/v3/e2e-transcript" ‖ hub_key ‖ SHA-256(HELLO) ‖ e_h ‖ fragment ‖ taken)`
+  and `sig` as before, with `pill-link/v3/e2e-signature`.
+- `c2h`, `h2c` and `session_id` come from `salt = th`, `ikm = ee ‖ es`, with
+  `pill-link/v3 …` labels. Frames are version 2's, their associated data
+  (`"PLK2"`) included.
+
+To a version 3 hello only a version 3 reply is an answer. A hub that does not
+know it refuses it as malformed (4000, "handshake failed"), and the device
+opens another stream with a `PLK2` hello. A device should offer version 3 only
+to a hub known to take it. Pill's says so in its `welcome`.
+
+**Early data is weaker than everything after it.**
+
+- *It can be played again.* The relay, or anyone who recorded it, can send the
+  same hello again. So a hub reads early data only when all of these hold, and
+  otherwise answers `taken = 0`:
+  - `ts` is within 60 s of the hub's clock, which for this never goes back;
+  - it has not read a hello with this `e_c` and `ts` before. It remembers each
+    one it read until `ts` is more than 60 s old, and refuses all early data
+    rather than forget one while its memory is full;
+  - `ts` is more than 60 s after the hub's process started: an earlier process
+    may have read it, and what that remembered is gone.
+
+  Two processes that hold one hub key at once (an upgrade, for a moment) do not
+  share that memory, so a relay could have each read one hello once. **A hub
+  must therefore act on nothing in early data that may not happen twice**: Pill's
+  hub takes a hello and reads there, never a command, and closes the stream on
+  anything else. Whoever plays a hello again learns nothing from the answer,
+  which is sealed to a key only the device holds.
+- *It has no forward secrecy.* It is sealed to the hub's long-term key. Someone
+  who steals that key later can read the early data of streams they recorded,
+  a device's token in it included. What follows the handshake also needs `ee`,
+  and stays as secret as in version 2. A device that cannot accept this does
+  not send any.
+
 ### What the relay sees
 
 The two ephemeral public keys, the signature, the `hub_id`, the fragment
-size a version 2 stream agreed, and the sizes and timing of frames. Nothing
-else.
+size a version 2 or 3 stream agreed, whether early data was read and the
+device's clock in a version 3 hello, and the sizes and timing of frames.
+Nothing else.
 
 ## Cards (`/c/{hub_id}/{token}`)
 
@@ -1108,9 +1205,9 @@ https://<relay>/pair/<hub_id>#k=<hub_key>&t=<token>
 | Endpoint | Answer |
 | --- | --- |
 | `WS /v1/hub/connect/{hub_id}[?r=<region>]` | the hub's connection (legacy `/v1/hub/connect` on the Rust relay only); `X-Pill-Relay-Region` on relays with [regions](#regions) |
-| `WS /v1/tunnel/{hub_id}[?r=<region>]` | a device's tunnel; `X-Pill-Relay-Region` as above |
+| `WS /v1/tunnel/{hub_id}[?r=<region>]` | a device's tunnel, its hello [in the upgrade](#the-hello-in-the-upgrade) or not; `X-Pill-Relay-Region` as above, and `X-Pill-Relay-Hello: 1` |
 | `GET /healthz` | `{"hubs":N,"ok":true,"protocol":1,"tunnels":M,"version":"0.1.0"}`: counts only, never an id |
-| `GET /v1/hub/{hub_id}/status[?r=<region>]` | `{"online":true\|false}`, rate-limited per address, `Access-Control-Allow-Origin: *`, `no-store`; `X-Pill-Relay-Region` as above, exposed to browsers |
+| `GET /v1/hub/{hub_id}/status[?r=<region>]` | `{"online":true\|false}`, rate-limited per address, `Access-Control-Allow-Origin: *`, `no-store`; `X-Pill-Relay-Region` and `X-Pill-Relay-Hello` as above, exposed to browsers |
 | `GET /pair/{hub_id}` | redirect or page, as above |
 | `GET /secret/{hub_id}` | redirect or script-free page, as above; `no-store`, `Content-Security-Policy: default-src 'none'; …`, rate-limited per address |
 | `GET`/`HEAD`/`POST /c/{hub_id}/{token}[/…]` | a card, answered by the hub ([above](#cards-chub_idtoken)); rate-limited per address |
@@ -1265,13 +1362,15 @@ network):**
   encrypted under keys from an X25519 exchange the relay is not party to.
 - *Integrity and order*: frames are authenticated with implicit counters,
   so tampering, truncation without `CLOSE`, replay, reordering and
-  reflection all fail.
+  reflection all fail. A version 3 hello played again is answered, and what it
+  says early is not read again.
 - *Hub authenticity*: the device verifies the hub's Ed25519 signature over
   the transcript against the key from its pairing link. A relay that swaps
   either ephemeral key, or routes the device to a different hub, fails the
   handshake.
 - *Forward secrecy*: ephemeral keys per stream. Stealing the hub's long-term
-  key later does not open recorded streams. It does let the thief pose as
+  key later does not open recorded streams, but for what a
+  [version 3](#version-3-plk3-early-data) hello says early. It does let the thief pose as
   the hub from then on, so keep it like any server key.
 - *Hub registration*: only the holder of a hub's private key can register
   as that `hub_id`; challenges are single-use and time-bounded, and the

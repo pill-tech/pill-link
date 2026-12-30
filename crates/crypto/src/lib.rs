@@ -62,8 +62,41 @@
 //! `PLK2` hello to a `PLK1` one with the same `e_c`, and the hub's signed
 //! version 1 reply is taken (or it closes the stream, as a version 1 hub
 //! would). Never anything weaker than version 1.
+//!
+//! ## Version 3 (`PLK3`)
+//!
+//! Version 2 with the device's first messages in its hello, so the hub's
+//! first answer to them comes with its reply:
+//!
+//! ```text
+//! device → hub   HELLO = HEAD || early
+//!                HEAD  = "PLK3" || 0x01 || e_c || max_fragment (u32 BE) || ts (u64 BE)   (49 bytes)
+//! hub → device   REPLY = "PLK3" || 0x02 || e_h || fragment (u32 BE) || taken (u8) || sig (106 bytes)
+//!
+//! H     = the hub's X25519 key: hub_key's Montgomery form
+//! es    = X25519(e_c, H)
+//! k     = HKDF-SHA256(salt = SHA-256("pill-link/v3/e2e-early" || hub_key || HEAD), ikm = es,
+//!                     info = "pill-link/v3 early", 32)
+//! early = AES-256-GCM(k, nonce = 0, aad = HEAD, (len (u32 BE) || message)*)
+//!
+//! th   = SHA-256("pill-link/v3/e2e-transcript" || hub_key || SHA-256(HELLO) || e_h || fragment || taken)
+//! sig  = Ed25519(hub's key, "pill-link/v3/e2e-signature" || th)
+//! ee   = X25519(e_c, e_h)
+//! c2h, h2c, sid as version 2, with ikm = ee || es and "pill-link/v3 …" labels
+//! ```
+//!
+//! Every frame after the handshake is version 2's, under these keys.
+//!
+//! Early data is sealed to the hub's long-term key alone. Someone who steals
+//! that key later can read it from a recording, though nothing after it, and
+//! whoever carries it can send it again. A hub therefore reads it only through
+//! an [`EarlyGuard`], which takes each hello once and none far from the hub's
+//! clock, and must act on nothing in it that may not happen twice. `taken`
+//! says, under the signature, whether it was read; if not, the device sends
+//! the same messages again as ordinary frames.
 
 mod channel;
+mod early;
 mod handshake;
 mod identity;
 
@@ -71,7 +104,11 @@ mod identity;
 mod vectors;
 
 pub use channel::{Event, MessageOpener, MessageSealer, Opener, Sealer, Session, Suite};
-pub use handshake::{Initiator, respond, respond_limited, respond_limited_with_secret, respond_with_secret};
+pub use early::{EARLY_WINDOW_MS, EarlyGuard, MAX_EARLY, MAX_EARLY_MESSAGES};
+pub use handshake::{
+    Initiator, Responded, respond, respond_early, respond_early_with_secret, respond_limited,
+    respond_limited_with_secret, respond_with_secret,
+};
 
 /// The largest sealed frame for fragments of `fragment` bytes.
 pub const fn sealed_len(fragment: usize) -> usize {
@@ -93,6 +130,12 @@ pub const MAGIC_V2: &[u8; 4] = b"PLK2";
 pub const HELLO_V2_LEN: usize = 41;
 /// Length of a version 2 reply.
 pub const REPLY_V2_LEN: usize = 105;
+/// [`MAGIC`] of version 3 (version 2, with early data).
+pub const MAGIC_V3: &[u8; 4] = b"PLK3";
+/// Length of a version 3 hello before its early data.
+pub const HELLO_V3_LEN: usize = 49;
+/// Length of a version 3 reply.
+pub const REPLY_V3_LEN: usize = 106;
 /// The smallest fragment version 2 agrees: version 1's.
 pub const MIN_FRAGMENT: usize = MAX_FRAGMENT;
 /// The largest fragment version 2 agrees: a power of two, so a hub halves it

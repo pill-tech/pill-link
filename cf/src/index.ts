@@ -21,6 +21,8 @@
 //                                  Everything that reaches a hub takes ?r=<region>, where the
 //                                  caller last found it (X-Pill-Relay-Region): no lookup when
 //                                  right, one more hop when stale, ignored when not a region.
+//                                  Its end-to-end hello may come with the upgrade
+//                                  (src/upgrade.ts); 400 when what comes there is not one.
 //   POST /v1/push/send             a hub's signed, end-to-end encrypted push to
 //                                  APNs or FCM (src/push.ts); stateless, nothing
 //                                  stored or logged (429 past PUSH_LIMITER, and past
@@ -157,6 +159,7 @@ import {
 import { edgeCountry, emitHubMetric, isPairVisit, metricsEnabled, withEdgeCountry } from "./metrics.ts";
 import { handlePush, PUSH_PATH, pushDeps, type PushEnv } from "./push.ts";
 import { REGION_HEADER, regionOf, requestedRegion } from "./region.ts";
+import { carriedHello, CARRIES_HEADER } from "./upgrade.ts";
 import { type WellKnownEnv, wellKnown } from "./well_known.ts";
 
 export { HubRelay };
@@ -530,9 +533,10 @@ async function route(request: Request, env: WorkerEnv, ctx: ExecutionContext): P
       if (!answer.ok) throw new Error(`status ${answer.status}`);
       const body = (await answer.json()) as { online?: unknown };
       const region = answer.headers.get(REGION_HEADER);
-      // Exposed: a browser reads no header of a WebSocket upgrade, so this is where a web client learns its hub's region.
-      const at: Record<string, string> = region ? { [REGION_HEADER]: region, "Access-Control-Expose-Headers": REGION_HEADER } : {};
-      return json({ online: body.online === true }, 200, { ...cors, ...at });
+      // Exposed: a browser reads no header of a WebSocket upgrade, so this is where a web client learns its hub's region,
+      // and that a hello may come with an upgrade here.
+      const told: Record<string, string> = { [CARRIES_HEADER]: "1", ...(region ? { [REGION_HEADER]: region } : {}) };
+      return json({ online: body.online === true }, 200, { ...cors, ...told, "Access-Control-Expose-Headers": Object.keys(told).join(", ") });
     } catch {
       return json({ error: "relay unavailable" }, 503, cors);
     }
@@ -564,6 +568,7 @@ async function route(request: Request, env: WorkerEnv, ctx: ExecutionContext): P
     const hubId = parts[3] ?? "";
     if (!isHubId(hubId)) return text("bad hub id", 400);
     if (!isUpgrade(request)) return text("expected a WebSocket upgrade\n", 426);
+    if (carriedHello(request) === "malformed") return text("bad hello\n", 400);
     if (!(await allowed(env.TUNNEL_LIMITER, request))) return text("too many tunnels opened from this address", 429);
     const forward = withEdgeCountry(request, metricsEnabled(env));
     return askHub(env, hubId, requestedRegion(url), () => new Request(forward), { repeatable: true, named: true });
