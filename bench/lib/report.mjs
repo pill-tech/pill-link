@@ -65,11 +65,11 @@ function notes(extra = {}) {
 }
 
 export function markdown(report) {
-  const { host } = report;
+  const { host, vendored_pill_link: vendor } = report;
   const out = [
     `# ${report.title}`,
     "",
-    `Commit \`${report.commit ?? "unknown"}\`${report.pill_link_commit ? ` · pill-link \`${report.pill_link_commit}\`` : ""} · ${report.started} · ${report.scale} · ${host.cpus} × ${host.cpu} · ${host.memory_gib} GiB · node ${host.node}`,
+    `Commit \`${report.commit ?? "unknown"}\`${report.pill_link_commit ? ` · Cloudflare relay: pill-link \`${report.pill_link_commit}\`` : ""}${vendor ? ` · hub and self-hosted relay: vendor/pill-link \`${vendor}\`` : ""} · ${report.started} · ${report.scale} · ${host.cpus} × ${host.cpu} · ${host.memory_gib} GiB · node ${host.node}`,
     "",
     "RTT is device to hub and back, half on each leg. What each number means: [README](../README.md).",
     ...(report.rounds > 1 ? ["", `Each number is the middle one of ${report.rounds} rounds; a range is the lowest and highest round.`] : []),
@@ -89,8 +89,20 @@ export function markdown(report) {
 
 const name = (cell, m) => `${cell.relay} ${cell.rtt_ms} ms ${m.id}`;
 const numbers = (report) => new Map(report.cells.flatMap((c) => c.metrics.map((m) => [name(c, m), m])));
-/** The code a run measured: its commit, and the relay's where that is another repository's. */
-const code = (r) => [r.commit, r.pill_link_commit].filter(Boolean).map((c) => c.slice(0, 7)).join(" with pill-link ");
+const short = (commit) => (commit ?? "unknown").slice(0, 7);
+/**
+ * The code a run measured: its commit, and where the relays are another repository's, theirs. The Cloudflare one is a
+ * checkout's; the self-hosted one, and the hub's own end of either, are the copy in vendor/pill-link.
+ */
+const code = (r) =>
+  r.pill_link_commit ? `${short(r.commit)} (Cloudflare relay: pill-link ${short(r.pill_link_commit)}; hub and self-hosted relay: vendor/pill-link ${r.vendored_pill_link ?? `of ${short(r.commit)}`})` : short(r.commit);
+/** What a run was told of the network, which its numbers follow and its metrics' names do not say. */
+const NETWORK = { html_delay_ms: "--html-delay-ms", rate_mbps: "--rate-mbps" };
+const unlike = (a, b) => Object.entries(NETWORK).filter(([key]) => (a.network?.[key] ?? 0) !== (b.network?.[key] ?? 0));
+const oneSuite = (runs) => {
+  const suites = new Set(runs.map((r) => r.suite));
+  if (suites.size > 1) throw new Error(`not runs of one benchmark: ${[...suites].join(", ")}`);
+};
 const alike = (a, b) => a.host.cpu === b.host.cpu && a.host.cpus === b.host.cpus && a.scale === b.scale;
 
 /**
@@ -99,12 +111,15 @@ const alike = (a, b) => a.host.cpu === b.host.cpu && a.host.cpus === b.host.cpus
  */
 export function pool(runs) {
   const [first, ...rest] = runs;
+  oneSuite(runs);
   if (rest.some((r) => code(r) !== code(first))) throw new Error(`runs of different code are not one side: ${runs.map(code)}`);
   if (rest.some((r) => !alike(first, r))) throw new Error("runs on different machines or scales are not one side");
+  if (rest.some((r) => unlike(first, r).length)) throw new Error(`runs with a different ${Object.values(NETWORK).join(" or ")} are not one side`);
   const others = runs.map(numbers);
+  if (others.some((o) => o.size !== others[0].size || [...o.keys()].some((id) => !others[0].has(id)))) throw new Error("runs that measured different things are not one side");
   const metrics = (c) =>
     c.metrics.map((m) => {
-      const all = others.map((o) => o.get(name(c, m))).filter(Boolean);
+      const all = others.map((o) => o.get(name(c, m)));
       const out = { ...m, over_rounds: {} };
       for (const p of ["p50", "p99"]) {
         if (!isNumber(m[p])) continue;
@@ -114,7 +129,7 @@ export function pool(runs) {
       }
       return out;
     });
-  return { ...first, cells: first.cells.map((c) => ({ ...c, metrics: metrics(c) })) };
+  return { ...first, rounds: runs.reduce((a, r) => a + r.rounds, 0), cells: first.cells.map((c) => ({ ...c, metrics: metrics(c) })) };
 }
 
 /** `--compare`: each side one report, or several of the same code with commas between them. */
@@ -129,20 +144,34 @@ function apart(then, now, p) {
   return a && b ? a[1] < b[0] || b[1] < a[0] : null;
 }
 
-/** `after` against `before`, metric by metric: how many times better (above 1) or worse each is, and if that is more than noise. */
+/**
+ * `after` against `before`, metric by metric: how many times better (above 1) or worse each is, and if that is more than
+ * noise, which takes two rounds a side to say. What only one of them measured is named.
+ */
 export function compare(before, after) {
+  oneSuite([before, after]);
   const was = numbers(before);
+  const is = numbers(after);
+  const enough = before.rounds > 1 && after.rounds > 1;
   const rows = [];
-  for (const [id, now] of numbers(after)) {
+  for (const [id, now] of is) {
     const then = was.get(id);
     if (!then) continue;
     for (const p of ["p50", "p99"]) {
       if (typeof then[p] !== "number" || typeof now[p] !== "number" || (p === "p99" && now.better === "higher")) continue;
       const times = now.better === "lower" ? then[p] / now[p] : now[p] / then[p];
-      rows.push([`\`${id}\` ${p}`, now.unit, num(then[p]), num(now[p]), then[p] > 0 && now[p] > 0 ? `${times.toFixed(2)}×` : "–", { true: "yes", false: "no" }[apart(then, now, p)] ?? "–"]);
+      rows.push([`\`${id}\` ${p}`, now.unit, num(then[p]), num(now[p]), then[p] > 0 && now[p] > 0 ? `${times.toFixed(2)}×` : "–", { true: "yes", false: "no" }[enough ? apart(then, now, p) : null] ?? "–"]);
     }
   }
-  const head = `${code(before) || "unknown"} → ${code(after) || "unknown"}. Above 1× is better. A change is real when the two runs' rounds do not overlap.`;
-  const warn = alike(before, after) ? [] : ["", "The two ran on different machines or scales: compare ratios within a run, not these numbers."];
-  return `${[head, ...warn, "", table(["Metric", "Unit", "Before", "After", "Better by", "Real"], rows)].join("\n")}\n`;
+  const head = `${code(before)} → ${code(after)}. Above 1× is better. A change is real when the two runs' rounds do not overlap.`;
+  const warn = [];
+  if (!alike(before, after)) warn.push("The two ran on different machines or scales: compare ratios within a run, not these numbers.");
+  for (const [key, flag] of unlike(before, after)) warn.push(`The two ran with a different ${flag} (${before.network?.[key] ?? 0} and ${after.network?.[key] ?? 0}): that alone moves these numbers.`);
+  if (!enough) warn.push("One round on a side says nothing of noise, so no change here is called real.");
+  const only = (side, a, b) => {
+    const ids = [...a.keys()].filter((id) => !b.has(id));
+    return ids.length ? ["", `Only in ${side}: ${ids.map((id) => `\`${id}\``).join(", ")}.`] : [];
+  };
+  const text = [head, ...warn.flatMap((w) => ["", w]), "", table(["Metric", "Unit", "Before", "After", "Better by", "Real"], rows), ...only("before", was, is), ...only("after", is, was)];
+  return `${text.join("\n")}\n`;
 }
