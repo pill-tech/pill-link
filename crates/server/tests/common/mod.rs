@@ -8,15 +8,18 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::extract::ConnectInfo;
 use futures_util::{SinkExt, StreamExt};
+use hyper_util::rt::TokioIo;
 use pill_link_client::{HubConnection, HubIdentity, SecureStream};
 use pill_link_protocol::{Frame, HubMessage, Limits, RelayMessage, auth::decode_challenge, unix_ms};
 use pill_link_server::{Config, Rate, RunningRelay};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+use tower::ServiceExt;
 
 pub type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -121,7 +124,16 @@ pub async fn raw_hub(relay_url: &str, identity: &HubIdentity) -> (Ws, Limits) {
     let (mut ws, _) = tokio_tungstenite::connect_async(format!("{}/v1/hub/connect", ws_base(relay_url)))
         .await
         .unwrap();
-    let challenge = match next_relay_message(&mut ws).await {
+    let limits = authenticate(&mut ws, relay_url, identity).await;
+    (ws, limits)
+}
+
+/// Answers the relay's challenge on `ws`, and reads its welcome.
+pub async fn authenticate<S>(ws: &mut WebSocketStream<S>, relay_url: &str, identity: &HubIdentity) -> Limits
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let challenge = match next_relay_message(ws).await {
         RelayMessage::Challenge { challenge, .. } => decode_challenge(&challenge).unwrap(),
         other => panic!("expected a challenge, got {other:?}"),
     };
@@ -130,8 +142,8 @@ pub async fn raw_hub(relay_url: &str, identity: &HubIdentity) -> (Ws, Limits) {
     ws.send(Message::Text(serde_json::to_string(&auth).unwrap().into()))
         .await
         .unwrap();
-    match next_relay_message(&mut ws).await {
-        RelayMessage::Welcome { limits, .. } => (ws, limits),
+    match next_relay_message(ws).await {
+        RelayMessage::Welcome { limits, .. } => limits,
         other => panic!("expected a welcome, got {other:?}"),
     }
 }
@@ -169,7 +181,30 @@ pub async fn bye_code(ws: &mut Ws) -> (u16, String) {
     }
 }
 
-pub async fn next_relay_message(ws: &mut Ws) -> RelayMessage {
+/// A WebSocket to `path` on `relay` over a pipe in memory that holds
+/// `capacity` bytes each way, so a write longer than that stalls for as
+/// long as this end is not read: no kernel socket buffer takes it first.
+pub async fn piped(relay: &RunningRelay, path: &str, capacity: usize) -> WebSocketStream<DuplexStream> {
+    let (ours, theirs) = tokio::io::duplex(capacity);
+    let app = pill_link_server::router(relay.relay().clone());
+    let peer: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    let service = hyper::service::service_fn(move |mut request: hyper::Request<hyper::body::Incoming>| {
+        request.extensions_mut().insert(ConnectInfo(peer));
+        app.clone().oneshot(request)
+    });
+    tokio::spawn(
+        hyper::server::conn::http1::Builder::new()
+            .serve_connection(TokioIo::new(theirs), service)
+            .with_upgrades(),
+    );
+    let url = format!("{}{path}", ws_base(&relay.url()));
+    tokio_tungstenite::client_async(url, ours).await.unwrap().0
+}
+
+pub async fn next_relay_message<S>(ws: &mut WebSocketStream<S>) -> RelayMessage
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     loop {
         match tokio::time::timeout(Duration::from_secs(5), ws.next())
             .await

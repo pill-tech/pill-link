@@ -12,7 +12,8 @@ use futures_util::SinkExt;
 use pill_link_client::{ClientError, HubIdentity, connect_device};
 use pill_link_protocol::frame::data_cost;
 use pill_link_protocol::{Frame, close};
-use pill_link_server::Rate;
+use pill_link_server::{Rate, RunningRelay};
+use tokio::io::{AsyncWriteExt, DuplexStream};
 use tokio_tungstenite::tungstenite::Message;
 
 async fn raw_device(relay_url: &str, identity: &HubIdentity) -> Ws {
@@ -935,5 +936,135 @@ async fn a_device_that_stops_reading_is_closed_after_one_write_timeout() {
     eventually("the tunnel is gone", || relay.relay().tunnels_open() == 0).await;
     eventually("its buffer share is back", || relay.relay().buffered_bytes() == 0).await;
     drop(device);
+    relay.shutdown().await.unwrap();
+}
+
+const METRICS_TOKEN: &str = "metrics-token-0123456789";
+
+/// How many writes the relay has given up on.
+async fn write_timeouts(relay: &RunningRelay) -> u64 {
+    let bearer = format!("Bearer {METRICS_TOKEN}");
+    let (status, _, body) = get(relay.addr(), "/metrics", &[("Authorization", &bearer)]).await;
+    assert_eq!(status, 200);
+    body.lines()
+        .find_map(|line| line.strip_prefix("pill_link_write_timeouts_total "))
+        .expect("the metric is there")
+        .parse()
+        .unwrap()
+}
+
+/// Waits until the relay has dropped its end of `pipe`. Reads nothing and
+/// sends nothing (an empty write only fails once the other end is gone): a
+/// stray byte would end the connection as a broken frame.
+async fn dropped(mut pipe: DuplexStream) {
+    while pipe.write(&[]).await.is_ok() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_that_does_not_read_its_close_is_dropped_after_one_write_timeout() {
+    // The close is the only thing the relay writes to this device, and it
+    // does not fit the pipe: the write that stalls is the close itself.
+    let limit = Duration::from_secs(2);
+    let mut config = config();
+    config.write_timeout = limit;
+    config.ping_interval = Duration::from_secs(60);
+    config.metrics_token = Some(METRICS_TOKEN.into());
+    let relay = relay(config).await;
+    let identity = HubIdentity::generate();
+    let (mut hub, _) = raw_hub(&relay.url(), &identity).await;
+    let device = piped(&relay, &format!("/v1/tunnel/{}", identity.hub_id()), 16).await;
+    let stream = match next_frame(&mut hub, Duration::from_secs(5)).await {
+        Some(Frame::Open { stream, .. }) => stream,
+        other => panic!("expected an open, got {other:?}"),
+    };
+    assert_eq!(relay.relay().tunnels_open(), 1);
+
+    let close = Frame::Close {
+        stream,
+        code: close::NORMAL,
+        reason: "a reason longer than the pipe".into(),
+    };
+    let sent = std::time::Instant::now();
+    hub.send(Message::Binary(close.encode())).await.unwrap();
+    tokio::time::timeout(4 * limit, dropped(device.into_inner()))
+        .await
+        .expect("the device is dropped");
+    let waited = sent.elapsed();
+    assert!(waited > limit / 2, "dropped too soon: {waited:?}");
+    assert!(waited < limit * 3 / 2, "dropped after {waited:?}, not one {limit:?}");
+    eventually("the tunnel is gone", || relay.relay().tunnels_open() == 0).await;
+    // It ended as a stalled write, not as a close the device got.
+    assert_eq!(write_timeouts(&relay).await, 1);
+    relay.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hub_that_stalls_a_write_is_dropped_without_a_second_wait() {
+    let limit = Duration::from_secs(3);
+    let mut config = config();
+    config.write_timeout = limit;
+    // The write timeout ends this hub, not a missed heartbeat.
+    config.ping_interval = Duration::from_secs(60);
+    config.metrics_token = Some(METRICS_TOKEN.into());
+    let relay = relay(config).await;
+    let identity = HubIdentity::generate();
+    let mut hub = piped(&relay, "/v1/hub/connect", 16).await;
+    authenticate(&mut hub, &relay.url(), &identity).await;
+
+    // The hub reads nothing more. One frame stalls in its writer; the ones
+    // behind it hold their buffer share in its queue.
+    let mut device = raw_device(&relay.url(), &identity).await;
+    let sent = std::time::Instant::now();
+    for _ in 0..3 {
+        device
+            .send(Message::Binary(Bytes::from(vec![1u8; 16 * 1024])))
+            .await
+            .unwrap();
+    }
+    eventually("the frames are queued", || {
+        relay.relay().buffered_bytes() >= 3 * 16 * 1024
+    })
+    .await;
+    eventually("the hub is offline", || relay.relay().hubs_online() == 0).await;
+    let offline = std::time::Instant::now();
+    let waited = sent.elapsed();
+    assert!(waited > limit / 2, "offline too soon: {waited:?}");
+    assert!(waited < limit * 3 / 2, "offline after {waited:?}, not one {limit:?}");
+
+    // Its socket and its queue's buffer share go with it.
+    tokio::time::timeout(4 * limit, dropped(hub.into_inner()))
+        .await
+        .expect("the hub is dropped");
+    eventually("its buffer share is back", || relay.relay().buffered_bytes() == 0).await;
+    let lingered = offline.elapsed();
+    assert!(lingered < limit / 2, "held for {lingered:?} after the stall");
+    assert_eq!(write_timeouts(&relay).await, 1);
+    relay.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hub_that_does_not_read_its_bye_is_dropped_after_one_write_timeout() {
+    // Under half the five seconds a hub's writer gets to finish, so a
+    // second wait would show.
+    let limit = Duration::from_secs(2);
+    let mut config = config();
+    config.write_timeout = limit;
+    config.ping_interval = Duration::from_secs(60);
+    let relay = relay(config).await;
+    let identity = HubIdentity::generate();
+    let mut hub = piped(&relay, "/v1/hub/connect", 16).await;
+    authenticate(&mut hub, &relay.url(), &identity).await;
+
+    // Another connection takes its place: the relay says bye to this one.
+    let taken_over = std::time::Instant::now();
+    let _successor = raw_hub(&relay.url(), &identity).await;
+    tokio::time::timeout(4 * limit, dropped(hub.into_inner()))
+        .await
+        .expect("the hub is dropped");
+    let waited = taken_over.elapsed();
+    assert!(waited > limit / 2, "dropped too soon: {waited:?}");
+    assert!(waited < limit * 3 / 2, "dropped after {waited:?}, not one {limit:?}");
     relay.shutdown().await.unwrap();
 }

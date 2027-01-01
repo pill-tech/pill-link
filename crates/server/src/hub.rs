@@ -311,7 +311,8 @@ async fn run(
     tracing::info!(hub = hub_id.short(), code, streams, "hub offline");
 }
 
-/// Sends one message, giving up after `limit`.
+/// Sends one message, giving up after `limit`: `Err(true)` when it timed
+/// out, `Err(false)` when the write failed.
 async fn send(sink: &mut SplitSink<WebSocket, Message>, message: Message, limit: Duration) -> Result<(), bool> {
     match tokio::time::timeout(limit, sink.send(message)).await {
         Ok(Ok(())) => Ok(()),
@@ -331,19 +332,21 @@ async fn write_loop(
     let limit = relay.config.write_timeout;
     let mut tick = tokio::time::interval(relay.config.ping_interval);
     tick.tick().await;
-    loop {
+    let timed_out = loop {
         let message = tokio::select! {
             ended = &mut end => {
+                let mut sent = Ok(());
                 if let Ok((code, reason)) = ended
                     && code != 1006
                 {
                     let text = serde_json::to_string(&RelayMessage::Bye { code, reason: reason.clone() }).unwrap_or_default();
-                    if send(&mut sink, Message::Text(text.into()), limit).await.is_ok() {
+                    sent = send(&mut sink, Message::Text(text.into()), limit).await;
+                    if sent.is_ok() {
                         let frame = CloseFrame { code: close::sendable(code), reason: close::sanitize_reason(&reason).into() };
-                        let _ = send(&mut sink, Message::Close(Some(frame)), limit).await;
+                        sent = send(&mut sink, Message::Close(Some(frame)), limit).await;
                     }
                 }
-                break;
+                break sent == Err(true);
             }
             item = out.recv() => match item {
                 // The budget and slot permits go when the frame is written.
@@ -352,7 +355,7 @@ async fn write_loop(
                         Ok(()) => continue,
                         Err(timed_out) => {
                             stalled(&relay, &handle, timed_out);
-                            break;
+                            break timed_out;
                         }
                     }
                 }
@@ -363,7 +366,7 @@ async fn write_loop(
                         Ok(()) => continue,
                         Err(timed_out) => {
                             stalled(&relay, &handle, timed_out);
-                            break;
+                            break timed_out;
                         }
                     }
                 }
@@ -380,16 +383,21 @@ async fn write_loop(
                     pong.queued.store(false, Ordering::SeqCst);
                     Message::Binary(Frame::Pong { nonce: pong.nonce.load(Ordering::SeqCst) }.encode())
                 }
-                None => break,
+                None => break false,
             },
             _ = tick.tick() => Message::Binary(Frame::Ping { nonce: OsRng.next_u64() }.encode()),
         };
         if let Err(timed_out) = send(&mut sink, message, limit).await {
             stalled(&relay, &handle, timed_out);
-            break;
+            break timed_out;
         }
+    };
+    // A hub that stalled a write has had its write timeout: a close would
+    // only wait as long again behind what it never read, holding its socket
+    // and its queue's buffer share. Its connection is dropped instead.
+    if !timed_out {
+        let _ = tokio::time::timeout(limit, sink.close()).await;
     }
-    let _ = tokio::time::timeout(limit, sink.close()).await;
 }
 
 /// The writer could not write: end the hub's connection.
