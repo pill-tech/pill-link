@@ -882,3 +882,58 @@ async fn a_hub_flooding_its_devices_cannot_starve_another_hub() {
     drop(devices);
     relay.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_that_stops_reading_is_closed_after_one_write_timeout() {
+    // Once, not twice: the relay does not wait a second write timeout to
+    // close a connection the device is not reading.
+    let limit = Duration::from_secs(4);
+    let mut config = config();
+    config.write_timeout = limit;
+    let relay = relay(config).await;
+    let identity = HubIdentity::generate();
+    let (mut hub, _) = raw_hub(&relay.url(), &identity).await;
+
+    // A device that never reads, with a small socket buffer so it fills
+    // quickly.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    let tcp = socket.connect(relay.addr()).await.unwrap();
+    let url = format!("{}/v1/tunnel/{}", ws_base(&relay.url()), identity.hub_id());
+    let device = tokio_tungstenite::client_async(url, tcp).await.unwrap().0;
+    let (stream, mut credit) = match next_frame(&mut hub, Duration::from_secs(5)).await {
+        Some(Frame::Open { stream, window }) => (stream, u64::from(window)),
+        other => panic!("expected an open, got {other:?}"),
+    };
+
+    // The hub sends all it may. Every grant is a finished write, so the
+    // write that stalls starts at the last one.
+    let payload = Bytes::from(vec![1u8; 16 * 1024]);
+    let mut last_written = std::time::Instant::now();
+    let (code, waited) = loop {
+        while credit >= data_cost(payload.len()) {
+            credit -= data_cost(payload.len());
+            let frame = Frame::Data {
+                stream,
+                payload: payload.clone(),
+            };
+            hub.send(Message::Binary(frame.encode())).await.unwrap();
+        }
+        match next_frame(&mut hub, 4 * limit).await {
+            Some(Frame::Window { credit: more, .. }) => {
+                credit += u64::from(more);
+                last_written = std::time::Instant::now();
+            }
+            Some(Frame::Close { code, .. }) => break (code, last_written.elapsed()),
+            other => panic!("expected a window or a close, got {other:?}"),
+        }
+    };
+    assert_eq!(code, close::IDLE_TIMEOUT);
+    assert!(waited > limit / 2, "closed too soon: {waited:?}");
+    assert!(waited < limit * 3 / 2, "closed after {waited:?}, not one {limit:?}");
+    // Its slot and its share of the buffer are free too.
+    eventually("the tunnel is gone", || relay.relay().tunnels_open() == 0).await;
+    eventually("its buffer share is back", || relay.relay().buffered_bytes() == 0).await;
+    drop(device);
+    relay.shutdown().await.unwrap();
+}

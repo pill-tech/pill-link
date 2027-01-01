@@ -482,8 +482,10 @@ async fn write_loop(
                     hub.grant(id, &grant, cost);
                 }
                 Some(DeviceOut::Close(code, reason)) => {
-                    let _ = send(&mut sink, limit, close_message(code, &reason)).await;
-                    break WriteEnd::Closed;
+                    break match send(&mut sink, limit, close_message(code, &reason)).await {
+                        Err(WriteEnd::Stalled) => WriteEnd::Stalled,
+                        _ => WriteEnd::Closed,
+                    };
                 }
                 // Never queued for a tunnel (the hub's reader refuses it).
                 Some(DeviceOut::CardHead(..)) => {
@@ -499,6 +501,11 @@ async fn write_loop(
             }
         }
     };
-    let _ = tokio::time::timeout(limit, sink.close()).await;
+    // A device that stalled a write has had its write timeout: a close would
+    // only wait as long again behind what it never read, holding its slot and
+    // its buffer share. Its connection is dropped instead.
+    if !matches!(end, WriteEnd::Stalled) {
+        let _ = tokio::time::timeout(limit, sink.close()).await;
+    }
     end
 }
