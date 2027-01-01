@@ -68,7 +68,8 @@ Hubs reconnect by themselves. `docker compose up -d --build` builds the image fr
 
 > **If your hubs share cards,** set `PILL_LINK_CARDS_ORIGIN` or
 > `PILL_LINK_CARDS_ALLOW_RELAY_ORIGIN=1` as you upgrade. `/c/…` links answer `404` unless one of them
-> is set; earlier versions served cards on the relay's own origin with neither.
+> is set; earlier versions served cards on the relay's own origin with neither. Update
+> `docker-compose.yml` too: older copies do not pass these settings on.
 
 ## Docker or Podman
 
